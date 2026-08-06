@@ -13,7 +13,10 @@ use crate::models::User;
 
 // ---------- 請求/回應型別（對應官方規格） ----------
 
+// 欄位名稱對應官方 RustDesk 用戶端規格（camelCase），故在 struct 層級抑制
+// `non_snake_case`。注意：必須放在 struct 上，放欄位層級不會抑制 clippy 的此 lint。
 #[derive(Deserialize)]
+#[allow(non_snake_case)]
 pub struct LoginRequest {
     #[serde(default)]
     pub username: String,
@@ -26,15 +29,12 @@ pub struct LoginRequest {
     #[serde(default)]
     pub r#type: String,
     #[serde(default)]
-    #[allow(non_snake_case)]
     pub verificationCode: String,
     #[serde(default)]
-    #[allow(non_snake_case)]
     pub tfaCode: String,
     #[serde(default)]
     pub secret: String,
     #[serde(default)]
-    #[allow(non_snake_case)]
     pub deviceInfo: Option<Value>,
 }
 
