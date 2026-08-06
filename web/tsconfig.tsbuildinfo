@@ -1,0 +1,1 @@
+{"root":["./src/app.tsx","./src/api.ts","./src/main.tsx","./src/pages/addressbooks.tsx","./src/pages/audits.tsx","./src/pages/devices.tsx","./src/pages/login.tsx","./src/pages/users.tsx"],"version":"5.9.3"}

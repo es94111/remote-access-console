@@ -1,0 +1,146 @@
+use sqlx::mysql::MySqlPoolOptions;
+use sqlx::{MySqlPool, Row};
+use std::time::Duration;
+
+use crate::config::Config;
+
+/// 建立 MySQL 連線池並執行遷移與種子資料。
+pub async fn init_pool(cfg: &Config) -> anyhow::Result<MySqlPool> {
+    let pool = MySqlPoolOptions::new()
+        .max_connections(10)
+        .acquire_timeout(Duration::from_secs(10))
+        .connect(&cfg.database_url)
+        .await?;
+
+    // 執行內建 SQL 遷移（建表）
+    run_migrations(&pool).await?;
+
+    // 確保初始管理員存在
+    ensure_admin(&pool, cfg).await?;
+
+    Ok(pool)
+}
+
+/// 公開的種子管理員（供測試在清空資料表後重新建立）。
+pub async fn seed_admin(pool: &MySqlPool, cfg: &Config) -> anyhow::Result<()> {
+    ensure_admin(pool, cfg).await
+}
+
+async fn run_migrations(pool: &MySqlPool) -> anyhow::Result<()> {
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS users (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            guid VARCHAR(36) NOT NULL UNIQUE,
+            name VARCHAR(128) NOT NULL UNIQUE,
+            password_hash VARCHAR(255) NOT NULL,
+            email VARCHAR(255) NOT NULL DEFAULT '',
+            display_name VARCHAR(128) NOT NULL DEFAULT '',
+            avatar VARCHAR(255) NOT NULL DEFAULT '',
+            note TEXT,
+            is_admin BOOLEAN NOT NULL DEFAULT FALSE,
+            status TINYINT NOT NULL DEFAULT 1 COMMENT '0=disabled,1=normal,-1=unverified',
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS devices (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            guid VARCHAR(64) NOT NULL UNIQUE,
+            name VARCHAR(128) NOT NULL DEFAULT '',
+            owner_user_id INT,
+            os VARCHAR(64) NOT NULL DEFAULT '',
+            platform VARCHAR(64) NOT NULL DEFAULT '',
+            last_online DATETIME,
+            note TEXT,
+            status TINYINT NOT NULL DEFAULT 1 COMMENT '0=disabled,1=normal',
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (owner_user_id) REFERENCES users(id) ON DELETE SET NULL
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS address_books (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            guid VARCHAR(36) NOT NULL UNIQUE,
+            name VARCHAR(128) NOT NULL DEFAULT 'personal',
+            owner_user_id INT,
+            note TEXT,
+            is_shared BOOLEAN NOT NULL DEFAULT FALSE,
+            password VARCHAR(255) NOT NULL DEFAULT '',
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (owner_user_id) REFERENCES users(id) ON DELETE CASCADE
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    // peers 存通訊錄內容。data 以 JSON 字串儲存（對應用戶端 ab 的雙重編碼結構）
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS peers (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            ab_id INT NOT NULL UNIQUE,
+            data TEXT NOT NULL,
+            updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+            FOREIGN KEY (ab_id) REFERENCES address_books(id) ON DELETE CASCADE
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS audit_logs (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            user_id INT,
+            device_id INT,
+            kind VARCHAR(16) NOT NULL DEFAULT 'conn' COMMENT 'conn/file/alarm/console',
+            action VARCHAR(64) NOT NULL DEFAULT '',
+            detail TEXT
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    Ok(())
+}
+
+/// 確保管理員存在；不存在則用環境變數帳密建立。
+async fn ensure_admin(pool: &MySqlPool, cfg: &Config) -> anyhow::Result<()> {
+    let row = sqlx::query("SELECT COUNT(*) AS n FROM users WHERE is_admin = TRUE")
+        .fetch_one(pool)
+        .await?;
+    let n: i64 = row.try_get("n")?;
+    if n > 0 {
+        return Ok(());
+    }
+
+    use crate::auth::hash_password;
+    let hash = hash_password(&cfg.admin_pass)?;
+    let guid = uuid::Uuid::new_v4().to_string();
+    // INSERT IGNORE：並行測試/重啟時避免重複 admin 競態
+    sqlx::query(
+        "INSERT IGNORE INTO users (guid, name, password_hash, is_admin, status) VALUES (?, ?, ?, TRUE, 1)",
+    )
+    .bind(&guid)
+    .bind(&cfg.admin_user)
+    .bind(&hash)
+    .execute(pool)
+    .await?;
+
+    Ok(())
+}

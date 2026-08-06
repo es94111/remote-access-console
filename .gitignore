@@ -1,0 +1,17 @@
+# Rust
+api/target/
+**/*.rs.bk
+
+# Node
+web/node_modules/
+web/dist/
+
+# 環境變數與機密
+.env
+
+# Docker 資料
+data/
+
+# 系統
+.DS_Store
+Thumbs.db
