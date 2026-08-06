@@ -8,7 +8,7 @@ on:
 
 env:
   # 改成你的 Docker Hub 帳號/命名空間
-  IMAGE_NAMESPACE: ${{ vars.DOCKERHUB_USERNAME || 'your-dockerhub-username' }}
+  IMAGE_NAMESPACE: ${{ secrets.DOCKERHUB_USERNAME || 'your-dockerhub-username' }}
 
 jobs:
   docker:
