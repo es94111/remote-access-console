@@ -139,3 +139,38 @@ npm run build # 產出 dist/
 - 管理端點要求管理員權限。
 - 用戶端 API 錯誤統一 `{"error": "..."}` 信封。
 - **生產部署請務必**：更改 `JWT_SECRET`、`ADMIN_PASS`、資料庫密碼，並為管理後台/API 設定 TLS。
+
+## 核心管理功能
+
+本專案補齊了 Server Pro 的部分核心管理功能：
+
+### 角色權限強制（Admin Roles）
+
+非管理員可被指派「管理角色」，依角色權限看到對應的後台頁面與端點。管理員一律全權限。
+
+- 在「管理角色」頁建立角色，權限鍵以逗號分隔（如 `users:list,devices:list`）。
+- 在「使用者」頁指派角色給使用者。
+- 非管理員登入後台後，側欄只顯示其有權限的頁面；無權限的 API 呼叫回 `403`。
+
+常用權限鍵：`dashboard:view`、`users:list`、`users:create`、`users:delete`、`users:enable_disable`、`users:update_group`、`users:update_role`、`users:force_logout`、`users:manage_2fa`、`users:edit`、`devices:list`、`devices:delete`、`devices:enable_disable`、`devices:update_group`、`logs:view`、`ab:list`、`ab:share`、`groups:list`、`groups:create`、`groups:delete`、`groups:update`、`roles:list`、`roles:create`、`roles:update`、`roles:delete`、`settings:view`、`settings:update`。
+
+### 強制登出
+
+管理員可在「使用者」頁對任一使用者按「強制登出」，遞增其 `token_version`，使該使用者所有已簽發的 JWT 立即失效。
+
+### IP 白名單
+
+管理員可在「使用者」頁設定使用者的 IP 白名單（逗號分隔 IP/CIDR，如 `192.168.1.0/24,10.0.0.5`）。白名單外的 IP 登入會被拒絕並寫入 alarm 日誌。
+
+### 審計日誌輪替
+
+「設定」頁可設定審計日誌保留天數（預設 90 天）。背景任務每小時刪除超過保留天數的日誌，避免資料庫無限成長。
+
+## 架構限制（與官方 Server Pro 的差異）
+
+本專案使用**官方 OSS hbbs/hbbr**，它不知道使用者/群組/設備資料庫。因此以下 Server Pro 功能**無法完整實作**：
+
+- **連線中斷**：官方需 Pro 版 hbbs 接受主控台的斷線指令，OSS hbbs 無此通道。
+- **rendezvous 層存取控制**：官方在 hbbs 層查庫強制存取控制；本專案只能在 API 登入層做，實際打洞/中繼仍由 OSS hbbs 放行。
+
+其餘未實作的功能（Strategy、Control Role、SMTP、LDAP/OIDC、Relay 多伺服器、自訂用戶端建置、2FA 備用碼、Email 登入驗證）為後續可補齊項目。

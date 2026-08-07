@@ -14,7 +14,30 @@ async fn main() -> anyhow::Result<()> {
 
     let cfg = Config::from_env()?;
     let pool = db::init_pool(&cfg).await?;
-    let state = AppState::new(pool, cfg.clone());
+    let state = AppState::new(pool.clone(), cfg.clone());
+
+    // 背景審計日誌輪替：定期刪除超過保留天數的日誌
+    {
+        let pool = pool.clone();
+        tokio::spawn(async move {
+            loop {
+                // 讀取保留天數（預設 90）
+                let days = rustdesk_api::routes::admin_settings::get_setting(
+                    &pool,
+                    "audit_retention_days",
+                )
+                .await
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(90);
+                let _ =
+                    sqlx::query("DELETE FROM audit_logs WHERE created_at < NOW() - INTERVAL ? DAY")
+                        .bind(days)
+                        .execute(&pool)
+                        .await;
+                tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            }
+        });
+    }
 
     let cors = if cfg.cors_origin == "*" {
         CorsLayer::new()
@@ -39,6 +62,10 @@ async fn main() -> anyhow::Result<()> {
 
     let listener = tokio::net::TcpListener::bind(&cfg.listen_addr).await?;
     tracing::info!("RustDesk API server listening on {}", cfg.listen_addr);
-    axum::serve(listener, app).await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }

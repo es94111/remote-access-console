@@ -5,11 +5,12 @@ use argon2::Argon2;
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
 
-/// JWT claims，內含使用者 id 與是否管理員。
+/// JWT claims，內含使用者 id、是否管理員、token 版本。
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Claims {
     pub sub: i64, // user id
     pub is_admin: bool,
+    pub ver: i32,   // token_version，強制登出時遞增使舊 token 失效
     pub exp: usize, // 過期時間 (epoch secs)
 }
 
@@ -32,17 +33,19 @@ pub fn verify_password(password: &str, hash: &str) -> bool {
         .is_ok()
 }
 
-/// 簽發 JWT。exp 為秒數（預設 7 天）。
+/// 簽發 JWT。exp 為秒數（預設 7 天）。ver 為 token_version。
 pub fn sign_token(
     secret: &str,
     user_id: i64,
     is_admin: bool,
+    ver: i32,
     ttl_secs: usize,
 ) -> anyhow::Result<String> {
     let exp = chrono::Utc::now().timestamp() as usize + ttl_secs;
     let claims = Claims {
         sub: user_id,
         is_admin,
+        ver,
         exp,
     };
     encode(
@@ -78,15 +81,16 @@ mod tests {
     #[test]
     fn jwt_roundtrip() {
         let secret = "test-secret";
-        let token = sign_token(secret, 42, true, 3600).unwrap();
+        let token = sign_token(secret, 42, true, 0, 3600).unwrap();
         let claims = verify_token(secret, &token).unwrap();
         assert_eq!(claims.sub, 42);
         assert!(claims.is_admin);
+        assert_eq!(claims.ver, 0);
     }
 
     #[test]
     fn jwt_rejects_bad_secret() {
-        let token = sign_token("secret-a", 1, false, 3600).unwrap();
+        let token = sign_token("secret-a", 1, false, 0, 3600).unwrap();
         assert!(verify_token("secret-b", &token).is_err());
     }
 }

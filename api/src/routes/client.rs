@@ -7,7 +7,7 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::{AppState, AuthUser};
+use super::{AppState, AuthUser, ClientIp};
 use crate::error::ApiError;
 use crate::models::User;
 
@@ -93,6 +93,7 @@ pub async fn login_options(State(_state): State<AppState>) -> Result<Json<Value>
 
 pub async fn login(
     State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
     Json(body): Json<LoginRequest>,
 ) -> Result<Json<Value>, ApiError> {
     // 支援 type: account（帳密）、email_code（email 驗證碼）、oauth（OIDC，個人版回未支援）。
@@ -125,6 +126,23 @@ pub async fn login(
         return Err(ApiError::forbidden("Account disabled"));
     }
 
+    // IP 白名單檢查：若使用者設了白名單，來源 IP 必須在其中
+    if let Some(wl) = user.ip_whitelist.as_deref() {
+        if !wl.trim().is_empty() && !ip_allowed(&ip, wl) {
+            // 寫 alarm 日誌
+            let _ = sqlx::query(
+                "INSERT INTO audit_logs (kind, action, detail) VALUES ('alarm', 'ip_whitelist', ?)",
+            )
+            .bind(format!(
+                "Login from {} denied for user '{}' (not in whitelist)",
+                ip, user.name
+            ))
+            .execute(&state.pool)
+            .await;
+            return Err(ApiError::forbidden("IP not in whitelist"));
+        }
+    }
+
     // 2FA：若使用者已啟用 TOTP，且本次未帶 tfaCode，則要求 2FA。
     if user.tfa_enabled && body.tfaCode.is_empty() {
         // 先驗證帳密，回 type:"tfa_required"，用戶端會帶 tfaCode 再來。
@@ -147,8 +165,13 @@ pub async fn login(
         return Err(ApiError::bad_request("验证码错误"));
     }
 
-    let token =
-        crate::auth::sign_token(&state.cfg.jwt_secret, user.id, user.is_admin, 7 * 24 * 3600)?;
+    let token = crate::auth::sign_token(
+        &state.cfg.jwt_secret,
+        user.id,
+        user.is_admin,
+        user.token_version,
+        7 * 24 * 3600,
+    )?;
 
     // 登記設備
     register_device(&state, &user, &body).await;
@@ -495,6 +518,31 @@ async fn insert_audit(state: &AppState, kind: &str, body: &Value) -> Result<(), 
         .execute(&state.pool)
         .await?;
     Ok(())
+}
+
+/// 檢查 IP 是否在白名單內。白名單為逗號分隔的 IP 或 CIDR。
+fn ip_allowed(ip: &str, whitelist: &str) -> bool {
+    let Ok(parsed) = ip.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    whitelist.split(',').any(|entry| {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            return false;
+        }
+        // 支援 CIDR（如 192.168.1.0/24）
+        if entry.contains('/') {
+            if let Ok(net) = entry.parse::<ipnet::IpNet>() {
+                return net.contains(&parsed);
+            }
+            return false;
+        }
+        // 純 IP
+        entry
+            .parse::<std::net::IpAddr>()
+            .map(|e| e == parsed)
+            .unwrap_or(false)
+    })
 }
 
 /// 暴力破解偵測：記錄失敗登入，若同一帳號在 1 分鐘內失敗超過 5 次則寫入 alarm 日誌。

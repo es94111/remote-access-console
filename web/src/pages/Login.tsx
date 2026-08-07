@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { api, setToken } from '../api';
+import { api, setSession, setToken } from '../api';
 
 export default function Login() {
   const [username, setUsername] = useState('');
@@ -16,6 +16,7 @@ export default function Login() {
     try {
       const resp = await api.adminLogin(username, password);
       setToken(resp.access_token);
+      setSession(resp.user);
       nav('/');
     } catch (err) {
       setError(err instanceof Error ? err.message : '登入失敗');

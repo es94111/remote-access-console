@@ -1,6 +1,8 @@
 // 管理 API client。token 存 localStorage。
 
 const TOKEN_KEY = 'rustdesk_admin_token';
+const PERMS_KEY = 'rustdesk_admin_perms';
+const IS_ADMIN_KEY = 'rustdesk_admin_is_admin';
 
 export function getToken(): string | null {
   return localStorage.getItem(TOKEN_KEY);
@@ -8,6 +10,26 @@ export function getToken(): string | null {
 export function setToken(t: string | null) {
   if (t) localStorage.setItem(TOKEN_KEY, t);
   else localStorage.removeItem(TOKEN_KEY);
+}
+
+export function getPerms(): string[] {
+  try {
+    return JSON.parse(localStorage.getItem(PERMS_KEY) || '[]');
+  } catch {
+    return [];
+  }
+}
+export function getIsAdmin(): boolean {
+  return localStorage.getItem(IS_ADMIN_KEY) === '1';
+}
+export function setSession(user: { is_admin: boolean; permissions: string[] }) {
+  localStorage.setItem(IS_ADMIN_KEY, user.is_admin ? '1' : '0');
+  localStorage.setItem(PERMS_KEY, JSON.stringify(user.permissions || []));
+}
+export function clearSession() {
+  localStorage.removeItem(TOKEN_KEY);
+  localStorage.removeItem(PERMS_KEY);
+  localStorage.removeItem(IS_ADMIN_KEY);
 }
 
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
@@ -43,6 +65,9 @@ export interface User {
   email_verified: boolean;
   group_id: number | null;
   group_name: string | null;
+  role_id: number | null;
+  token_version: number;
+  ip_whitelist: string | null;
 }
 
 export interface Device {
@@ -92,7 +117,7 @@ export interface AuditLog {
 
 export interface AdminLoginResp {
   access_token: string;
-  user: { name: string; display_name: string; is_admin: boolean };
+  user: { name: string; display_name: string; is_admin: boolean; permissions: string[] };
 }
 
 // ---------- 管理端點 ----------
@@ -119,6 +144,15 @@ export const api = {
   },
   assignUserGroup(guid: string, group_guid: string) {
     return request<unknown>(`/users/${guid}/group`, { method: 'POST', body: JSON.stringify({ group_guid }) });
+  },
+  forceLogout(guid: string) {
+    return request<unknown>(`/users/${guid}/force-logout`, { method: 'POST', body: '{}' });
+  },
+  assignUserRole(guid: string, role_guid: string) {
+    return request<unknown>(`/users/${guid}/role`, { method: 'POST', body: JSON.stringify({ role_guid }) });
+  },
+  setIpWhitelist(guid: string, whitelist: string) {
+    return request<unknown>(`/users/${guid}/ip-whitelist`, { method: 'POST', body: JSON.stringify({ whitelist }) });
   },
 
   listDevices() {
@@ -210,6 +244,14 @@ export const api = {
   },
   removeGroupAccess(body: { from_group_guid: string; to_group_guid: string }) {
     return request<unknown>('/admin/groups/access', { method: 'DELETE', body: JSON.stringify(body) });
+  },
+
+  // 全域設定
+  getAuditRetention() {
+    return request<{ audit_retention_days: number }>('/admin/settings/audit-retention');
+  },
+  setAuditRetention(days: number) {
+    return request<{ audit_retention_days: number }>('/admin/settings/audit-retention', { method: 'POST', body: JSON.stringify({ days }) });
   },
 };
 

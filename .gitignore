@@ -16,3 +16,6 @@ data/
 .DS_Store
 Thumbs.db
 .gstack/
+
+# 本地工具設定與工作筆記
+.claude/

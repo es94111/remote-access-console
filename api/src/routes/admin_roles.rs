@@ -6,7 +6,7 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::{AdminUser, AppState};
+use super::{require_perm, AppState, ConsoleUser};
 use crate::error::ApiError;
 use crate::models::AdminRole;
 
@@ -36,8 +36,9 @@ impl From<AdminRole> for RoleOut {
 
 pub async fn list_roles(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    user: ConsoleUser,
 ) -> Result<Json<Vec<RoleOut>>, ApiError> {
+    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "roles:list").await?;
     let roles: Vec<AdminRole> = sqlx::query_as("SELECT * FROM admin_roles ORDER BY id")
         .fetch_all(&state.pool)
         .await?;
@@ -46,9 +47,10 @@ pub async fn list_roles(
 
 pub async fn create_role(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    user: ConsoleUser,
     Json(body): Json<CreateRoleReq>,
 ) -> Result<Json<Value>, ApiError> {
+    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "roles:create").await?;
     if body.name.is_empty() {
         return Err(ApiError::bad_request("name 不能为空"));
     }
@@ -64,9 +66,10 @@ pub async fn create_role(
 
 pub async fn delete_role(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    user: ConsoleUser,
     Path(guid): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "roles:delete").await?;
     let res = sqlx::query("DELETE FROM admin_roles WHERE guid = ?")
         .bind(&guid)
         .execute(&state.pool)
@@ -79,10 +82,11 @@ pub async fn delete_role(
 
 pub async fn update_role(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    user: ConsoleUser,
     Path(guid): Path<String>,
     Json(body): Json<CreateRoleReq>,
 ) -> Result<Json<Value>, ApiError> {
+    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "roles:update").await?;
     let res = sqlx::query("UPDATE admin_roles SET name = ?, perms = ? WHERE guid = ?")
         .bind(&body.name)
         .bind(&body.perms)

@@ -33,6 +33,7 @@ async fn test_app() -> axum::Router {
 /// 清空資料表，避免測試間互相污染。
 async fn reset_tables(pool: &sqlx::MySqlPool) {
     for t in [
+        "settings",
         "group_access",
         "user_groups",
         "device_groups",
@@ -545,4 +546,160 @@ async fn groups_and_access_crud() {
     )
     .await;
     assert_eq!(s, StatusCode::OK);
+}
+
+/// 強制登出：force-logout 後舊 token 失效。
+#[tokio::test]
+async fn force_logout_invalidates_token() {
+    let app = test_app().await;
+    let token = get_admin_token(&app).await;
+    let guid = create_user(&app, &token, "eve", "pw").await;
+
+    // eve 登入取得 token
+    let (_, login) = post_json(
+        &app,
+        "/api/login",
+        None,
+        json!({"username":"eve","password":"pw","id":"e","uuid":"u","type":"account"}),
+    )
+    .await;
+    let eve_token = login["access_token"].as_str().unwrap().to_string();
+
+    // eve 的 token 有效
+    let (s1, _) = post_json(&app, "/api/ab/get", Some(&eve_token), json!({})).await;
+    assert_eq!(s1, StatusCode::OK);
+
+    // 管理員強制登出 eve
+    let (s2, v2) = post_json(
+        &app,
+        &format!("/api/users/{guid}/force-logout"),
+        Some(&token),
+        json!({}),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK, "{v2}");
+
+    // eve 的舊 token 失效
+    let (s3, v3) = post_json(&app, "/api/ab/get", Some(&eve_token), json!({})).await;
+    assert_eq!(s3, StatusCode::UNAUTHORIZED, "{v3}");
+}
+
+/// IP 白名單：白名單外 IP 登入被拒。
+#[tokio::test]
+async fn ip_whitelist_blocks_login() {
+    let app = test_app().await;
+    let token = get_admin_token(&app).await;
+    let guid = create_user(&app, &token, "frank", "pw").await;
+
+    // 設定白名單為 10.0.0.0/8（測試來源 IP 是 0.0.0.0，不在內）
+    let (s, v) = post_json(
+        &app,
+        &format!("/api/users/{guid}/ip-whitelist"),
+        Some(&token),
+        json!({"whitelist":"10.0.0.0/8"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    // frank 登入被拒（來源 0.0.0.0 不在 10.0.0.0/8）
+    let (s2, v2) = post_json(
+        &app,
+        "/api/login",
+        None,
+        json!({"username":"frank","password":"pw","id":"f","uuid":"u","type":"account"}),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::FORBIDDEN, "{v2}");
+
+    // 清除白名單後可登入
+    let (s3, _) = post_json(
+        &app,
+        &format!("/api/users/{guid}/ip-whitelist"),
+        Some(&token),
+        json!({"whitelist":""}),
+    )
+    .await;
+    assert_eq!(s3, StatusCode::OK);
+    let (s4, v4) = post_json(
+        &app,
+        "/api/login",
+        None,
+        json!({"username":"frank","password":"pw","id":"f","uuid":"u","type":"account"}),
+    )
+    .await;
+    assert_eq!(s4, StatusCode::OK, "{v4}");
+}
+
+/// 角色權限強制：非管理員無權限被拒。
+#[tokio::test]
+async fn role_permission_enforced() {
+    let app = test_app().await;
+    let token = get_admin_token(&app).await;
+
+    // 建立一個只有 devices:list 的角色
+    let (_, v) = post_json(
+        &app,
+        "/api/admin/roles",
+        Some(&token),
+        json!({"name":"device-viewer","perms":"devices:list"}),
+    )
+    .await;
+    let role_guid = v["guid"].as_str().unwrap().to_string();
+
+    // 建立使用者並指派角色
+    let user_guid = create_user(&app, &token, "gina", "pw").await;
+    let (s, v) = post_json(
+        &app,
+        &format!("/api/users/{user_guid}/role"),
+        Some(&token),
+        json!({"role_guid": role_guid}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    // gina 登入後台
+    let (_, login) = post_json(
+        &app,
+        "/api/admin/login",
+        None,
+        json!({"username":"gina","password":"pw"}),
+    )
+    .await;
+    let gina_token = login["access_token"].as_str().unwrap().to_string();
+
+    // gina 可看設備（有 devices:list）
+    let (s1, _) = get_json(&app, "/api/devices", Some(&gina_token)).await;
+    assert_eq!(s1, StatusCode::OK);
+
+    // gina 不能看使用者（無 users:list）
+    let (s2, v2) = get_json(&app, "/api/users", Some(&gina_token)).await;
+    assert_eq!(s2, StatusCode::FORBIDDEN, "{v2}");
+}
+
+/// 審計輪替設定 CRUD。
+#[tokio::test]
+async fn audit_retention_settings() {
+    let app = test_app().await;
+    let token = get_admin_token(&app).await;
+
+    // 預設 90
+    let (s, v) = get_json(&app, "/api/admin/settings/audit-retention", Some(&token)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["audit_retention_days"], 90);
+
+    // 設定為 30
+    let (s2, v2) = post_json(
+        &app,
+        "/api/admin/settings/audit-retention",
+        Some(&token),
+        json!({"days":30}),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK, "{v2}");
+    assert_eq!(v2["audit_retention_days"], 30);
+
+    // 讀回
+    let (s3, v3) = get_json(&app, "/api/admin/settings/audit-retention", Some(&token)).await;
+    assert_eq!(s3, StatusCode::OK, "{v3}");
+    assert_eq!(v3["audit_retention_days"], 30);
 }

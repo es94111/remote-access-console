@@ -7,7 +7,7 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::{AdminUser, AppState};
+use super::{require_perm, AppState, ConsoleUser};
 use crate::error::ApiError;
 
 // ---------- 使用者群組 ----------
@@ -30,8 +30,9 @@ pub struct CreateGroupReq {
 /// 列表（含成員數）。
 pub async fn list_user_groups(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    user: ConsoleUser,
 ) -> Result<Json<Vec<UserGroupOut>>, ApiError> {
+    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "groups:list").await?;
     let rows = sqlx::query_as::<_, (String, String, Option<String>, i64)>(
         "SELECT g.guid, g.name, g.note, COUNT(u.id) AS member_count
          FROM user_groups g
@@ -55,9 +56,10 @@ pub async fn list_user_groups(
 
 pub async fn create_user_group(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    user: ConsoleUser,
     Json(body): Json<CreateGroupReq>,
 ) -> Result<Json<Value>, ApiError> {
+    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "groups:create").await?;
     if body.name.is_empty() {
         return Err(ApiError::bad_request("name 不能为空"));
     }
@@ -77,9 +79,10 @@ pub async fn create_user_group(
 
 pub async fn delete_user_group(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    user: ConsoleUser,
     Path(guid): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "groups:delete").await?;
     let res = sqlx::query("DELETE FROM user_groups WHERE guid = ?")
         .bind(&guid)
         .execute(&state.pool)
@@ -103,8 +106,9 @@ pub struct DeviceGroupOut {
 /// 列表（含設備數）。
 pub async fn list_device_groups(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    user: ConsoleUser,
 ) -> Result<Json<Vec<DeviceGroupOut>>, ApiError> {
+    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "groups:list").await?;
     let rows = sqlx::query_as::<_, (String, String, Option<String>, i64)>(
         "SELECT g.guid, g.name, g.note, COUNT(d.id) AS device_count
          FROM device_groups g
@@ -128,9 +132,10 @@ pub async fn list_device_groups(
 
 pub async fn create_device_group(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    user: ConsoleUser,
     Json(body): Json<CreateGroupReq>,
 ) -> Result<Json<Value>, ApiError> {
+    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "groups:create").await?;
     if body.name.is_empty() {
         return Err(ApiError::bad_request("name 不能为空"));
     }
@@ -150,9 +155,10 @@ pub async fn create_device_group(
 
 pub async fn delete_device_group(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    user: ConsoleUser,
     Path(guid): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "groups:delete").await?;
     let res = sqlx::query("DELETE FROM device_groups WHERE guid = ?")
         .bind(&guid)
         .execute(&state.pool)
@@ -183,8 +189,9 @@ pub struct AccessReq {
 /// 列出所有跨群組存取規則（含群組名稱）。
 pub async fn list_access(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    user: ConsoleUser,
 ) -> Result<Json<Vec<GroupAccessOut>>, ApiError> {
+    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "groups:list").await?;
     let rows = sqlx::query_as::<_, (i64, String, String, String, String)>(
         "SELECT ga.id, f.guid, f.name, t.guid, t.name
          FROM group_access ga
@@ -210,9 +217,10 @@ pub async fn list_access(
 /// 新增一條跨群組存取規則。
 pub async fn add_access(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    user: ConsoleUser,
     Json(body): Json<AccessReq>,
 ) -> Result<Json<Value>, ApiError> {
+    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "groups:update").await?;
     if body.from_group_guid == body.to_group_guid {
         return Err(ApiError::bad_request("不能设置群组访问自身"));
     }
@@ -238,9 +246,10 @@ pub async fn add_access(
 /// 移除一條跨群組存取規則。
 pub async fn remove_access(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    user: ConsoleUser,
     Json(body): Json<AccessReq>,
 ) -> Result<Json<Value>, ApiError> {
+    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "groups:update").await?;
     let from_id: (i64,) = sqlx::query_as("SELECT id FROM user_groups WHERE guid = ?")
         .bind(&body.from_group_guid)
         .fetch_optional(&state.pool)
