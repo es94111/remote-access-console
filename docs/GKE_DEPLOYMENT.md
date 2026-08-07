@@ -344,9 +344,9 @@ kubectl -n rustdesk exec deployment/rustdesk-core -c rustdesk-server -- \
 
 日常 Docker Image 更新、驗證及回復的完整操作流程，請參考 [GKE Docker Image 更新與回復手冊](GKE_DOCKER_IMAGE_UPDATE.md)。
 
-目前 RustDesk core 固定為官方 `rustdesk-server-s6:1.1.16`；API／Web 沿用專案現有的 `latest` 映像。正式環境建議把 API／Web 也固定到已驗證的版本或 image digest。
+目前 RustDesk core 固定為官方 `rustdesk-server-s6:1.1.16`；API／Web 則固定到已驗證的 image digest。即使 Docker Hub 的 `latest` 更新，GKE 也不會在未修改 Deployment 時自行換版。
 
-更新前先備份，再修改 `deploy/gke/workloads.yaml` 的 image tag 並執行：
+更新前先備份，以 `docker buildx imagetools inspect IMAGE:TAG` 找出新版 `linux/amd64` digest，修改 `deploy/gke/workloads.yaml` 的 `image` 後再執行：
 
 ```bash
 kubectl apply -f deploy/gke/workloads.yaml
