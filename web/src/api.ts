@@ -41,6 +41,8 @@ export interface User {
   status: number; // 0=disabled,1=normal
   tfa_enabled: boolean;
   email_verified: boolean;
+  group_id: number | null;
+  group_name: string | null;
 }
 
 export interface Device {
@@ -52,6 +54,30 @@ export interface Device {
   last_online: string | null;
   note: string | null;
   status: number;
+  device_group_id: number | null;
+  device_group_name: string | null;
+}
+
+export interface UserGroup {
+  guid: string;
+  name: string;
+  note: string | null;
+  member_count: number;
+}
+
+export interface DeviceGroup {
+  guid: string;
+  name: string;
+  note: string | null;
+  device_count: number;
+}
+
+export interface GroupAccess {
+  id: number;
+  from_group_guid: string;
+  from_group_name: string;
+  to_group_guid: string;
+  to_group_name: string;
 }
 
 export interface AuditLog {
@@ -91,6 +117,9 @@ export const api = {
   setUserStatus(guid: string, action: 'disable' | 'enable') {
     return request<unknown>(`/users/${guid}/${action}`, { method: 'POST', body: '{}' });
   },
+  assignUserGroup(guid: string, group_guid: string) {
+    return request<unknown>(`/users/${guid}/group`, { method: 'POST', body: JSON.stringify({ group_guid }) });
+  },
 
   listDevices() {
     return request<{ devices: Device[] }>('/devices');
@@ -100,6 +129,9 @@ export const api = {
   },
   setDeviceStatus(guid: string, action: 'disable' | 'enable') {
     return request<unknown>(`/devices/${guid}/${action}`, { method: 'POST', body: '{}' });
+  },
+  assignDeviceGroup(guid: string, group_guid: string) {
+    return request<unknown>(`/devices/${guid}/group`, { method: 'POST', body: JSON.stringify({ group_guid }) });
   },
 
   listAudits(kind: 'conn' | 'file' | 'alarm' | 'console') {
@@ -149,6 +181,35 @@ export const api = {
   },
   unshareAb(guid: string, body: { share_type: string; target: string; perm: string }) {
     return request<unknown>(`/admin/ab/${guid}/unshare`, { method: 'POST', body: JSON.stringify(body) });
+  },
+
+  // 群組與跨群組存取
+  listUserGroups() {
+    return request<UserGroup[]>('/admin/groups/users');
+  },
+  createUserGroup(body: { name: string; note?: string }) {
+    return request<{ guid: string }>('/admin/groups/users', { method: 'POST', body: JSON.stringify(body) });
+  },
+  deleteUserGroup(guid: string) {
+    return request<unknown>(`/admin/groups/users/${guid}`, { method: 'DELETE' });
+  },
+  listDeviceGroups() {
+    return request<DeviceGroup[]>('/admin/groups/devices');
+  },
+  createDeviceGroup(body: { name: string; note?: string }) {
+    return request<{ guid: string }>('/admin/groups/devices', { method: 'POST', body: JSON.stringify(body) });
+  },
+  deleteDeviceGroup(guid: string) {
+    return request<unknown>(`/admin/groups/devices/${guid}`, { method: 'DELETE' });
+  },
+  listGroupAccess() {
+    return request<GroupAccess[]>('/admin/groups/access');
+  },
+  addGroupAccess(body: { from_group_guid: string; to_group_guid: string }) {
+    return request<unknown>('/admin/groups/access', { method: 'POST', body: JSON.stringify(body) });
+  },
+  removeGroupAccess(body: { from_group_guid: string; to_group_guid: string }) {
+    return request<unknown>('/admin/groups/access', { method: 'DELETE', body: JSON.stringify(body) });
   },
 };
 

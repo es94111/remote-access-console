@@ -8,6 +8,7 @@ import DevicesPage from './pages/Devices';
 import AuditsPage from './pages/Audits';
 import AddressBooksPage from './pages/AddressBooks';
 import RolesPage from './pages/Roles';
+import GroupsPage from './pages/Groups';
 
 function Layout() {
   const { pathname } = useLocation();
@@ -20,6 +21,7 @@ function Layout() {
         <Link to="/devices" className={pathname.startsWith('/devices') ? 'active' : ''}>設備</Link>
         <Link to="/audits" className={pathname.startsWith('/audits') ? 'active' : ''}>審計日誌</Link>
         <Link to="/addressbooks" className={pathname.startsWith('/addressbooks') ? 'active' : ''}>通訊錄</Link>
+        <Link to="/groups" className={pathname.startsWith('/groups') ? 'active' : ''}>群組</Link>
         <Link to="/roles" className={pathname.startsWith('/roles') ? 'active' : ''}>管理角色</Link>
         <button className="logout" onClick={() => { setToken(null); window.location.href = '/login'; }}>
           登出
@@ -32,6 +34,7 @@ function Layout() {
           <Route path="/devices" element={<DevicesPage />} />
           <Route path="/audits" element={<AuditsPage />} />
           <Route path="/addressbooks" element={<AddressBooksPage />} />
+          <Route path="/groups" element={<GroupsPage />} />
           <Route path="/roles" element={<RolesPage />} />
         </Routes>
       </main>
