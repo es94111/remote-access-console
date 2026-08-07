@@ -1,0 +1,131 @@
+# Caddy 在與 RustDesk 相同的 regional static IP 上提供 HTTPS。
+# 套用前把 REPLACE_WITH_PUBLIC_DOMAIN 換成實際網域。
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: caddy-data
+  namespace: rustdesk
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: standard-rwo
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: caddy-config
+  namespace: rustdesk
+data:
+  Caddyfile: |
+    REPLACE_WITH_PUBLIC_DOMAIN {
+        encode zstd gzip
+        reverse_proxy web:80
+
+        header {
+            Strict-Transport-Security "max-age=31536000; includeSubDomains"
+            X-Content-Type-Options "nosniff"
+            X-Frame-Options "DENY"
+            Referrer-Policy "strict-origin-when-cross-origin"
+        }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rustdesk-admin-edge
+  namespace: rustdesk
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: rustdesk-admin-edge
+  template:
+    metadata:
+      labels:
+        app: rustdesk-admin-edge
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: caddy
+          image: caddy:2.10.2-alpine
+          imagePullPolicy: IfNotPresent
+          args:
+            - caddy
+            - run
+            - --config
+            - /etc/caddy/Caddyfile
+            - --adapter
+            - caddyfile
+          ports:
+            - name: http
+              containerPort: 80
+              protocol: TCP
+            - name: https
+              containerPort: 443
+              protocol: TCP
+          startupProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: 5
+            failureThreshold: 30
+          readinessProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              cpu: 250m
+              memory: 256Mi
+          volumeMounts:
+            - name: caddy-config
+              mountPath: /etc/caddy
+              readOnly: true
+            - name: caddy-data
+              mountPath: /data
+      volumes:
+        - name: caddy-config
+          configMap:
+            name: caddy-config
+        - name: caddy-data
+          persistentVolumeClaim:
+            claimName: caddy-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rustdesk-admin-edge
+  namespace: rustdesk
+  annotations:
+    networking.gke.io/load-balancer-ip-addresses: rustdesk-server-ip
+    cloud.google.com/network-tier: Premium
+spec:
+  type: LoadBalancer
+  loadBalancerClass: networking.gke.io/l4-regional-external
+  externalTrafficPolicy: Local
+  selector:
+    app: rustdesk-admin-edge
+  ports:
+    - name: http
+      protocol: TCP
+      port: 80
+      targetPort: 80
+    - name: https
+      protocol: TCP
+      port: 443
+      targetPort: 443

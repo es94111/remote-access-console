@@ -1,8 +1,8 @@
 //! 管理端點 — 使用者管理。路徑掛在 /api/users 底下。
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::Json;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::{require_perm, AppState, ConsoleUser};
@@ -21,15 +21,88 @@ pub struct CreateUserReq {
     pub is_admin: bool,
 }
 
-#[derive(Serialize)]
-pub struct UserList {
-    pub users: Vec<UserOut>,
+#[derive(Default, Deserialize)]
+pub struct UserListQuery {
+    pub current: Option<usize>,
+    #[serde(rename = "pageSize")]
+    pub page_size: Option<usize>,
+    // RustDesk 群組面板會以 `accessible=` 取得目前帳號可存取的使用者。
+    pub accessible: Option<String>,
+    pub status: Option<i8>,
 }
+
+type AccessibleUserRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    i8,
+    bool,
+);
 
 pub async fn list_users(
     State(state): State<AppState>,
     user: ConsoleUser,
-) -> Result<Json<UserList>, ApiError> {
+    Query(query): Query<UserListQuery>,
+) -> Result<Json<Value>, ApiError> {
+    if query.accessible.is_some() {
+        let status = query.status.unwrap_or(1);
+        let rows: Vec<AccessibleUserRow> = if user.0.is_admin {
+            sqlx::query_as(
+                "SELECT name, display_name, avatar, email, guid, note, status, is_admin
+                     FROM users WHERE status = ? ORDER BY id",
+            )
+            .bind(status)
+            .fetch_all(&state.pool)
+            .await?
+        } else {
+            sqlx::query_as(
+                "SELECT DISTINCT u.name, u.display_name, u.avatar, u.email, u.guid,
+                            u.note, u.status, u.is_admin
+                     FROM users u
+                     JOIN users me ON me.id = ?
+                     LEFT JOIN group_access ga
+                       ON ga.from_group_id = me.group_id AND ga.to_group_id = u.group_id
+                     WHERE u.status = ?
+                       AND (u.id = me.id
+                            OR (me.group_id IS NOT NULL AND u.group_id = me.group_id)
+                            OR ga.id IS NOT NULL)
+                     ORDER BY u.name",
+            )
+            .bind(user.0.sub)
+            .bind(status)
+            .fetch_all(&state.pool)
+            .await?
+        };
+
+        let total = rows.len();
+        let page_size = query.page_size.unwrap_or(100).clamp(1, 500);
+        let current = query.current.unwrap_or(1).max(1);
+        let start = (current - 1).saturating_mul(page_size).min(total);
+        let data: Vec<Value> = rows
+            .into_iter()
+            .skip(start)
+            .take(page_size)
+            .map(
+                |(name, display_name, avatar, email, guid, note, status, is_admin)| {
+                    json!({
+                        "name": name,
+                        "display_name": display_name,
+                        "avatar": avatar,
+                        "email": email,
+                        "guid": guid,
+                        "note": note,
+                        "status": status,
+                        "is_admin": is_admin,
+                    })
+                },
+            )
+            .collect();
+        return Ok(Json(json!({ "total": total, "data": data })));
+    }
+
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "users:list").await?;
     let rows = sqlx::query_as::<
         _,
@@ -98,7 +171,7 @@ pub async fn list_users(
             },
         )
         .collect();
-    Ok(Json(UserList { users }))
+    Ok(Json(json!({ "users": users })))
 }
 
 pub async fn create_user(

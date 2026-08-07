@@ -113,7 +113,9 @@ async fn run_migrations(pool: &MySqlPool) -> anyhow::Result<()> {
             device_id INT,
             kind VARCHAR(16) NOT NULL DEFAULT 'conn' COMMENT 'conn/file/alarm/console',
             action VARCHAR(64) NOT NULL DEFAULT '',
-            detail TEXT
+            detail TEXT,
+            nonce VARCHAR(36),
+            UNIQUE KEY uq_audit_nonce (nonce)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
         "#,
     )
@@ -234,6 +236,16 @@ async fn run_migrations(pool: &MySqlPool) -> anyhow::Result<()> {
     )
     .await?;
 
+    // 新版客戶端會在審計事件附 nonce，重試時以此去重。
+    ensure_column(pool, "audit_logs", "nonce", "ADD COLUMN nonce VARCHAR(36)").await?;
+    ensure_index(
+        pool,
+        "audit_logs",
+        "uq_audit_nonce",
+        "ADD UNIQUE INDEX uq_audit_nonce (nonce)",
+    )
+    .await?;
+
     // 全域設定表（key/value）：審計輪替天數等
     sqlx::query(
         r#"
@@ -314,6 +326,25 @@ async fn ensure_column(pool: &MySqlPool, table: &str, col: &str, ddl: &str) -> a
     )
     .bind(table)
     .bind(col)
+    .fetch_one(pool)
+    .await?;
+    let n: i64 = row.try_get("n")?;
+    if n == 0 {
+        sqlx::query(&format!("ALTER TABLE `{table}` {ddl}"))
+            .execute(pool)
+            .await?;
+    }
+    Ok(())
+}
+
+/// 若資料表缺該索引則補上。
+async fn ensure_index(pool: &MySqlPool, table: &str, index: &str, ddl: &str) -> anyhow::Result<()> {
+    let row = sqlx::query(
+        "SELECT COUNT(*) AS n FROM information_schema.STATISTICS
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND INDEX_NAME = ?",
+    )
+    .bind(table)
+    .bind(index)
     .fetch_one(pool)
     .await?;
     let n: i64 = row.try_get("n")?;

@@ -1,6 +1,6 @@
-import { useState } from 'react';
+import { useSyncExternalStore } from 'react';
 import { Link, Navigate, Route, Routes, useLocation } from 'react-router-dom';
-import { clearSession, getIsAdmin, getPerms, getToken } from './api';
+import { clearSession, getIsAdmin, getPerms, getSessionSnapshot, subscribeSessionChanged } from './api';
 import LoginPage from './pages/Login';
 import RegisterPage from './pages/Register';
 import DashboardPage from './pages/Dashboard';
@@ -60,7 +60,8 @@ function Layout() {
 }
 
 export default function App() {
-  const [authed] = useState<boolean>(() => !!getToken());
+  const token = useSyncExternalStore(subscribeSessionChanged, getSessionSnapshot, () => '');
+  const authed = !!token;
   return (
     <Routes>
       <Route path="/login" element={authed ? <Navigate to="/" /> : <LoginPage />} />

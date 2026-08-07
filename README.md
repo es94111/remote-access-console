@@ -69,12 +69,16 @@ docker compose up -d
 docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 ```
 
-## 用戶端連線設定
+## Google Kubernetes Engine 部署
+
+若要部署到 Google Cloud，請參考 [GKE Autopilot 完整部署教學](docs/GKE_DEPLOYMENT.md)。教學包含固定 IP、RustDesk TCP/UDP Load Balancer、HTTPS 管理後台、Persistent Disk、成本說明、備份與排錯步驟，並可直接使用 `deploy/gke/` 內的 Kubernetes 設定檔。採用此架構時，ID 伺服器、Relay 與 HTTPS API 可以使用同一個網域；設定方式以 GKE 教學為準。
+
+## Docker Compose 用戶端連線設定
 
 1. 開啟 RustDesk 用戶端 → 設定 → 網路。
 2. **ID 伺服器**：填你的 hbbs 主機（如 `hbbs.example.com`）。
-3. **Key**：若 `-k _` 則留空；否則填 hbbs 產生的公鑰。
-4. **Relay**：`hbbr.example.com`。
+3. **Key**：填入 hbbs 產生的公鑰（`data/hbbs/id_ed25519.pub`）；只有明確以 `-k ""` 關閉金鑰要求時才留空。
+4. **Relay**：可留空（會沿用 ID 伺服器主機）；若另設主機才填 `hbbr.example.com:21117`。
 5. API 伺服器會自動推導為 `http://hbbs.example.com:21114`。
 
 用戶端首次連線會要求帳號密碼登入（即管理後台建立的使用者），登入後即可同步通訊錄。

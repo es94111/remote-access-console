@@ -40,7 +40,7 @@ pub async fn list_devices(
             Option<i64>,
             String,
             String,
-            Option<String>,
+            Option<chrono::NaiveDateTime>,
             Option<String>,
             i8,
             Option<i64>,
