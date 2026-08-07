@@ -1,232 +1,310 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api, DeviceGroup, GroupAccess, UserGroup } from '../api';
+import Icon from '../components/Icon';
+import Modal from '../components/Modal';
+import { Alert, AsyncSection, EmptyState } from '../components/Feedback';
+import { Field, SelectField, SubmitButton } from '../components/Form';
+import { Card, PageHeader } from '../components/Page';
+
+type GroupKind = 'user' | 'device';
+
+const KIND_META: Record<GroupKind, { title: string; unit: string }> = {
+  user: { title: '使用者群組', unit: '成員' },
+  device: { title: '設備群組', unit: '設備' },
+};
 
 export default function Groups() {
   const [userGroups, setUserGroups] = useState<UserGroup[]>([]);
   const [deviceGroups, setDeviceGroups] = useState<DeviceGroup[]>([]);
   const [access, setAccess] = useState<GroupAccess[]>([]);
   const [error, setError] = useState('');
+  const [actionError, setActionError] = useState('');
+  const [loading, setLoading] = useState(true);
 
-  // 新增表單狀態
-  const [showUserGroupForm, setShowUserGroupForm] = useState(false);
-  const [ugName, setUgName] = useState('');
-  const [ugNote, setUgNote] = useState('');
-  const [showDeviceGroupForm, setShowDeviceGroupForm] = useState(false);
-  const [dgName, setDgName] = useState('');
-  const [dgNote, setDgNote] = useState('');
-  // 跨群組存取
+  const [formKind, setFormKind] = useState<GroupKind | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [gName, setGName] = useState('');
+  const [gNote, setGNote] = useState('');
+
   const [fromGroup, setFromGroup] = useState('');
   const [toGroup, setToGroup] = useState('');
 
   const load = useCallback(async () => {
+    setLoading(true);
+    setError('');
     try {
       const [ugs, dgs, acc] = await Promise.all([
-        api.listUserGroups(),
-        api.listDeviceGroups(),
-        api.listGroupAccess(),
+        api.listUserGroups(), api.listDeviceGroups(), api.listGroupAccess(),
       ]);
       setUserGroups(ugs);
       setDeviceGroups(dgs);
       setAccess(acc);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '載入失敗');
+      setError(err instanceof Error ? err.message : '無法取得群組資料');
+    } finally {
+      setLoading(false);
     }
   }, []);
 
   useEffect(() => { load(); }, [load]);
 
-  async function createUserGroup(e: React.FormEvent) {
+  async function run(fn: () => Promise<unknown>, fallback: string) {
+    setActionError('');
+    try {
+      await fn();
+      await load();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : fallback);
+    }
+  }
+
+  function openForm(kind: GroupKind) {
+    setFormKind(kind);
+    setGName('');
+    setGNote('');
+  }
+
+  async function createGroup(e: React.FormEvent) {
     e.preventDefault();
-    setError('');
+    if (!formKind) return;
+    setActionError('');
+    setSaving(true);
     try {
-      await api.createUserGroup({ name: ugName, note: ugNote });
-      setShowUserGroupForm(false);
-      setUgName(''); setUgNote('');
-      load();
+      const body = { name: gName, note: gNote };
+      await (formKind === 'user' ? api.createUserGroup(body) : api.createDeviceGroup(body));
+      setFormKind(null);
+      await load();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '建立失敗');
+      setActionError(err instanceof Error ? err.message : '建立群組失敗，請確認名稱未重複');
+    } finally {
+      setSaving(false);
     }
   }
 
-  async function removeUserGroup(g: UserGroup) {
-    if (!confirm(`確定刪除使用者群組 ${g.name}？`)) return;
-    try {
-      await api.deleteUserGroup(g.guid);
-      load();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '刪除失敗');
-    }
-  }
-
-  async function createDeviceGroup(e: React.FormEvent) {
-    e.preventDefault();
-    setError('');
-    try {
-      await api.createDeviceGroup({ name: dgName, note: dgNote });
-      setShowDeviceGroupForm(false);
-      setDgName(''); setDgNote('');
-      load();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '建立失敗');
-    }
-  }
-
-  async function removeDeviceGroup(g: DeviceGroup) {
-    if (!confirm(`確定刪除設備群組 ${g.name}？`)) return;
-    try {
-      await api.deleteDeviceGroup(g.guid);
-      load();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '刪除失敗');
-    }
+  function removeGroup(kind: GroupKind, guid: string, name: string) {
+    if (!confirm(`確定刪除${KIND_META[kind].title}「${name}」？群組內的${KIND_META[kind].unit}會變回未分組。`)) return;
+    run(() => (kind === 'user' ? api.deleteUserGroup(guid) : api.deleteDeviceGroup(guid)), '刪除群組失敗');
   }
 
   async function addAccess(e: React.FormEvent) {
     e.preventDefault();
-    setError('');
     if (!fromGroup || !toGroup) return;
-    try {
-      await api.addGroupAccess({ from_group_guid: fromGroup, to_group_guid: toGroup });
-      setFromGroup(''); setToGroup('');
-      load();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '新增失敗');
-    }
+    await run(
+      () => api.addGroupAccess({ from_group_guid: fromGroup, to_group_guid: toGroup }),
+      '新增跨群組存取規則失敗'
+    );
+    setFromGroup('');
+    setToGroup('');
   }
 
-  async function removeAccess(a: GroupAccess) {
+  function removeAccess(a: GroupAccess) {
     if (!confirm(`確定移除「${a.from_group_name} → ${a.to_group_name}」的存取權限？`)) return;
-    try {
-      await api.removeGroupAccess({ from_group_guid: a.from_group_guid, to_group_guid: a.to_group_guid });
-      load();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '移除失敗');
-    }
+    run(
+      () => api.removeGroupAccess({ from_group_guid: a.from_group_guid, to_group_guid: a.to_group_guid }),
+      '移除存取規則失敗'
+    );
   }
 
-  const selectStyle = { padding: '8px', border: '1px solid var(--border)', borderRadius: 6, fontSize: 14, marginRight: 8 };
+  function groupTable(kind: GroupKind, rows: Array<UserGroup | DeviceGroup>) {
+    const meta = KIND_META[kind];
+    return (
+      <div className="table-wrap">
+        <table className="table">
+          <caption className="sr-only">{meta.title}列表</caption>
+          <thead>
+            <tr>
+              <th scope="col">名稱</th>
+              <th scope="col">{meta.unit}數</th>
+              <th scope="col">備註</th>
+              <th scope="col" className="table__actions">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((g) => (
+              <tr key={g.guid}>
+                <td>{g.name}</td>
+                <td className="table__num">
+                  {'member_count' in g ? g.member_count : g.device_count}
+                </td>
+                <td className="text-muted">{g.note || '—'}</td>
+                <td className="table__actions">
+                  <button
+                    type="button"
+                    className="btn btn--sm btn--danger"
+                    onClick={() => removeGroup(kind, g.guid, g.name)}
+                  >
+                    <Icon name="trash" size={14} />刪除
+                  </button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    );
+  }
 
   return (
-    <div>
-      <h2>群組與跨群組存取</h2>
-      <p style={{ fontSize: 13, color: 'var(--muted)', marginBottom: 16 }}>
-        使用者可歸屬一個使用者群組，設備可歸屬一個設備群組。跨群組存取規則可讓特定群組存取另一群組的使用者設備。
-      </p>
+    <>
+      <PageHeader
+        title="群組與跨群組存取"
+        description="使用者可歸屬一個使用者群組，設備可歸屬一個設備群組。跨群組存取規則可讓特定群組存取另一群組使用者的設備。"
+      />
 
-      {error && <div className="status error">{error}</div>}
+      {actionError && <Alert tone="error">{actionError}</Alert>}
 
-      {/* 使用者群組 */}
-      <div className="card" style={{ marginBottom: 16 }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
-          <h3>使用者群組</h3>
-          <button className="btn primary sm" onClick={() => setShowUserGroupForm(!showUserGroupForm)}>
-            {showUserGroupForm ? '取消' : '新增'}
-          </button>
-        </div>
-        {showUserGroupForm && (
-          <form onSubmit={createUserGroup} style={{ marginBottom: 12, display: 'flex', gap: 8 }}>
-            <input value={ugName} onChange={(e) => setUgName(e.target.value)} placeholder="群組名稱 *" required
-              style={{ padding: '8px', border: '1px solid var(--border)', borderRadius: 6 }} />
-            <input value={ugNote} onChange={(e) => setUgNote(e.target.value)} placeholder="備註"
-              style={{ padding: '8px', border: '1px solid var(--border)', borderRadius: 6 }} />
-            <button className="btn primary">建立</button>
-          </form>
-        )}
-        {userGroups.length === 0 ? (
-          <p style={{ fontSize: 13, color: 'var(--muted)' }}>尚未建立使用者群組</p>
-        ) : (
-          <table>
-            <thead><tr><th>名稱</th><th>成員數</th><th>備註</th><th>操作</th></tr></thead>
-            <tbody>
-              {userGroups.map((g) => (
-                <tr key={g.guid}>
-                  <td>{g.name}</td>
-                  <td>{g.member_count}</td>
-                  <td>{g.note || '-'}</td>
-                  <td><button className="btn sm danger" onClick={() => removeUserGroup(g)}>刪除</button></td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        )}
+      <div className="stack">
+        <Card
+          title="使用者群組"
+          flush
+          actions={
+            <button type="button" className="btn btn--sm" onClick={() => openForm('user')}>
+              <Icon name="plus" size={14} />新增群組
+            </button>
+          }
+        >
+          <AsyncSection
+            loading={loading}
+            error={error}
+            isEmpty={userGroups.length === 0}
+            onRetry={load}
+            skeletonRows={3}
+            empty={
+              <EmptyState
+                icon="users"
+                title="尚未建立使用者群組"
+                description="建立群組後可在「使用者」頁面指派成員，並用於設定跨群組存取。"
+                action={
+                  <button type="button" className="btn btn--primary" onClick={() => openForm('user')}>
+                    <Icon name="plus" size={16} />新增使用者群組
+                  </button>
+                }
+              />
+            }
+          >
+            {groupTable('user', userGroups)}
+          </AsyncSection>
+        </Card>
+
+        <Card
+          title="設備群組"
+          flush
+          actions={
+            <button type="button" className="btn btn--sm" onClick={() => openForm('device')}>
+              <Icon name="plus" size={14} />新增群組
+            </button>
+          }
+        >
+          <AsyncSection
+            loading={loading}
+            error={error}
+            isEmpty={deviceGroups.length === 0}
+            onRetry={load}
+            skeletonRows={3}
+            empty={
+              <EmptyState
+                icon="monitor"
+                title="尚未建立設備群組"
+                description="建立群組後可在「設備」頁面把設備歸類，方便依部門或用途管理。"
+                action={
+                  <button type="button" className="btn btn--primary" onClick={() => openForm('device')}>
+                    <Icon name="plus" size={16} />新增設備群組
+                  </button>
+                }
+              />
+            }
+          >
+            {groupTable('device', deviceGroups)}
+          </AsyncSection>
+        </Card>
+
+        <Card
+          title="跨群組存取控制"
+          description="允許「來源群組」的使用者存取「目標群組」使用者的設備。"
+        >
+          {userGroups.length < 2 ? (
+            <Alert tone="info">至少需要 2 個使用者群組才能設定跨群組存取。</Alert>
+          ) : (
+            <form className="row" onSubmit={addAccess} style={{ marginBottom: 'var(--space-4)' }}>
+              <SelectField
+                label="來源群組"
+                compact
+                value={fromGroup}
+                onChange={(e) => setFromGroup(e.target.value)}
+              >
+                <option value="">選擇來源群組…</option>
+                {userGroups.map((g) => <option key={g.guid} value={g.guid}>{g.name}</option>)}
+              </SelectField>
+              <span aria-hidden="true" className="text-muted">→</span>
+              <SelectField
+                label="目標群組"
+                compact
+                value={toGroup}
+                onChange={(e) => setToGroup(e.target.value)}
+              >
+                <option value="">選擇目標群組…</option>
+                {userGroups.map((g) => <option key={g.guid} value={g.guid}>{g.name}</option>)}
+              </SelectField>
+              <button type="submit" className="btn btn--primary btn--sm" disabled={!fromGroup || !toGroup}>
+                <Icon name="plus" size={14} />新增規則
+              </button>
+            </form>
+          )}
+
+          {access.length === 0 ? (
+            <p className="text-muted text-sm">尚未設定任何跨群組存取規則。</p>
+          ) : (
+            <div className="table-wrap">
+              <table className="table">
+                <caption className="sr-only">跨群組存取規則</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">來源群組</th>
+                    <th scope="col">目標群組</th>
+                    <th scope="col" className="table__actions">操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {access.map((a) => (
+                    <tr key={a.id}>
+                      <td>{a.from_group_name}</td>
+                      <td>{a.to_group_name}</td>
+                      <td className="table__actions">
+                        <button type="button" className="btn btn--sm btn--danger" onClick={() => removeAccess(a)}>
+                          <Icon name="trash" size={14} />移除
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </Card>
       </div>
 
-      {/* 設備群組 */}
-      <div className="card" style={{ marginBottom: 16 }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
-          <h3>設備群組</h3>
-          <button className="btn primary sm" onClick={() => setShowDeviceGroupForm(!showDeviceGroupForm)}>
-            {showDeviceGroupForm ? '取消' : '新增'}
-          </button>
-        </div>
-        {showDeviceGroupForm && (
-          <form onSubmit={createDeviceGroup} style={{ marginBottom: 12, display: 'flex', gap: 8 }}>
-            <input value={dgName} onChange={(e) => setDgName(e.target.value)} placeholder="群組名稱 *" required
-              style={{ padding: '8px', border: '1px solid var(--border)', borderRadius: 6 }} />
-            <input value={dgNote} onChange={(e) => setDgNote(e.target.value)} placeholder="備註"
-              style={{ padding: '8px', border: '1px solid var(--border)', borderRadius: 6 }} />
-            <button className="btn primary">建立</button>
+      {formKind && (
+        <Modal
+          title={`新增${KIND_META[formKind].title}`}
+          onClose={() => setFormKind(null)}
+          footer={
+            <>
+              <button type="button" className="btn" onClick={() => setFormKind(null)}>取消</button>
+              <SubmitButton loading={saving} form="group-form" loadingText="建立中…">建立</SubmitButton>
+            </>
+          }
+        >
+          <form id="group-form" className="stack" onSubmit={createGroup}>
+            <Field label="群組名稱" value={gName} onChange={(e) => setGName(e.target.value)} required />
+            <Field
+              label="備註"
+              value={gNote}
+              onChange={(e) => setGNote(e.target.value)}
+              hint="選填。用來說明這個群組的用途，例如所屬部門。"
+            />
           </form>
-        )}
-        {deviceGroups.length === 0 ? (
-          <p style={{ fontSize: 13, color: 'var(--muted)' }}>尚未建立設備群組</p>
-        ) : (
-          <table>
-            <thead><tr><th>名稱</th><th>設備數</th><th>備註</th><th>操作</th></tr></thead>
-            <tbody>
-              {deviceGroups.map((g) => (
-                <tr key={g.guid}>
-                  <td>{g.name}</td>
-                  <td>{g.device_count}</td>
-                  <td>{g.note || '-'}</td>
-                  <td><button className="btn sm danger" onClick={() => removeDeviceGroup(g)}>刪除</button></td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        )}
-      </div>
-
-      {/* 跨群組存取 */}
-      <div className="card">
-        <h3>跨群組存取控制</h3>
-        <p style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 12 }}>
-          允許「來源群組」的使用者存取「目標群組」使用者的設備。
-        </p>
-        {userGroups.length >= 2 && (
-          <form onSubmit={addAccess} style={{ marginBottom: 12, display: 'flex', alignItems: 'center', flexWrap: 'wrap' }}>
-            <select value={fromGroup} onChange={(e) => setFromGroup(e.target.value)} style={selectStyle}>
-              <option value="">來源群組…</option>
-              {userGroups.map((g) => <option key={g.guid} value={g.guid}>{g.name}</option>)}
-            </select>
-            <span style={{ marginRight: 8 }}>→</span>
-            <select value={toGroup} onChange={(e) => setToGroup(e.target.value)} style={selectStyle}>
-              <option value="">目標群組…</option>
-              {userGroups.map((g) => <option key={g.guid} value={g.guid}>{g.name}</option>)}
-            </select>
-            <button className="btn primary" disabled={!fromGroup || !toGroup}>新增規則</button>
-          </form>
-        )}
-        {userGroups.length < 2 && (
-          <p style={{ fontSize: 13, color: 'var(--muted)', marginBottom: 12 }}>至少需要 2 個使用者群組才能設定跨群組存取。</p>
-        )}
-        {access.length === 0 ? (
-          <p style={{ fontSize: 13, color: 'var(--muted)' }}>尚未設定任何跨群組存取規則</p>
-        ) : (
-          <table>
-            <thead><tr><th>來源群組</th><th>目標群組</th><th>操作</th></tr></thead>
-            <tbody>
-              {access.map((a) => (
-                <tr key={a.id}>
-                  <td>{a.from_group_name}</td>
-                  <td>{a.to_group_name}</td>
-                  <td><button className="btn sm danger" onClick={() => removeAccess(a)}>移除</button></td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        )}
-      </div>
-    </div>
+        </Modal>
+      )}
+    </>
   );
 }

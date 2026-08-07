@@ -1,102 +1,152 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api, Device, DeviceGroup } from '../api';
+import Icon from '../components/Icon';
+import { Alert, AsyncSection, EmptyState } from '../components/Feedback';
+import { SelectField } from '../components/Form';
+import { Card, PageHeader, StatusBadge } from '../components/Page';
 
 export default function Devices() {
   const [devices, setDevices] = useState<Device[]>([]);
   const [deviceGroups, setDeviceGroups] = useState<DeviceGroup[]>([]);
   const [error, setError] = useState('');
+  const [actionError, setActionError] = useState('');
+  const [loading, setLoading] = useState(true);
 
   const load = useCallback(async () => {
+    setLoading(true);
+    setError('');
     try {
       const [resp, groups] = await Promise.all([api.listDevices(), api.listDeviceGroups()]);
       setDevices(resp.devices);
       setDeviceGroups(groups);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '載入失敗');
+      setError(err instanceof Error ? err.message : '無法取得設備清單');
+    } finally {
+      setLoading(false);
     }
   }, []);
 
   useEffect(() => { load(); }, [load]);
 
-  async function toggleStatus(d: Device) {
+  async function run(fn: () => Promise<unknown>, fallback: string) {
+    setActionError('');
     try {
-      await api.setDeviceStatus(d.guid, d.status === 0 ? 'enable' : 'disable');
-      load();
+      await fn();
+      await load();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '操作失敗');
+      setActionError(err instanceof Error ? err.message : fallback);
     }
   }
 
-  async function remove(d: Device) {
-    if (!confirm(`確定刪除設備 ${d.name || d.guid}？`)) return;
-    try {
-      await api.deleteDevice(d.guid);
-      load();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '刪除失敗');
-    }
+  const toggleStatus = (d: Device) =>
+    run(() => api.setDeviceStatus(d.guid, d.status === 0 ? 'enable' : 'disable'), '變更設備狀態失敗');
+
+  function remove(d: Device) {
+    if (!confirm(`確定刪除設備「${d.name || d.guid}」？此操作無法復原。`)) return;
+    run(() => api.deleteDevice(d.guid), '刪除設備失敗');
   }
 
-  async function assignGroup(d: Device, groupGuid: string) {
-    try {
-      await api.assignDeviceGroup(d.guid, groupGuid);
-      load();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '指派群組失敗');
-    }
-  }
+  const assignGroup = (d: Device, groupGuid: string) =>
+    run(() => api.assignDeviceGroup(d.guid, groupGuid), '指派設備群組失敗');
+
+  const onlineCount = devices.filter((d) => d.status !== 0).length;
 
   return (
-    <div>
-      <h2>設備管理</h2>
-      {error && <div className="status error">{error}</div>}
-      <div className="card">
-        <table>
-          <thead>
-            <tr><th>設備 ID</th><th>名稱</th><th>OS</th><th>平台</th><th>群組</th><th>最後上線</th><th>狀態</th><th>操作</th></tr>
-          </thead>
-          <tbody>
-            {devices.map((d) => (
-              <tr key={d.guid}>
-                <td>{d.guid}</td>
-                <td>{d.name || '-'}</td>
-                <td>{d.os || '-'}</td>
-                <td>{d.platform || '-'}</td>
-                <td>
-                  <select
-                    value={d.device_group_name ?? ''}
-                    onChange={(e) => {
-                      const g = deviceGroups.find((x) => x.name === e.target.value);
-                      assignGroup(d, g ? g.guid : '');
-                    }}
-                    style={{ padding: '4px 6px', border: '1px solid var(--border)', borderRadius: 4, fontSize: 12 }}
-                  >
-                    <option value="">未分組</option>
-                    {deviceGroups.map((g) => (
-                      <option key={g.guid} value={g.name}>{g.name}</option>
-                    ))}
-                  </select>
-                </td>
-                <td>{d.last_online ? new Date(d.last_online).toLocaleString() : '-'}</td>
-                <td>
-                  <span className={`badge ${d.status === 0 ? 'off' : 'ok'}`}>
-                    {d.status === 0 ? '停用' : '啟用'}
-                  </span>
-                </td>
-                <td>
-                  <button className="btn sm" onClick={() => toggleStatus(d)}>
-                    {d.status === 0 ? '啟用' : '停用'}
-                  </button>
-                  <button className="btn sm danger" onClick={() => remove(d)}>刪除</button>
-                </td>
-              </tr>
-            ))}
-            {devices.length === 0 && (
-              <tr><td colSpan={8} style={{ textAlign: 'center', color: '#9ca3af' }}>暫無設備</td></tr>
-            )}
-          </tbody>
-        </table>
-      </div>
-    </div>
+    <>
+      <PageHeader
+        title="設備管理"
+        description="檢視已註冊的設備、指派設備群組，或停用不再使用的設備。"
+        actions={
+          <button type="button" className="btn" onClick={load} disabled={loading}>
+            <Icon name="refresh" size={16} />重新整理
+          </button>
+        }
+      />
+
+      {actionError && <Alert tone="error">{actionError}</Alert>}
+
+      <Card
+        title="設備清單"
+        description={loading ? undefined : `共 ${devices.length} 台，其中 ${onlineCount} 台為啟用狀態`}
+        flush
+      >
+        <AsyncSection
+          loading={loading}
+          error={error}
+          isEmpty={devices.length === 0}
+          onRetry={load}
+          empty={
+            <EmptyState
+              icon="monitor"
+              title="尚未有設備註冊"
+              description="使用者以 RustDesk 用戶端登入並連線後，設備會自動出現在這份清單。"
+            />
+          }
+        >
+          <div className="table-wrap">
+            <table className="table">
+              <caption className="sr-only">已註冊設備列表</caption>
+              <thead>
+                <tr>
+                  <th scope="col">設備 ID</th>
+                  <th scope="col">名稱</th>
+                  <th scope="col">作業系統</th>
+                  <th scope="col">平台</th>
+                  <th scope="col">群組</th>
+                  <th scope="col">最後上線</th>
+                  <th scope="col">狀態</th>
+                  <th scope="col" className="table__actions">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {devices.map((d) => (
+                  <tr key={d.guid}>
+                    <td className="table__id">{d.guid}</td>
+                    <td>{d.name || <span className="text-muted">未命名</span>}</td>
+                    <td>{d.os || '—'}</td>
+                    <td>{d.platform || '—'}</td>
+                    <td>
+                      <SelectField
+                        label={`${d.name || d.guid} 的設備群組`}
+                        compact
+                        value={d.device_group_name ?? ''}
+                        onChange={(e) => {
+                          const g = deviceGroups.find((x) => x.name === e.target.value);
+                          assignGroup(d, g ? g.guid : '');
+                        }}
+                      >
+                        <option value="">未分組</option>
+                        {deviceGroups.map((g) => (
+                          <option key={g.guid} value={g.name}>{g.name}</option>
+                        ))}
+                      </SelectField>
+                    </td>
+                    <td className="table__time">
+                      {d.last_online ? new Date(d.last_online).toLocaleString('zh-TW') : '從未上線'}
+                    </td>
+                    <td>
+                      <StatusBadge tone={d.status === 0 ? 'danger' : 'success'}>
+                        {d.status === 0 ? '已停用' : '啟用中'}
+                      </StatusBadge>
+                    </td>
+                    <td className="table__actions">
+                      <span className="btn-group">
+                        <button type="button" className="btn btn--sm" onClick={() => toggleStatus(d)}>
+                          <Icon name="power" size={14} />
+                          {d.status === 0 ? '啟用' : '停用'}
+                        </button>
+                        <button type="button" className="btn btn--sm btn--danger" onClick={() => remove(d)}>
+                          <Icon name="trash" size={14} />刪除
+                        </button>
+                      </span>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </AsyncSection>
+      </Card>
+    </>
   );
 }

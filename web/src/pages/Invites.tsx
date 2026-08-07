@@ -1,20 +1,31 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api, Invite } from '../api';
+import Icon from '../components/Icon';
+import { Alert, AsyncSection, EmptyState } from '../components/Feedback';
+import { CheckField, Field, SubmitButton } from '../components/Form';
+import { Card, PageHeader, StatusBadge } from '../components/Page';
 
 export default function Invites() {
   const [invites, setInvites] = useState<Invite[]>([]);
   const [error, setError] = useState('');
+  const [actionError, setActionError] = useState('');
   const [ok, setOk] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [isAdmin, setIsAdmin] = useState(false);
   const [lastLink, setLastLink] = useState('');
 
   const load = useCallback(async () => {
+    setLoading(true);
+    setError('');
     try {
       setInvites(await api.listInvites());
     } catch (err) {
-      setError(err instanceof Error ? err.message : '載入失敗');
+      setError(err instanceof Error ? err.message : '無法取得邀請清單');
+    } finally {
+      setLoading(false);
     }
   }, []);
 
@@ -22,26 +33,30 @@ export default function Invites() {
 
   async function create(e: React.FormEvent) {
     e.preventDefault();
-    setError('');
+    setActionError('');
     setOk('');
+    setSaving(true);
     try {
       const resp = await api.createInvite({ name, email, is_admin: isAdmin });
       setLastLink(`${window.location.origin}${resp.link}`);
       setOk(`邀請已建立：${resp.name}`);
       setName(''); setEmail(''); setIsAdmin(false);
-      load();
+      await load();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '建立失敗');
+      setActionError(err instanceof Error ? err.message : '建立邀請失敗');
+    } finally {
+      setSaving(false);
     }
   }
 
   async function revoke(inv: Invite) {
-    if (!confirm(`確定撤銷邀請 ${inv.name}？`)) return;
+    if (!confirm(`確定撤銷「${inv.name}」的邀請？既有連結將立即失效。`)) return;
+    setActionError('');
     try {
       await api.revokeInvite(inv.token);
-      load();
+      await load();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '撤銷失敗');
+      setActionError(err instanceof Error ? err.message : '撤銷邀請失敗');
     }
   }
 
@@ -49,73 +64,136 @@ export default function Invites() {
     const url = `${window.location.origin}/register?token=${token}`;
     try {
       await navigator.clipboard.writeText(url);
-      setOk('邀請連結已複製');
+      setOk('邀請連結已複製到剪貼簿');
     } catch {
       setLastLink(url);
+      setOk('瀏覽器不允許自動複製，連結已顯示於下方供手動複製');
     }
   }
 
   return (
-    <div>
-      <h2>使用者邀請</h2>
-      {error && <div className="status error">{error}</div>}
-      {ok && <div className="status ok">{ok}</div>}
+    <>
+      <PageHeader
+        title="使用者邀請"
+        description="建立一次性註冊連結，受邀者可自行設定密碼完成註冊。"
+      />
 
-      <form className="card" onSubmit={create} style={{ maxWidth: 480 }}>
-        <h3>建立邀請</h3>
-        <div>
-          <label>名稱</label>
-          <input value={name} onChange={(e) => setName(e.target.value)} placeholder="受邀者名稱" required />
-        </div>
-        <div>
-          <label>Email（選填）</label>
-          <input value={email} onChange={(e) => setEmail(e.target.value)} placeholder="name@example.com" />
-        </div>
-        <div>
-          <label><input type="checkbox" checked={isAdmin} onChange={(e) => setIsAdmin(e.target.checked)} /> 管理員權限</label>
-        </div>
-        <button className="btn primary" style={{ marginTop: 12 }}>建立邀請</button>
-      </form>
+      {actionError && <Alert tone="error">{actionError}</Alert>}
+      {ok && <Alert tone="success">{ok}</Alert>}
 
-      {lastLink && (
-        <div className="card" style={{ marginTop: 12 }}>
-          <strong>邀請連結（僅顯示一次）：</strong>
-          <div style={{ wordBreak: 'break-all', fontFamily: 'monospace', fontSize: 12, margin: '8px 0' }}>
-            {lastLink}
-          </div>
-          <button className="btn sm" onClick={() => navigator.clipboard.writeText(lastLink)}>複製</button>
-        </div>
-      )}
+      <div className="stack">
+        <Card title="建立邀請">
+          <form className="stack" onSubmit={create} style={{ maxWidth: 520 }}>
+            <Field
+              label="名稱"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="受邀者名稱"
+              hint="將成為註冊後的預設帳號名稱。"
+              required
+            />
+            <Field
+              label="Email"
+              type="email"
+              inputMode="email"
+              autoComplete="email"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              placeholder="name@example.com"
+              hint="選填。已設定 SMTP 時可用於寄送登入驗證碼。"
+            />
+            <CheckField
+              label="授予管理員權限"
+              hint="管理員可存取所有主控台功能，請謹慎授予。"
+              checked={isAdmin}
+              onChange={(e) => setIsAdmin(e.target.checked)}
+            />
+            <div className="form-actions">
+              <SubmitButton loading={saving} loadingText="建立中…">建立邀請</SubmitButton>
+            </div>
+          </form>
+        </Card>
 
-      <div className="card" style={{ marginTop: 12 }}>
-        <table>
-          <thead>
-            <tr><th>名稱</th><th>Email</th><th>型態</th><th>到期</th><th>狀態</th><th>操作</th></tr>
-          </thead>
-          <tbody>
-            {invites.map((inv) => (
-              <tr key={inv.token}>
-                <td>{inv.name}</td>
-                <td>{inv.email || '-'}</td>
-                <td>{inv.is_admin ? '管理員' : '一般'}</td>
-                <td style={{ fontSize: 12 }}>{inv.expires_at}</td>
-                <td>{inv.used ? '已使用' : '待使用'}</td>
-                <td>
-                  {!inv.used && (
-                    <>
-                      <button className="btn sm" onClick={() => copyLink(inv.token)}>複製連結</button>
-                      <button className="btn sm danger" onClick={() => revoke(inv)}>撤銷</button>
-                    </>
-                  )}
-                </td>
-              </tr>
-            ))}
-            {invites.length === 0 && (
-              <tr><td colSpan={6} style={{ textAlign: 'center', color: '#9ca3af' }}>尚無邀請</td></tr>
-            )}
-          </tbody>
-        </table>
+        {lastLink && (
+          <Card title="邀請連結" description="此連結僅顯示一次，離開頁面後無法再次取得，請立即保存。">
+            <div className="secret-block">{lastLink}</div>
+            <div className="form-actions">
+              <button
+                type="button"
+                className="btn"
+                onClick={() => { navigator.clipboard.writeText(lastLink); setOk('邀請連結已複製到剪貼簿'); }}
+              >
+                <Icon name="copy" size={16} />複製連結
+              </button>
+            </div>
+          </Card>
+        )}
+
+        <Card title="邀請紀錄" flush>
+          <AsyncSection
+            loading={loading}
+            error={error}
+            isEmpty={invites.length === 0}
+            onRetry={load}
+            empty={
+              <EmptyState
+                icon="mail"
+                title="尚未建立任何邀請"
+                description="使用上方表單建立邀請後，可把連結傳給對方完成註冊。"
+              />
+            }
+          >
+            <div className="table-wrap">
+              <table className="table">
+                <caption className="sr-only">已建立的使用者邀請</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">名稱</th>
+                    <th scope="col">Email</th>
+                    <th scope="col">權限</th>
+                    <th scope="col">到期時間</th>
+                    <th scope="col">狀態</th>
+                    <th scope="col" className="table__actions">操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {invites.map((inv) => (
+                    <tr key={inv.token}>
+                      <td>{inv.name}</td>
+                      <td>{inv.email || '—'}</td>
+                      <td>
+                        <StatusBadge tone={inv.is_admin ? 'warning' : 'neutral'} dot={false}>
+                          {inv.is_admin ? '管理員' : '一般使用者'}
+                        </StatusBadge>
+                      </td>
+                      <td className="table__time">{inv.expires_at}</td>
+                      <td>
+                        <StatusBadge tone={inv.used ? 'neutral' : 'success'}>
+                          {inv.used ? '已使用' : '待使用'}
+                        </StatusBadge>
+                      </td>
+                      <td className="table__actions">
+                        {inv.used ? (
+                          <span className="text-muted text-sm">—</span>
+                        ) : (
+                          <span className="btn-group">
+                            <button type="button" className="btn btn--sm" onClick={() => copyLink(inv.token)}>
+                              <Icon name="link" size={14} />複製連結
+                            </button>
+                            <button type="button" className="btn btn--sm btn--danger" onClick={() => revoke(inv)}>
+                              <Icon name="trash" size={14} />撤銷
+                            </button>
+                          </span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </AsyncSection>
+        </Card>
       </div>
-    </div>
+    </>
   );
 }

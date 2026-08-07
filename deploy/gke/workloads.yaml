@@ -162,7 +162,7 @@ spec:
     spec:
       containers:
         - name: api
-          image: es94111/rustdesk-api:latest
+          image: es94111/rustdesk-api@sha256:606445137d268929e5a35f6628eafef8abaf643657067a0a4bb1f8445f1563c1
           imagePullPolicy: Always
           env:
             - name: DATABASE_URL
@@ -255,7 +255,7 @@ spec:
     spec:
       containers:
         - name: web
-          image: es94111/rustdesk-web:latest
+          image: es94111/rustdesk-web@sha256:1fe0498565165c7cdb2b0f5bf2652f2b5b06fada03bfea82cf4bde0122abb933
           imagePullPolicy: Always
           ports:
             - name: http

@@ -3,6 +3,7 @@
 const TOKEN_KEY = 'rustdesk_admin_token';
 const PERMS_KEY = 'rustdesk_admin_perms';
 const IS_ADMIN_KEY = 'rustdesk_admin_is_admin';
+const NAME_KEY = 'rustdesk_admin_name';
 const SESSION_CHANGE_EVENT = 'rustdesk-session-change';
 
 function notifySessionChanged() {
@@ -45,14 +46,20 @@ export function getPerms(): string[] {
 export function getIsAdmin(): boolean {
   return localStorage.getItem(IS_ADMIN_KEY) === '1';
 }
-export function setSession(user: { is_admin: boolean; permissions: string[] }) {
+/** 目前登入者的顯示名稱，用於側邊欄標示身分。 */
+export function getUserName(): string {
+  return localStorage.getItem(NAME_KEY) || '';
+}
+export function setSession(user: { is_admin: boolean; permissions: string[]; name?: string; display_name?: string }) {
   localStorage.setItem(IS_ADMIN_KEY, user.is_admin ? '1' : '0');
   localStorage.setItem(PERMS_KEY, JSON.stringify(user.permissions || []));
+  localStorage.setItem(NAME_KEY, user.display_name || user.name || '');
 }
 export function clearSession() {
   localStorage.removeItem(TOKEN_KEY);
   localStorage.removeItem(PERMS_KEY);
   localStorage.removeItem(IS_ADMIN_KEY);
+  localStorage.removeItem(NAME_KEY);
   notifySessionChanged();
 }
 
