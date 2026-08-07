@@ -44,9 +44,7 @@ services:
 
   # 自製 Rust API 伺服器：登入、通訊錄、設備管理、後台 API
   api:
-    build:
-      context: ./api
-      dockerfile: Dockerfile
+    image: ${API_IMAGE:-es94111/rustdesk-api:latest}
     container_name: rustdesk-api
     environment:
       DATABASE_URL: mysql://${MYSQL_USER:-rustdesk}:${MYSQL_PASSWORD:-rustdeskpass}@mysql:3306/${MYSQL_DATABASE:-rustdesk}
@@ -78,9 +76,7 @@ services:
 
   # TypeScript 管理後台（nginx 靜態伺服 + /api 反代到 api 服務）
   web:
-    build:
-      context: ./web
-      dockerfile: Dockerfile
+    image: ${WEB_IMAGE:-es94111/rustdesk-web:latest}
     container_name: rustdesk-web
     ports:
       - "8080:80"
