@@ -1,0 +1,20 @@
+# 本機建置用的疊加設定。
+#
+# 預設 docker-compose.yml 會直接 pull 已發布到 Docker Hub 的映像檔
+# （es94111/rustdesk-api、es94111/rustdesk-web）。若要改成用本機原始碼建置，
+# 疊加這個檔案即可：
+#
+#   docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+#
+services:
+  api:
+    build:
+      context: ./api
+      dockerfile: Dockerfile
+    image: rustdesk-api:local
+
+  web:
+    build:
+      context: ./web
+      dockerfile: Dockerfile
+    image: rustdesk-web:local

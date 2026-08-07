@@ -46,13 +46,15 @@
 
 ## 快速開始（Docker）
 
+預設會直接 pull 已發布到 Docker Hub 的映像檔（`es94111/rustdesk-api`、`es94111/rustdesk-web`），不需要本機建置：
+
 ```bash
 # 1. 複製環境變數並修改
 cp .env.example .env
 #    編輯 .env：設定 RELAY_HOST、JWT_SECRET、ADMIN_PASS 等
 
-# 2. 啟動所有服務
-docker compose up -d --build
+# 2. 啟動所有服務（直接 pull 現成映像檔）
+docker compose up -d
 
 # 3. 存取管理後台
 #    瀏覽器開啟 http://<主機>:8080
@@ -60,6 +62,12 @@ docker compose up -d --build
 ```
 
 首次啟動會自動建表並建立系統管理員。
+
+若要改成用本機原始碼建置（例如修改過 `api`／`web` 程式碼），疊加 `docker-compose.build.yml`：
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+```
 
 ## 用戶端連線設定
 
