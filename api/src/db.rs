@@ -153,6 +153,53 @@ async fn run_migrations(pool: &MySqlPool) -> anyhow::Result<()> {
     .execute(pool)
     .await?;
 
+    // 使用者群組表
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS user_groups (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            guid VARCHAR(36) NOT NULL UNIQUE,
+            name VARCHAR(128) NOT NULL UNIQUE,
+            note TEXT,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    // 設備群組表
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS device_groups (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            guid VARCHAR(36) NOT NULL UNIQUE,
+            name VARCHAR(128) NOT NULL UNIQUE,
+            note TEXT,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    // 跨群組存取規則表：from_group 可存取 to_group
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS group_access (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            from_group_id INT NOT NULL,
+            to_group_id INT NOT NULL,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (from_group_id) REFERENCES user_groups(id) ON DELETE CASCADE,
+            FOREIGN KEY (to_group_id) REFERENCES user_groups(id) ON DELETE CASCADE,
+            UNIQUE KEY uq_from_to (from_group_id, to_group_id)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
     // 為既有 users 表補 2FA/角色欄位（跨升級冪等）
     for (col, ddl) in [
         (
@@ -168,9 +215,19 @@ async fn run_migrations(pool: &MySqlPool) -> anyhow::Result<()> {
             "ADD COLUMN email_verified BOOLEAN NOT NULL DEFAULT FALSE",
         ),
         ("role_id", "ADD COLUMN role_id INT"),
+        ("group_id", "ADD COLUMN group_id INT"),
     ] {
         ensure_column(pool, "users", col, ddl).await?;
     }
+
+    // 為既有 devices 表補設備群組欄位
+    ensure_column(
+        pool,
+        "devices",
+        "device_group_id",
+        "ADD COLUMN device_group_id INT",
+    )
+    .await?;
 
     Ok(())
 }

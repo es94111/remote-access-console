@@ -2,6 +2,7 @@ pub mod admin_ab;
 pub mod admin_audits;
 pub mod admin_dashboard;
 pub mod admin_devices;
+pub mod admin_groups;
 pub mod admin_roles;
 pub mod admin_tfa;
 pub mod admin_users;
@@ -101,6 +102,10 @@ pub fn build_router(state: AppState) -> axum::Router {
         .route("/api/users/:guid", delete(admin_users::delete_user))
         .route("/api/users/:guid/disable", post(admin_users::disable_user))
         .route("/api/users/:guid/enable", post(admin_users::enable_user))
+        .route(
+            "/api/users/:guid/group",
+            post(admin_users::assign_user_group),
+        )
         .route("/api/devices", get(admin_devices::list_devices))
         .route("/api/devices/:guid", delete(admin_devices::delete_device))
         .route(
@@ -110,6 +115,10 @@ pub fn build_router(state: AppState) -> axum::Router {
         .route(
             "/api/devices/:guid/enable",
             post(admin_devices::enable_device),
+        )
+        .route(
+            "/api/devices/:guid/group",
+            post(admin_devices::assign_device_group),
         )
         .route("/api/audits/conn", get(admin_audits::list_conn))
         .route("/api/audits/file", get(admin_audits::list_file))
@@ -134,6 +143,29 @@ pub fn build_router(state: AppState) -> axum::Router {
         )
         .route("/api/admin/roles/:guid", delete(admin_roles::delete_role))
         .route("/api/admin/roles/:guid", post(admin_roles::update_role))
+        // 群組與跨群組存取
+        .route(
+            "/api/admin/groups/users",
+            get(admin_groups::list_user_groups).post(admin_groups::create_user_group),
+        )
+        .route(
+            "/api/admin/groups/users/:guid",
+            delete(admin_groups::delete_user_group),
+        )
+        .route(
+            "/api/admin/groups/devices",
+            get(admin_groups::list_device_groups).post(admin_groups::create_device_group),
+        )
+        .route(
+            "/api/admin/groups/devices/:guid",
+            delete(admin_groups::delete_device_group),
+        )
+        .route(
+            "/api/admin/groups/access",
+            get(admin_groups::list_access)
+                .post(admin_groups::add_access)
+                .delete(admin_groups::remove_access),
+        )
         // 2FA 管理
         .route("/api/admin/users/:guid/tfa", get(admin_tfa::status))
         .route(

@@ -33,6 +33,9 @@ async fn test_app() -> axum::Router {
 /// 清空資料表，避免測試間互相污染。
 async fn reset_tables(pool: &sqlx::MySqlPool) {
     for t in [
+        "group_access",
+        "user_groups",
+        "device_groups",
         "address_book_permissions",
         "admin_roles",
         "audit_logs",
@@ -429,4 +432,117 @@ async fn tfa_generate_and_enable() {
     let (s4, v4) = get_json(&app, &format!("/api/admin/users/{guid}/tfa"), Some(&token)).await;
     assert_eq!(s4, StatusCode::OK, "{v4}");
     assert_eq!(v4["enabled"], true);
+}
+
+/// 群組與跨群組存取 CRUD。
+#[tokio::test]
+async fn groups_and_access_crud() {
+    let app = test_app().await;
+    let token = get_admin_token(&app).await;
+
+    // 建立兩個使用者群組
+    let (s, v) = post_json(
+        &app,
+        "/api/admin/groups/users",
+        Some(&token),
+        json!({"name":"group-a","note":"A"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let ga = v["guid"].as_str().unwrap().to_string();
+
+    let (s, v) = post_json(
+        &app,
+        "/api/admin/groups/users",
+        Some(&token),
+        json!({"name":"group-b"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let gb = v["guid"].as_str().unwrap().to_string();
+
+    // 列表應有 2 個
+    let (s, v) = get_json(&app, "/api/admin/groups/users", Some(&token)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v.as_array().unwrap().len(), 2);
+
+    // 建立設備群組
+    let (s, v) = post_json(
+        &app,
+        "/api/admin/groups/devices",
+        Some(&token),
+        json!({"name":"dg-1"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let dg = v["guid"].as_str().unwrap().to_string();
+
+    // 建立使用者並指派到 group-a
+    let (s, v) = post_json(
+        &app,
+        "/api/users",
+        Some(&token),
+        json!({"name":"u1","password":"pass1"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let user_guid = v["guid"].as_str().unwrap().to_string();
+
+    let (s, _) = post_json(
+        &app,
+        &format!("/api/users/{user_guid}/group"),
+        Some(&token),
+        json!({"group_guid": ga}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+
+    // 使用者列表應帶 group_name
+    let (s, v) = get_json(&app, "/api/users", Some(&token)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let u = v["users"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["name"] == "u1")
+        .unwrap();
+    assert_eq!(u["group_name"], "group-a");
+
+    // 跨群組存取：group-a 可存取 group-b
+    let (s, _) = post_json(
+        &app,
+        "/api/admin/groups/access",
+        Some(&token),
+        json!({"from_group_guid": ga, "to_group_guid": gb}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+
+    let (s, v) = get_json(&app, "/api/admin/groups/access", Some(&token)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v.as_array().unwrap().len(), 1);
+    assert_eq!(v[0]["from_group_name"], "group-a");
+    assert_eq!(v[0]["to_group_name"], "group-b");
+
+    // 移除跨群組存取（DELETE 帶 body）
+    let req = Request::builder()
+        .method("DELETE")
+        .uri("/api/admin/groups/access")
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::from(
+            json!({"from_group_guid": ga, "to_group_guid": gb}).to_string(),
+        ))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // 刪除設備群組
+    let (s, _) = delete_json(
+        &app,
+        &format!("/api/admin/groups/devices/{dg}"),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
 }

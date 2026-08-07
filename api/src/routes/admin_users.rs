@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 
 use super::{AdminUser, AppState};
 use crate::error::ApiError;
-use crate::models::{User, UserOut};
+use crate::models::UserOut;
 
 #[derive(Deserialize)]
 pub struct CreateUserReq {
@@ -30,12 +30,65 @@ pub async fn list_users(
     State(state): State<AppState>,
     _admin: AdminUser,
 ) -> Result<Json<UserList>, ApiError> {
-    let users: Vec<User> = sqlx::query_as("SELECT * FROM users ORDER BY id")
-        .fetch_all(&state.pool)
-        .await?;
-    Ok(Json(UserList {
-        users: users.into_iter().map(UserOut::from).collect(),
-    }))
+    let rows = sqlx::query_as::<
+        _,
+        (
+            String,
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            bool,
+            i8,
+            bool,
+            bool,
+            Option<i64>,
+            Option<String>,
+        ),
+    >(
+        "SELECT u.guid, u.name, u.display_name, u.avatar, u.email, u.note,
+                u.is_admin, u.status, u.tfa_enabled, u.email_verified, u.group_id,
+                g.name AS group_name
+         FROM users u
+         LEFT JOIN user_groups g ON g.id = u.group_id
+         ORDER BY u.id",
+    )
+    .fetch_all(&state.pool)
+    .await?;
+    let users: Vec<UserOut> = rows
+        .into_iter()
+        .map(
+            |(
+                guid,
+                name,
+                display_name,
+                avatar,
+                email,
+                note,
+                is_admin,
+                status,
+                tfa_enabled,
+                email_verified,
+                group_id,
+                group_name,
+            )| UserOut {
+                guid,
+                name,
+                display_name,
+                avatar,
+                email,
+                note,
+                is_admin,
+                status,
+                tfa_enabled,
+                email_verified,
+                group_id,
+                group_name,
+            },
+        )
+        .collect();
+    Ok(Json(UserList { users }))
 }
 
 pub async fn create_user(
@@ -116,5 +169,40 @@ pub async fn enable_user(
     Path(guid): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     set_user_status(&state, &guid, 1).await?;
+    Ok(Json(json!({})))
+}
+
+#[derive(Deserialize)]
+pub struct AssignGroupReq {
+    /// 群組 guid；空字串表示移除群組
+    #[serde(default)]
+    pub group_guid: String,
+}
+
+/// 指派使用者到群組（group_guid 為空則移除）。
+pub async fn assign_user_group(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+    Path(guid): Path<String>,
+    Json(body): Json<AssignGroupReq>,
+) -> Result<Json<Value>, ApiError> {
+    let group_id: Option<i64> = if body.group_guid.is_empty() {
+        None
+    } else {
+        let g: (i64,) = sqlx::query_as("SELECT id FROM user_groups WHERE guid = ?")
+            .bind(&body.group_guid)
+            .fetch_optional(&state.pool)
+            .await?
+            .ok_or_else(|| ApiError::not_found("群组不存在"))?;
+        Some(g.0)
+    };
+    let res = sqlx::query("UPDATE users SET group_id = ? WHERE guid = ?")
+        .bind(group_id)
+        .bind(&guid)
+        .execute(&state.pool)
+        .await?;
+    if res.rows_affected() == 0 {
+        return Err(ApiError::not_found("用户不存在"));
+    }
     Ok(Json(json!({})))
 }

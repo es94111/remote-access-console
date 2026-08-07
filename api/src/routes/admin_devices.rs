@@ -7,7 +7,6 @@ use serde_json::{json, Value};
 
 use super::{AdminUser, AppState};
 use crate::error::ApiError;
-use crate::models::Device;
 
 #[derive(Serialize)]
 pub struct DeviceOut {
@@ -19,21 +18,8 @@ pub struct DeviceOut {
     pub last_online: Option<String>,
     pub note: Option<String>,
     pub status: i8,
-}
-
-impl From<Device> for DeviceOut {
-    fn from(d: Device) -> Self {
-        Self {
-            guid: d.guid,
-            name: d.name,
-            owner_user_id: d.owner_user_id,
-            os: d.os,
-            platform: d.platform,
-            last_online: d.last_online.map(|t| t.to_string()),
-            note: d.note,
-            status: d.status,
-        }
-    }
+    pub device_group_id: Option<i64>,
+    pub device_group_name: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -45,12 +31,58 @@ pub async fn list_devices(
     State(state): State<AppState>,
     _admin: AdminUser,
 ) -> Result<Json<DeviceList>, ApiError> {
-    let devices: Vec<Device> = sqlx::query_as("SELECT * FROM devices ORDER BY id")
-        .fetch_all(&state.pool)
-        .await?;
-    Ok(Json(DeviceList {
-        devices: devices.into_iter().map(DeviceOut::from).collect(),
-    }))
+    let rows = sqlx::query_as::<
+        _,
+        (
+            String,
+            String,
+            Option<i64>,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            i8,
+            Option<i64>,
+            Option<String>,
+        ),
+    >(
+        "SELECT d.guid, d.name, d.owner_user_id, d.os, d.platform, d.last_online,
+                d.note, d.status, d.device_group_id, g.name AS device_group_name
+         FROM devices d
+         LEFT JOIN device_groups g ON g.id = d.device_group_id
+         ORDER BY d.id",
+    )
+    .fetch_all(&state.pool)
+    .await?;
+    let devices: Vec<DeviceOut> = rows
+        .into_iter()
+        .map(
+            |(
+                guid,
+                name,
+                owner_user_id,
+                os,
+                platform,
+                last_online,
+                note,
+                status,
+                device_group_id,
+                device_group_name,
+            )| DeviceOut {
+                guid,
+                name,
+                owner_user_id,
+                os,
+                platform,
+                last_online: last_online.map(|t| t.to_string()),
+                note,
+                status,
+                device_group_id,
+                device_group_name,
+            },
+        )
+        .collect();
+    Ok(Json(DeviceList { devices }))
 }
 
 pub async fn delete_device(
@@ -95,5 +127,40 @@ pub async fn enable_device(
     Path(guid): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     set_device_status(&state, &guid, 1).await?;
+    Ok(Json(json!({})))
+}
+
+#[derive(serde::Deserialize)]
+pub struct AssignDeviceGroupReq {
+    /// 設備群組 guid；空字串表示移除群組
+    #[serde(default)]
+    pub group_guid: String,
+}
+
+/// 指派設備到設備群組（group_guid 為空則移除）。
+pub async fn assign_device_group(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+    Path(guid): Path<String>,
+    Json(body): Json<AssignDeviceGroupReq>,
+) -> Result<Json<Value>, ApiError> {
+    let group_id: Option<i64> = if body.group_guid.is_empty() {
+        None
+    } else {
+        let g: (i64,) = sqlx::query_as("SELECT id FROM device_groups WHERE guid = ?")
+            .bind(&body.group_guid)
+            .fetch_optional(&state.pool)
+            .await?
+            .ok_or_else(|| ApiError::not_found("设备群组不存在"))?;
+        Some(g.0)
+    };
+    let res = sqlx::query("UPDATE devices SET device_group_id = ? WHERE guid = ?")
+        .bind(group_id)
+        .bind(&guid)
+        .execute(&state.pool)
+        .await?;
+    if res.rows_affected() == 0 {
+        return Err(ApiError::not_found("设备不存在"));
+    }
     Ok(Json(json!({})))
 }

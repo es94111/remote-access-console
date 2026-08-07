@@ -17,6 +17,7 @@ pub struct User {
     pub tfa_enabled: bool,
     pub email_verified: bool,
     pub role_id: Option<i64>,
+    pub group_id: Option<i64>,
 }
 
 /// 對外輸出的使用者（不含密碼、不含 2FA 機密）。
@@ -32,6 +33,8 @@ pub struct UserOut {
     pub status: i8,
     pub tfa_enabled: bool,
     pub email_verified: bool,
+    pub group_id: Option<i64>,
+    pub group_name: Option<String>,
 }
 
 impl From<User> for UserOut {
@@ -47,6 +50,8 @@ impl From<User> for UserOut {
             status: u.status,
             tfa_enabled: u.tfa_enabled,
             email_verified: u.email_verified,
+            group_id: u.group_id,
+            group_name: None,
         }
     }
 }
@@ -63,6 +68,7 @@ pub struct Device {
     pub last_online: Option<chrono::NaiveDateTime>,
     pub note: Option<String>,
     pub status: i8,
+    pub device_group_id: Option<i64>,
 }
 
 /// 通訊錄（address book）資料列。
@@ -113,4 +119,30 @@ pub struct AdminRole {
     pub guid: String,
     pub name: String,
     pub perms: String, // 逗號分隔權限鍵
+}
+
+/// 使用者群組。
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct UserGroup {
+    pub id: i64,
+    pub guid: String,
+    pub name: String,
+    pub note: Option<String>,
+}
+
+/// 設備群組。
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct DeviceGroup {
+    pub id: i64,
+    pub guid: String,
+    pub name: String,
+    pub note: Option<String>,
+}
+
+/// 跨群組存取規則（from 群組可存取 to 群組）。
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct GroupAccess {
+    pub id: i64,
+    pub from_group_id: i64,
+    pub to_group_id: i64,
 }

@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useState } from 'react';
-import { api, User } from '../api';
+import { api, User, UserGroup } from '../api';
 
 export default function Users() {
   const [users, setUsers] = useState<User[]>([]);
+  const [userGroups, setUserGroups] = useState<UserGroup[]>([]);
   const [error, setError] = useState('');
   const [showForm, setShowForm] = useState(false);
   const [name, setName] = useState('');
@@ -15,8 +16,9 @@ export default function Users() {
 
   const load = useCallback(async () => {
     try {
-      const resp = await api.listUsers();
+      const [resp, groups] = await Promise.all([api.listUsers(), api.listUserGroups()]);
       setUsers(resp.users);
+      setUserGroups(groups);
     } catch (err) {
       setError(err instanceof Error ? err.message : '載入失敗');
     }
@@ -88,6 +90,15 @@ export default function Users() {
     }
   }
 
+  async function assignGroup(u: User, groupGuid: string) {
+    try {
+      await api.assignUserGroup(u.guid, groupGuid);
+      load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '指派群組失敗');
+    }
+  }
+
   return (
     <div>
       <h2>使用者管理</h2>
@@ -115,7 +126,7 @@ export default function Users() {
       <div className="card">
         <table>
           <thead>
-            <tr><th>帳號</th><th>顯示名稱</th><th>Email</th><th>角色</th><th>狀態</th><th>2FA</th><th>操作</th></tr>
+            <tr><th>帳號</th><th>顯示名稱</th><th>Email</th><th>角色</th><th>群組</th><th>狀態</th><th>2FA</th><th>操作</th></tr>
           </thead>
           <tbody>
             {users.map((u) => (
@@ -124,6 +135,21 @@ export default function Users() {
                 <td>{u.display_name || '-'}</td>
                 <td>{u.email || '-'}</td>
                 <td>{u.is_admin ? '管理員' : '一般'}</td>
+                <td>
+                  <select
+                    value={u.group_name ?? ''}
+                    onChange={(e) => {
+                      const g = userGroups.find((x) => x.name === e.target.value);
+                      assignGroup(u, g ? g.guid : '');
+                    }}
+                    style={{ padding: '4px 6px', border: '1px solid var(--border)', borderRadius: 4, fontSize: 12 }}
+                  >
+                    <option value="">未分組</option>
+                    {userGroups.map((g) => (
+                      <option key={g.guid} value={g.name}>{g.name}</option>
+                    ))}
+                  </select>
+                </td>
                 <td>
                   <span className={`badge ${u.status === 0 ? 'off' : 'ok'}`}>
                     {u.status === 0 ? '停用' : '啟用'}
