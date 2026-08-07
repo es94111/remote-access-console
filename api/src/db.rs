@@ -40,6 +40,10 @@ async fn run_migrations(pool: &MySqlPool) -> anyhow::Result<()> {
             note TEXT,
             is_admin BOOLEAN NOT NULL DEFAULT FALSE,
             status TINYINT NOT NULL DEFAULT 1 COMMENT '0=disabled,1=normal,-1=unverified',
+            tfa_secret VARCHAR(64) NOT NULL DEFAULT '',
+            tfa_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+            email_verified BOOLEAN NOT NULL DEFAULT FALSE,
+            role_id INT,
             created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
         "#,
@@ -116,6 +120,77 @@ async fn run_migrations(pool: &MySqlPool) -> anyhow::Result<()> {
     .execute(pool)
     .await?;
 
+    // 共享通訊錄權限表：share_type = user/group/everyone；perm = read/write/control
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS address_book_permissions (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            ab_id INT NOT NULL,
+            share_type VARCHAR(16) NOT NULL DEFAULT 'user' COMMENT 'user/group/everyone',
+            target_id INT COMMENT 'users.id 或 groups.id，share_type=everyone 時為 NULL',
+            perm VARCHAR(16) NOT NULL DEFAULT 'read' COMMENT 'read/write/control',
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (ab_id) REFERENCES address_books(id) ON DELETE CASCADE,
+            UNIQUE KEY uq_ab_target (ab_id, share_type, target_id)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    // 管理角色表：委派部分主控台權限給非管理員
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS admin_roles (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            guid VARCHAR(36) NOT NULL UNIQUE,
+            name VARCHAR(128) NOT NULL UNIQUE,
+            perms VARCHAR(512) NOT NULL DEFAULT '' COMMENT '逗號分隔的權限鍵，如 users:list,devices:list',
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    // 為既有 users 表補 2FA/角色欄位（跨升級冪等）
+    for (col, ddl) in [
+        (
+            "tfa_secret",
+            "ADD COLUMN tfa_secret VARCHAR(64) NOT NULL DEFAULT ''",
+        ),
+        (
+            "tfa_enabled",
+            "ADD COLUMN tfa_enabled BOOLEAN NOT NULL DEFAULT FALSE",
+        ),
+        (
+            "email_verified",
+            "ADD COLUMN email_verified BOOLEAN NOT NULL DEFAULT FALSE",
+        ),
+        ("role_id", "ADD COLUMN role_id INT"),
+    ] {
+        ensure_column(pool, "users", col, ddl).await?;
+    }
+
+    Ok(())
+}
+
+/// 若資料表缺該欄位則補上（用 information_schema 檢查，MySQL 無 ADD COLUMN IF NOT EXISTS）。
+async fn ensure_column(pool: &MySqlPool, table: &str, col: &str, ddl: &str) -> anyhow::Result<()> {
+    let row = sqlx::query(
+        "SELECT COUNT(*) AS n FROM information_schema.COLUMNS
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?",
+    )
+    .bind(table)
+    .bind(col)
+    .fetch_one(pool)
+    .await?;
+    let n: i64 = row.try_get("n")?;
+    if n == 0 {
+        sqlx::query(&format!("ALTER TABLE `{table}` {ddl}"))
+            .execute(pool)
+            .await?;
+    }
     Ok(())
 }
 

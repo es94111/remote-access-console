@@ -13,9 +13,13 @@ pub struct User {
     pub note: Option<String>,
     pub is_admin: bool,
     pub status: i8,
+    pub tfa_secret: String,
+    pub tfa_enabled: bool,
+    pub email_verified: bool,
+    pub role_id: Option<i64>,
 }
 
-/// 對外輸出的使用者（不含密碼）。
+/// 對外輸出的使用者（不含密碼、不含 2FA 機密）。
 #[derive(Debug, Serialize)]
 pub struct UserOut {
     pub guid: String,
@@ -26,6 +30,8 @@ pub struct UserOut {
     pub note: Option<String>,
     pub is_admin: bool,
     pub status: i8,
+    pub tfa_enabled: bool,
+    pub email_verified: bool,
 }
 
 impl From<User> for UserOut {
@@ -39,6 +45,8 @@ impl From<User> for UserOut {
             note: u.note,
             is_admin: u.is_admin,
             status: u.status,
+            tfa_enabled: u.tfa_enabled,
+            email_verified: u.email_verified,
         }
     }
 }
@@ -86,4 +94,23 @@ pub struct AuditLog {
     pub kind: String,
     pub action: String,
     pub detail: Option<String>,
+}
+
+/// 共享通訊錄權限列。
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct AbPermission {
+    pub id: i64,
+    pub ab_id: i64,
+    pub share_type: String, // user/group/everyone
+    pub target_id: Option<i64>,
+    pub perm: String, // read/write/control
+}
+
+/// 管理角色。
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct AdminRole {
+    pub id: i64,
+    pub guid: String,
+    pub name: String,
+    pub perms: String, // 逗號分隔權限鍵
 }

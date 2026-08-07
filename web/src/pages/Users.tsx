@@ -9,6 +9,9 @@ export default function Users() {
   const [password, setPassword] = useState('');
   const [email, setEmail] = useState('');
   const [displayName, setDisplayName] = useState('');
+  const [tfaUser, setTfaUser] = useState<User | null>(null);
+  const [tfaData, setTfaData] = useState<{ secret: string; otpauth_uri: string } | null>(null);
+  const [tfaCode, setTfaCode] = useState('');
 
   const load = useCallback(async () => {
     try {
@@ -53,6 +56,38 @@ export default function Users() {
     }
   }
 
+  async function openTfa(u: User) {
+    setTfaUser(u);
+    setTfaData(null);
+    setTfaCode('');
+    try {
+      setTfaData(await api.tfaGenerate(u.guid));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '產生 2FA 失敗');
+    }
+  }
+
+  async function confirmTfa() {
+    if (!tfaUser || !tfaCode) return;
+    try {
+      await api.tfaEnable(tfaUser.guid, tfaCode);
+      setTfaUser(null);
+      load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '啟用 2FA 失敗');
+    }
+  }
+
+  async function disableTfa(u: User) {
+    if (!confirm(`確定停用 ${u.name} 的 2FA？`)) return;
+    try {
+      await api.tfaDisable(u.guid);
+      load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '停用 2FA 失敗');
+    }
+  }
+
   return (
     <div>
       <h2>使用者管理</h2>
@@ -80,7 +115,7 @@ export default function Users() {
       <div className="card">
         <table>
           <thead>
-            <tr><th>帳號</th><th>顯示名稱</th><th>Email</th><th>角色</th><th>狀態</th><th>操作</th></tr>
+            <tr><th>帳號</th><th>顯示名稱</th><th>Email</th><th>角色</th><th>狀態</th><th>2FA</th><th>操作</th></tr>
           </thead>
           <tbody>
             {users.map((u) => (
@@ -95,6 +130,13 @@ export default function Users() {
                   </span>
                 </td>
                 <td>
+                  <span className={`badge ${u.tfa_enabled ? 'ok' : 'off'}`}>
+                    {u.tfa_enabled ? '已啟用' : '未啟用'}
+                  </span>
+                </td>
+                <td>
+                  <button className="btn sm" onClick={() => openTfa(u)}>2FA</button>
+                  {u.tfa_enabled && <button className="btn sm" onClick={() => disableTfa(u)}>停用2FA</button>}
                   <button className="btn sm" onClick={() => toggleStatus(u)}>
                     {u.status === 0 ? '啟用' : '停用'}
                   </button>
@@ -105,6 +147,29 @@ export default function Users() {
           </tbody>
         </table>
       </div>
+
+      {tfaUser && tfaData && (
+        <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,.5)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 100 }}>
+          <div className="card" style={{ maxWidth: 420, width: '100%', padding: 20 }}>
+            <h3>設定 2FA — {tfaUser.name}</h3>
+            <p style={{ fontSize: 12, color: '#666' }}>
+              用 Google Authenticator / Aegis 掃描以下 URI，或手動輸入密鑰：
+            </p>
+            <div style={{ background: '#111', padding: 10, borderRadius: 6, fontSize: 12, wordBreak: 'break-all', marginBottom: 12 }}>
+              {tfaData.otpauth_uri}
+            </div>
+            <p style={{ fontSize: 12, color: '#666' }}>密鑰：<code>{tfaData.secret}</code></p>
+            <div style={{ marginTop: 12 }}>
+              <label>輸入 App 顯示的 6 位驗證碼</label>
+              <input value={tfaCode} onChange={(e) => setTfaCode(e.target.value)} placeholder="000000" />
+            </div>
+            <div style={{ marginTop: 12, display: 'flex', gap: 8 }}>
+              <button className="btn primary" onClick={confirmTfa} disabled={tfaCode.length !== 6}>啟用</button>
+              <button className="btn" onClick={() => setTfaUser(null)}>取消</button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

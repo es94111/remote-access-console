@@ -39,6 +39,8 @@ export interface User {
   note: string | null;
   is_admin: boolean;
   status: number; // 0=disabled,1=normal
+  tfa_enabled: boolean;
+  email_verified: boolean;
 }
 
 export interface Device {
@@ -105,6 +107,62 @@ export const api = {
   },
 
   listAbProfiles() {
-    return request<Array<{ guid: string; name: string; owner_user_id: number | null; is_shared: boolean }>>('/ab/personal');
+    return request<Array<{ guid: string; name: string; owner_user_id: number | null; is_shared: boolean }>>('/admin/ab/all');
+  },
+
+  // 儀表板
+  dashboardStats() {
+    return request<DashboardStats>('/admin/dashboard/stats');
+  },
+
+  // 管理角色
+  listRoles() {
+    return request<AdminRole[]>('/admin/roles');
+  },
+  createRole(body: { name: string; perms: string }) {
+    return request<{ guid: string }>('/admin/roles', { method: 'POST', body: JSON.stringify(body) });
+  },
+  deleteRole(guid: string) {
+    return request<unknown>(`/admin/roles/${guid}`, { method: 'DELETE' });
+  },
+
+  // 2FA 管理
+  tfaStatus(guid: string) {
+    return request<{ guid: string; enabled: boolean; email: string }>(`/admin/users/${guid}/tfa`);
+  },
+  tfaGenerate(guid: string) {
+    return request<{ secret: string; otpauth_uri: string }>(`/admin/users/${guid}/tfa/generate`, { method: 'POST', body: '{}' });
+  },
+  tfaEnable(guid: string, code: string) {
+    return request<unknown>(`/admin/users/${guid}/tfa/enable`, { method: 'POST', body: JSON.stringify({ code }) });
+  },
+  tfaDisable(guid: string) {
+    return request<unknown>(`/admin/users/${guid}/tfa/disable`, { method: 'POST', body: '{}' });
+  },
+
+  // 共享通訊錄權限
+  listAbPermissions(guid: string) {
+    return request<Array<{ share_type: string; perm: string; target_id: number | null; target_name: string | null }>>(`/admin/ab/${guid}/permissions`);
+  },
+  shareAb(guid: string, body: { share_type: string; target: string; perm: string }) {
+    return request<unknown>(`/admin/ab/${guid}/share`, { method: 'POST', body: JSON.stringify(body) });
+  },
+  unshareAb(guid: string, body: { share_type: string; target: string; perm: string }) {
+    return request<unknown>(`/admin/ab/${guid}/unshare`, { method: 'POST', body: JSON.stringify(body) });
   },
 };
+
+export interface DashboardStats {
+  users: number;
+  devices: number;
+  online_devices: number;
+  address_books: number;
+  audit_logs: number;
+  recent_audits: Array<{ id: number; kind: string; action: string; detail: string | null }>;
+}
+
+export interface AdminRole {
+  guid: string;
+  name: string;
+  perms: string;
+}
