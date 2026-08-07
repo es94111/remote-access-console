@@ -102,6 +102,11 @@ pub fn build_router(state: AppState) -> axum::Router {
         .route("/api/heartbeat", post(client::heartbeat))
         .route("/api/sysinfo", post(client::sysinfo))
         .route("/api/sysinfo_ver", post(client::sysinfo_ver))
+        .route("/api/peers", get(client::accessible_peers))
+        .route(
+            "/api/device-group/accessible",
+            get(client::accessible_device_groups),
+        )
         .route("/api/switch-grant", post(client::switch_grant))
         .route("/api/record", post(client::record))
         .route("/api/plugin-sign", post(client::plugin_sign))
@@ -109,6 +114,7 @@ pub fn build_router(state: AppState) -> axum::Router {
         .route("/api/devices/deploy", post(client::devices_deploy))
         .route("/api/audit/conn", post(client::audit_conn))
         .route("/api/audit/file", post(client::audit_file))
+        .route("/api/audit/alarm", post(client::audit_alarm))
         // 管理端點
         .route(
             "/api/users",
@@ -148,9 +154,19 @@ pub fn build_router(state: AppState) -> axum::Router {
         .route("/api/audits/file", get(admin_audits::list_file))
         .route("/api/audits/alarm", get(admin_audits::list_alarm))
         .route("/api/audits/console", get(admin_audits::list_console))
-        .route("/api/ab/personal", get(admin_ab::personal))
-        .route("/api/ab/shared/profiles", get(admin_ab::shared_profiles))
-        .route("/api/ab/peers", get(admin_ab::peers))
+        .route("/api/ab/settings", post(admin_ab::settings))
+        .route(
+            "/api/ab/personal",
+            get(admin_ab::personal).post(admin_ab::personal_guid),
+        )
+        .route(
+            "/api/ab/shared/profiles",
+            get(admin_ab::shared_profiles).post(admin_ab::shared_profiles_client),
+        )
+        .route(
+            "/api/ab/peers",
+            get(admin_ab::peers).post(admin_ab::client_peers),
+        )
         .route("/api/admin/ab/all", get(admin_ab::all_profiles))
         .route(
             "/api/admin/ab/:guid/permissions",
@@ -159,13 +175,26 @@ pub fn build_router(state: AppState) -> axum::Router {
         .route("/api/admin/ab/:guid/share", post(admin_ab::share))
         .route("/api/admin/ab/:guid/unshare", post(admin_ab::unshare))
         // 通訊錄內容（tags / peers）CRUD
-        .route("/api/ab/tags/:guid", get(admin_ab::list_tags))
+        .route(
+            "/api/ab/tags/:guid",
+            get(admin_ab::list_tags).post(admin_ab::list_tags_client),
+        )
         .route("/api/ab/tag/add/:guid", post(admin_ab::add_tag))
-        .route("/api/ab/tag/update/:guid", post(admin_ab::update_tag))
+        .route(
+            "/api/ab/tag/update/:guid",
+            post(admin_ab::update_tag).put(admin_ab::update_tag),
+        )
+        .route(
+            "/api/ab/tag/rename/:guid",
+            axum::routing::put(admin_ab::rename_tag),
+        )
         .route("/api/ab/tag/:guid", delete(admin_ab::delete_tag))
         .route("/api/ab/peers/:guid", get(admin_ab::list_peers))
         .route("/api/ab/peer/add/:guid", post(admin_ab::add_peer))
-        .route("/api/ab/peer/update/:guid", post(admin_ab::update_peer))
+        .route(
+            "/api/ab/peer/update/:guid",
+            post(admin_ab::update_peer).put(admin_ab::update_peer),
+        )
         .route("/api/ab/peer/:guid", delete(admin_ab::delete_peer))
         // 儀表板統計
         .route("/api/admin/dashboard/stats", get(admin_dashboard::stats))

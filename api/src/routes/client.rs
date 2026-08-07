@@ -2,7 +2,8 @@
 //! 規格來源：rustdesk/rustdesk 用戶端原始碼（src/ui/index.tis、ab.tis、src/hbbs_http）。
 //! 錯誤統一為 {"error": "<string>"}，`"Invalid token"` 用戶端會重置 token。
 
-use axum::extract::State;
+use axum::extract::{Query, State};
+use axum::http::StatusCode;
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -74,6 +75,14 @@ pub struct IdUuidRequest {
     pub id: String,
     #[serde(default)]
     pub uuid: String,
+}
+
+#[derive(Default, Deserialize)]
+pub struct PageQuery {
+    pub current: Option<usize>,
+    #[serde(rename = "pageSize")]
+    pub page_size: Option<usize>,
+    pub status: Option<i8>,
 }
 
 // ---------- 路由 ----------
@@ -480,6 +489,138 @@ pub async fn sysinfo_ver(
     Ok(Json(json!({ "version": "1.0.0" })))
 }
 
+// ---------- 群組面板（新版 RustDesk 用戶端） ----------
+
+/// 回傳目前帳號可存取的設備。一般使用者可看本人、同群組及跨群組規則允許的設備。
+pub async fn accessible_peers(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Query(query): Query<PageQuery>,
+) -> Result<Json<Value>, ApiError> {
+    type PeerRow = (
+        String,
+        String,
+        String,
+        String,
+        i8,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+
+    let status = query.status.unwrap_or(1);
+    let rows: Vec<PeerRow> = if auth.0.is_admin {
+        sqlx::query_as(
+            "SELECT d.guid, d.name, d.os, d.platform, d.status, d.note,
+                    u.guid AS user_guid, u.name AS user_name,
+                    dg.name AS device_group_name
+             FROM devices d
+             LEFT JOIN users u ON u.id = d.owner_user_id
+             LEFT JOIN device_groups dg ON dg.id = d.device_group_id
+             WHERE d.status = ? ORDER BY d.id",
+        )
+        .bind(status)
+        .fetch_all(&state.pool)
+        .await?
+    } else {
+        sqlx::query_as(
+            "SELECT DISTINCT d.guid, d.name, d.os, d.platform, d.status, d.note,
+                    owner.guid AS user_guid, owner.name AS user_name,
+                    dg.name AS device_group_name
+             FROM devices d
+             JOIN users owner ON owner.id = d.owner_user_id
+             JOIN users me ON me.id = ?
+             LEFT JOIN group_access ga
+               ON ga.from_group_id = me.group_id AND ga.to_group_id = owner.group_id
+             LEFT JOIN device_groups dg ON dg.id = d.device_group_id
+             WHERE d.status = ?
+               AND (owner.id = me.id
+                    OR (me.group_id IS NOT NULL AND owner.group_id = me.group_id)
+                    OR ga.id IS NOT NULL)
+             ORDER BY d.guid",
+        )
+        .bind(auth.0.sub)
+        .bind(status)
+        .fetch_all(&state.pool)
+        .await?
+    };
+
+    let total = rows.len();
+    let (start, page_size) = page_bounds(&query, total);
+    let data: Vec<Value> = rows
+        .into_iter()
+        .skip(start)
+        .take(page_size)
+        .map(
+            |(id, device_name, os, platform, status, note, user, user_name, device_group_name)| {
+                let os = if os.is_empty() { platform } else { os };
+                json!({
+                    "id": id,
+                    "info": {
+                        "username": "",
+                        "os": os,
+                        "device_name": device_name,
+                    },
+                    "status": status,
+                    "user": user.unwrap_or_default(),
+                    "user_name": user_name.unwrap_or_default(),
+                    "device_group_name": device_group_name,
+                    "note": note.unwrap_or_default(),
+                })
+            },
+        )
+        .collect();
+    Ok(Json(json!({ "total": total, "data": data })))
+}
+
+/// 回傳可存取設備所屬的設備群組；舊用戶端不呼叫此端點。
+pub async fn accessible_device_groups(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Query(query): Query<PageQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let rows: Vec<(String,)> = if auth.0.is_admin {
+        sqlx::query_as("SELECT name FROM device_groups ORDER BY name")
+            .fetch_all(&state.pool)
+            .await?
+    } else {
+        sqlx::query_as(
+            "SELECT DISTINCT dg.name
+             FROM device_groups dg
+             JOIN devices d ON d.device_group_id = dg.id AND d.status = 1
+             JOIN users owner ON owner.id = d.owner_user_id
+             JOIN users me ON me.id = ?
+             LEFT JOIN group_access ga
+               ON ga.from_group_id = me.group_id AND ga.to_group_id = owner.group_id
+             WHERE owner.id = me.id
+                OR (me.group_id IS NOT NULL AND owner.group_id = me.group_id)
+                OR ga.id IS NOT NULL
+             ORDER BY dg.name",
+        )
+        .bind(auth.0.sub)
+        .fetch_all(&state.pool)
+        .await?
+    };
+
+    let total = rows.len();
+    let (start, page_size) = page_bounds(&query, total);
+    let data: Vec<Value> = rows
+        .into_iter()
+        .skip(start)
+        .take(page_size)
+        .map(|(name,)| json!({ "name": name }))
+        .collect();
+    Ok(Json(json!({ "total": total, "data": data })))
+}
+
+fn page_bounds(query: &PageQuery, total: usize) -> (usize, usize) {
+    let page_size = query.page_size.unwrap_or(100).clamp(1, 500);
+    let current = query.current.unwrap_or(1).max(1);
+    let start = (current - 1).saturating_mul(page_size).min(total);
+    (start, page_size)
+}
+
 // ---------- 錄影 / 外掛簽章 / 設備授權開關（stub） ----------
 
 /// 錄影上傳。個人版不儲存錄影，回成功即可。
@@ -559,20 +700,26 @@ pub async fn devices_deploy(
 
 pub async fn audit_conn(
     State(state): State<AppState>,
-    _auth: AuthUser,
     Json(body): Json<Value>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<StatusCode, ApiError> {
     insert_audit(&state, "conn", &body).await?;
-    Ok(Json(json!({})))
+    Ok(StatusCode::OK)
 }
 
 pub async fn audit_file(
     State(state): State<AppState>,
-    _auth: AuthUser,
     Json(body): Json<Value>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<StatusCode, ApiError> {
     insert_audit(&state, "file", &body).await?;
-    Ok(Json(json!({})))
+    Ok(StatusCode::OK)
+}
+
+pub async fn audit_alarm(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<StatusCode, ApiError> {
+    insert_audit(&state, "alarm", &body).await?;
+    Ok(StatusCode::OK)
 }
 
 // ---------- 內部輔助 ----------
@@ -663,13 +810,58 @@ async fn register_device(state: &AppState, user: &User, body: &LoginRequest) {
 
 /// 寫入審計日誌。
 async fn insert_audit(state: &AppState, kind: &str, body: &Value) -> Result<(), ApiError> {
+    // RustDesk 在被控端背景服務上傳審計事件，這類請求不帶帳號 JWT。
+    // 以事件內的本機 RustDesk ID 對應已登記設備與擁有者。
+    let device = if let Some(guid) = body.get("id").and_then(Value::as_str) {
+        sqlx::query_as::<_, (i64, Option<i64>)>(
+            "SELECT id, owner_user_id FROM devices WHERE guid = ?",
+        )
+        .bind(guid)
+        .fetch_optional(&state.pool)
+        .await?
+    } else {
+        None
+    };
+    let (device_id, user_id) = device
+        .map(|(device_id, user_id)| (Some(device_id), user_id))
+        .unwrap_or((None, None));
+
+    let action = body
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| match kind {
+            "file" => match body.get("type").and_then(Value::as_i64) {
+                Some(0) => "remote_send".to_owned(),
+                Some(1) => "remote_receive".to_owned(),
+                _ => "client_upload".to_owned(),
+            },
+            "alarm" => body
+                .get("typ")
+                .and_then(Value::as_i64)
+                .map(|typ| format!("alarm_{typ}"))
+                .unwrap_or_else(|| "client_upload".to_owned()),
+            _ => "client_upload".to_owned(),
+        });
+    let action: String = action.chars().take(64).collect();
     let detail = body.to_string();
-    sqlx::query("INSERT INTO audit_logs (kind, action, detail) VALUES (?, ?, ?)")
-        .bind(kind)
-        .bind("client_upload")
-        .bind(&detail)
-        .execute(&state.pool)
-        .await?;
+    let nonce = body
+        .get("nonce")
+        .and_then(Value::as_str)
+        .filter(|nonce| !nonce.is_empty());
+    sqlx::query(
+        "INSERT INTO audit_logs (user_id, device_id, kind, action, detail, nonce)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE nonce = VALUES(nonce)",
+    )
+    .bind(user_id)
+    .bind(device_id)
+    .bind(kind)
+    .bind(&action)
+    .bind(&detail)
+    .bind(nonce)
+    .execute(&state.pool)
+    .await?;
     Ok(())
 }
 

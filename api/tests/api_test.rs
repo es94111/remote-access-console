@@ -111,6 +111,31 @@ async fn delete_json(app: &axum::Router, path: &str, token: Option<&str>) -> (St
     (status, v)
 }
 
+/// 打一個 JSON PUT 請求，回傳 (status, json；空 body 為 Null)。
+async fn put_json(
+    app: &axum::Router,
+    path: &str,
+    token: Option<&str>,
+    body: Value,
+) -> (StatusCode, Value) {
+    let mut req = Request::builder()
+        .method("PUT")
+        .uri(path)
+        .header("content-type", "application/json");
+    if let Some(t) = token {
+        req = req.header("authorization", format!("Bearer {t}"));
+    }
+    let resp = app
+        .clone()
+        .oneshot(req.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, v)
+}
+
 /// 取得管理員 token。
 async fn get_admin_token(app: &axum::Router) -> String {
     let (_, v) = post_json(
@@ -871,4 +896,150 @@ async fn ab_tags_and_peers_crud() {
     let (s5, v5) = get_json(&app, &format!("/api/ab/peers/{ab_guid}"), Some(&token)).await;
     assert_eq!(s5, StatusCode::OK, "{v5}");
     assert_eq!(v5["peers"][0]["id"], "abcd");
+}
+
+/// 新版用戶端使用 POST 拉取通訊錄、PUT 更新 peer，成功回應必須是空 body。
+#[tokio::test]
+async fn current_client_address_book_protocol() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+    create_user(&app, &admin, "new-ab-user", "password123").await;
+    let (_, login) = post_json(
+        &app,
+        "/api/login",
+        None,
+        json!({"username":"new-ab-user","password":"password123","id":"ab-device","uuid":"u","type":"account"}),
+    )
+    .await;
+    let token = login["access_token"].as_str().unwrap();
+
+    let (s1, personal) = post_json(&app, "/api/ab/personal", Some(token), json!({})).await;
+    assert_eq!(s1, StatusCode::OK, "{personal}");
+    let guid = personal["guid"].as_str().unwrap();
+
+    let (s2, add_tag_resp) = post_json(
+        &app,
+        &format!("/api/ab/tag/add/{guid}"),
+        Some(token),
+        json!({"name":"work","color":4280391411_u64}),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK);
+    assert!(add_tag_resp.is_null(), "成功 action 必須回空 body");
+
+    let (s3, tags) = post_json(
+        &app,
+        &format!("/api/ab/tags/{guid}"),
+        Some(token),
+        json!({}),
+    )
+    .await;
+    assert_eq!(s3, StatusCode::OK, "{tags}");
+    assert_eq!(tags[0]["name"], "work");
+
+    let (s4, add_peer_resp) = post_json(
+        &app,
+        &format!("/api/ab/peer/add/{guid}"),
+        Some(token),
+        json!({"id":"peer-1","alias":"Before","tags":["work"]}),
+    )
+    .await;
+    assert_eq!(s4, StatusCode::OK);
+    assert!(add_peer_resp.is_null());
+
+    let (s5, update_resp) = put_json(
+        &app,
+        &format!("/api/ab/peer/update/{guid}"),
+        Some(token),
+        json!({"id":"peer-1","alias":"After"}),
+    )
+    .await;
+    assert_eq!(s5, StatusCode::OK, "{update_resp}");
+    assert!(update_resp.is_null());
+
+    let (s6, peers) = post_json(
+        &app,
+        &format!("/api/ab/peers?ab={guid}&current=1&pageSize=100"),
+        Some(token),
+        json!({}),
+    )
+    .await;
+    assert_eq!(s6, StatusCode::OK, "{peers}");
+    assert_eq!(peers["total"], 1);
+    assert_eq!(peers["data"][0]["alias"], "After");
+}
+
+/// 一般帳號的群組面板不需要後台 users:list 權限，且設備時間欄可正常解碼。
+#[tokio::test]
+async fn accessible_group_endpoints_and_device_datetime() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+    create_user(&app, &admin, "group-user", "password123").await;
+    let (_, login) = post_json(
+        &app,
+        "/api/login",
+        None,
+        json!({
+            "username":"group-user","password":"password123","id":"group-device","uuid":"u",
+            "type":"account","deviceInfo":{"os":"Windows","type":"client","name":"Office PC"}
+        }),
+    )
+    .await;
+    let token = login["access_token"].as_str().unwrap();
+
+    let (s1, users) = get_json(
+        &app,
+        "/api/users?current=1&pageSize=100&accessible=&status=1",
+        Some(token),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK, "{users}");
+    assert_eq!(users["total"], 1);
+    assert_eq!(users["data"][0]["name"], "group-user");
+
+    let (s2, peers) = get_json(
+        &app,
+        "/api/peers?current=1&pageSize=100&accessible=&status=1",
+        Some(token),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK, "{peers}");
+    assert_eq!(peers["data"][0]["id"], "group-device");
+
+    let (s3, devices) = get_json(&app, "/api/devices", Some(&admin)).await;
+    assert_eq!(s3, StatusCode::OK, "{devices}");
+    assert!(devices["devices"][0]["last_online"].is_string());
+}
+
+/// 審計由背景服務無 JWT 上傳；成功需空 body，nonce 重試不可產生重複資料。
+#[tokio::test]
+async fn unauthenticated_audit_upload_is_visible_and_deduplicated() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+    create_user(&app, &admin, "audit-user", "password123").await;
+    let _ = post_json(
+        &app,
+        "/api/login",
+        None,
+        json!({"username":"audit-user","password":"password123","id":"audit-device","uuid":"u","type":"account"}),
+    )
+    .await;
+    let event = json!({
+        "id":"audit-device","uuid":"u","action":"new","conn_id":7,
+        "nonce":"0ca5a5c2-14e8-46eb-8f20-1c26810ce701"
+    });
+
+    let (s1, first) = post_json(&app, "/api/audit/conn", None, event.clone()).await;
+    assert_eq!(s1, StatusCode::OK);
+    assert!(first.is_null());
+    let (s2, second) = post_json(&app, "/api/audit/conn", None, event).await;
+    assert_eq!(s2, StatusCode::OK);
+    assert!(second.is_null());
+
+    let (s3, logs) = get_json(&app, "/api/audits/conn", Some(&admin)).await;
+    assert_eq!(s3, StatusCode::OK, "{logs}");
+    assert_eq!(logs["logs"].as_array().unwrap().len(), 1);
+    assert_eq!(logs["logs"][0]["action"], "new");
+    assert!(logs["logs"][0]["user_id"].is_number());
+    assert!(logs["logs"][0]["device_id"].is_number());
 }

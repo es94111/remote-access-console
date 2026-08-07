@@ -3,6 +3,11 @@
 const TOKEN_KEY = 'rustdesk_admin_token';
 const PERMS_KEY = 'rustdesk_admin_perms';
 const IS_ADMIN_KEY = 'rustdesk_admin_is_admin';
+const SESSION_CHANGE_EVENT = 'rustdesk-session-change';
+
+function notifySessionChanged() {
+  window.dispatchEvent(new Event(SESSION_CHANGE_EVENT));
+}
 
 export function getToken(): string | null {
   return localStorage.getItem(TOKEN_KEY);
@@ -10,6 +15,24 @@ export function getToken(): string | null {
 export function setToken(t: string | null) {
   if (t) localStorage.setItem(TOKEN_KEY, t);
   else localStorage.removeItem(TOKEN_KEY);
+  notifySessionChanged();
+}
+
+/** Subscribe to login changes made in this tab or another browser tab. */
+export function subscribeSessionChanged(callback: () => void) {
+  const onStorage = (event: StorageEvent) => {
+    if ([TOKEN_KEY, PERMS_KEY, IS_ADMIN_KEY].includes(event.key || '')) callback();
+  };
+  window.addEventListener(SESSION_CHANGE_EVENT, callback);
+  window.addEventListener('storage', onStorage);
+  return () => {
+    window.removeEventListener(SESSION_CHANGE_EVENT, callback);
+    window.removeEventListener('storage', onStorage);
+  };
+}
+
+export function getSessionSnapshot(): string {
+  return getToken() || '';
 }
 
 export function getPerms(): string[] {
@@ -30,6 +53,7 @@ export function clearSession() {
   localStorage.removeItem(TOKEN_KEY);
   localStorage.removeItem(PERMS_KEY);
   localStorage.removeItem(IS_ADMIN_KEY);
+  notifySessionChanged();
 }
 
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
@@ -44,7 +68,7 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
 
   if (!res.ok) {
     const msg = data?.error || `HTTP ${res.status}`;
-    if (res.status === 401) setToken(null); // token 失效
+    if (res.status === 401) clearSession(); // token 失效
     throw new Error(msg);
   }
   return data as T;
