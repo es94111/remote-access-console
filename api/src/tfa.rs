@@ -3,7 +3,10 @@
 //! 用 totp-rs 產生標準 TOTP，可被 Google Authenticator / Aegis 等 App 掃描。
 
 use anyhow::Result;
+use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::Argon2;
 use data_encoding::BASE32_NOPAD;
+use rand::Rng;
 use totp_rs::{Algorithm, Secret, TOTP};
 
 /// 產生新的 TOTP 密鑰（base32）與對應的 otpauth:// URI（供 QR code 掃描）。
@@ -55,9 +58,56 @@ pub fn verify_otp(secret_b32: &str, code: &str) -> bool {
     false
 }
 
+/// 產生 N 個隨機備用碼（每個 10 字元 A-Z0-9）。回明文清單供一次性顯示。
+pub fn generate_backup_codes(count: usize) -> Vec<String> {
+    const CHARS: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // 排除易混淆的 0/O/1/I
+    let mut rng = rand::thread_rng();
+    (0..count)
+        .map(|_| {
+            (0..10)
+                .map(|_| {
+                    let idx = rng.gen_range(0..CHARS.len());
+                    CHARS[idx] as char
+                })
+                .collect::<String>()
+        })
+        .collect()
+}
+
+/// Hash 備用碼（argon2id，與密碼同法）。
+pub fn hash_code(code: &str) -> Result<String> {
+    let salt = SaltString::generate(&mut argon2::password_hash::rand_core::OsRng);
+    Ok(Argon2::default()
+        .hash_password(code.as_bytes(), &salt)
+        .map_err(|e| anyhow::anyhow!("hash error: {e}"))?
+        .to_string())
+}
+
+/// 驗證明文碼是否符合某個 hash。
+pub fn verify_code(code: &str, hash: &str) -> bool {
+    let Ok(parsed) = PasswordHash::new(hash) else {
+        return false;
+    };
+    Argon2::default()
+        .verify_password(code.trim().as_bytes(), &parsed)
+        .is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backup_code_roundtrip() {
+        let codes = generate_backup_codes(8);
+        assert_eq!(codes.len(), 8);
+        for c in &codes {
+            assert_eq!(c.len(), 10);
+            let h = hash_code(c).unwrap();
+            assert!(verify_code(c, &h));
+            assert!(!verify_code("WRONG0000", &h));
+        }
+    }
 
     #[test]
     fn generate_and_verify_roundtrip() {

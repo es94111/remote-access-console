@@ -110,6 +110,8 @@ pub async fn create_user(
     if body.name.is_empty() || body.password.is_empty() {
         return Err(ApiError::bad_request("name 和 password 不能为空"));
     }
+    // 密碼強度檢查（登入策略）
+    super::admin_invites::validate_password_policy(&state, &body.password).await?;
     let guid = uuid::Uuid::new_v4().to_string();
     let hash = crate::auth::hash_password(&body.password)?;
 

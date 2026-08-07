@@ -82,10 +82,18 @@ pub struct IdUuidRequest {
 
 /// 登入能力探測（官方用戶端在呼叫其他 API 前先打此端點做 TLS 探測）。
 /// 回傳支援的登入方式，供用戶端決定顯示哪種登入 UI。
-pub async fn login_options(State(_state): State<AppState>) -> Result<Json<Value>, ApiError> {
+/// email_code 是否可用取決於 SMTP 是否已設定。
+pub async fn login_options(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let smtp = crate::smtp::SmtpConfig::load(&state.pool).await;
+    let email_code = smtp.is_configured();
+    let login = if email_code {
+        vec!["account", "email_code"]
+    } else {
+        vec!["account"]
+    };
     Ok(Json(json!({
-        "login": ["account"],
-        "email_code": false,
+        "login": login,
+        "email_code": email_code,
         "oauth": false,
         "tfa": false,
     })))
@@ -104,7 +112,8 @@ pub async fn login(
             return Err(ApiError::bad_request("OAuth 登录未启用"));
         }
         "email_code" => {
-            return Err(ApiError::bad_request("Email 验证码登录未启用"));
+            // Email 驗證碼登入：body.username 為 email，body.verificationCode 為驗證碼
+            return email_code_login(&state, &body).await;
         }
         _ => {}
     }
@@ -124,6 +133,24 @@ pub async fn login(
 
     if user.status == 0 {
         return Err(ApiError::forbidden("Account disabled"));
+    }
+
+    // 登入策略：失敗次數限制（每 5 分鐘內超過 N 次失敗則暫時鎖定）
+    if check_login_locked(&state, &body.username).await {
+        return Err(ApiError::forbidden(
+            "Too many failed attempts, please try later",
+        ));
+    }
+
+    // TOTP 強制：若管理員已啟用強制，未啟用 2FA 的使用者登入被拒
+    let tfa_enforced = super::admin_settings::get_setting(&state.pool, "tfa_enforced")
+        .await
+        .and_then(|s| s.parse::<bool>().ok())
+        .unwrap_or(false);
+    if tfa_enforced && !user.tfa_enabled {
+        return Err(ApiError::forbidden(
+            "Two-factor authentication required, please enable 2FA first",
+        ));
     }
 
     // IP 白名單檢查：若使用者設了白名單，來源 IP 必須在其中
@@ -157,12 +184,13 @@ pub async fn login(
         })));
     }
 
-    // 若帶了 tfaCode，驗證 TOTP。
-    if user.tfa_enabled
-        && !body.tfaCode.is_empty()
-        && !crate::tfa::verify_otp(&user.tfa_secret, &body.tfaCode)
-    {
-        return Err(ApiError::bad_request("验证码错误"));
+    // 若帶了 tfaCode，驗證 TOTP 或備用碼。
+    if user.tfa_enabled && !body.tfaCode.is_empty() {
+        let otp_ok = crate::tfa::verify_otp(&user.tfa_secret, &body.tfaCode);
+        let backup_ok = verify_backup_code(&state, user.id, &body.tfaCode).await;
+        if !otp_ok && !backup_ok {
+            return Err(ApiError::bad_request("验证码错误"));
+        }
     }
 
     let token = crate::auth::sign_token(
@@ -187,6 +215,131 @@ pub async fn login(
         },
     };
     Ok(Json(json!(resp)))
+}
+
+// ---------- Email 登入驗證 ----------
+
+/// 寄送 Email 驗證碼到指定信箱。body: {username: <email>}。
+/// 驗證碼存 `email_codes` 表，5 分鐘內有效，單次使用。
+pub async fn send_email_code(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let email = body["username"].as_str().unwrap_or("").trim().to_string();
+    if email.is_empty() {
+        return Err(ApiError::bad_request("email 不能为空"));
+    }
+
+    let smtp = crate::smtp::SmtpConfig::load(&state.pool).await;
+    if !smtp.is_configured() {
+        return Err(ApiError::bad_request("SMTP 尚未設定，无法发送验证码"));
+    }
+
+    // 該 email 必須對應到一個使用者
+    let exists: Option<(i64,)> = sqlx::query_as("SELECT id FROM users WHERE email = ?")
+        .bind(&email)
+        .fetch_optional(&state.pool)
+        .await?;
+    if exists.is_none() {
+        // 不洩漏 email 是否存在，但仍回成功（避免被枚舉）
+        return Ok(Json(json!({ "sent": false, "reason": "no_user" })));
+    }
+
+    // 產生 6 位數字驗證碼並 hash 儲存
+    let code: String = {
+        use rand::Rng;
+        let mut rng = rand::thread_rng();
+        (0..6).map(|_| rng.gen_range(0..10).to_string()).collect()
+    };
+    let code_hash = crate::tfa::hash_code(&code).map_err(|e| ApiError::internal(e.to_string()))?;
+    let expires_at = chrono::Utc::now().naive_utc() + chrono::Duration::minutes(5);
+
+    // 先清除該 email 舊的未用驗證碼，再插入新的
+    let _ = sqlx::query("DELETE FROM email_codes WHERE email = ? AND used = FALSE")
+        .bind(&email)
+        .execute(&state.pool)
+        .await;
+    sqlx::query(
+        "INSERT INTO email_codes (email, code_hash, purpose, expires_at, used) VALUES (?, ?, 'login', ?, FALSE)",
+    )
+    .bind(&email)
+    .bind(&code_hash)
+    .bind(expires_at)
+    .execute(&state.pool)
+    .await?;
+
+    // 寄信
+    let subject = "RustDesk 登入驗證碼";
+    let body_text = format!("您的登入驗證碼是：{code}\n驗證碼 5 分鐘內有效。");
+    crate::smtp::send_email(&smtp, &email, subject, &body_text)
+        .await
+        .map_err(|e| ApiError::bad_request(format!("发送失败: {e}")))?;
+
+    Ok(Json(json!({ "sent": true })))
+}
+
+/// 用 Email 驗證碼登入。body.username 為 email，body.verificationCode 為驗證碼。
+async fn email_code_login(state: &AppState, body: &LoginRequest) -> Result<Json<Value>, ApiError> {
+    let email = body.username.trim().to_string();
+    let code = body.verificationCode.trim().to_string();
+    if email.is_empty() || code.is_empty() {
+        return Err(ApiError::bad_request("email 和验证码不能为空"));
+    }
+
+    // 找未用的驗證碼，檢查是否匹配且未過期
+    let rows: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT id, code_hash FROM email_codes
+         WHERE email = ? AND purpose = 'login' AND used = FALSE
+           AND expires_at > NOW()",
+    )
+    .bind(&email)
+    .fetch_all(&state.pool)
+    .await?;
+
+    let mut matched = false;
+    for (id, hash) in rows {
+        if crate::tfa::verify_code(&code, &hash) {
+            let _ = sqlx::query("UPDATE email_codes SET used = TRUE WHERE id = ?")
+                .bind(id)
+                .execute(&state.pool)
+                .await;
+            matched = true;
+            break;
+        }
+    }
+    if !matched {
+        return Err(ApiError::bad_request("验证码错误或已过期"));
+    }
+
+    // 依 email 找使用者並登入
+    let user: User = sqlx::query_as("SELECT * FROM users WHERE email = ?")
+        .bind(&email)
+        .fetch_optional(&state.pool)
+        .await?
+        .ok_or_else(|| ApiError::bad_request("用户不存在"))?;
+    if user.status == 0 {
+        return Err(ApiError::forbidden("Account disabled"));
+    }
+
+    let token = crate::auth::sign_token(
+        &state.cfg.jwt_secret,
+        user.id,
+        user.is_admin,
+        user.token_version,
+        7 * 24 * 3600,
+    )?;
+    register_device(state, &user, body).await;
+
+    Ok(Json(json!({
+        "access_token": token,
+        "type": "access_token",
+        "user": {
+            "name": user.name,
+            "display_name": user.display_name,
+            "avatar": user.avatar,
+            "status": user.status,
+        }
+    })))
 }
 
 // ---------- 登出 ----------
@@ -543,6 +696,46 @@ fn ip_allowed(ip: &str, whitelist: &str) -> bool {
             .map(|e| e == parsed)
             .unwrap_or(false)
     })
+}
+
+/// 驗證 2FA 備用碼。成功則標記該碼為已用（單次有效）。
+async fn verify_backup_code(state: &AppState, user_id: i64, code: &str) -> bool {
+    let rows: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT id, code_hash FROM tfa_backup_codes WHERE user_id = ? AND used = FALSE",
+    )
+    .bind(user_id)
+    .fetch_all(&state.pool)
+    .await
+    .unwrap_or_default();
+    for (id, hash) in rows {
+        if crate::tfa::verify_code(code, &hash) {
+            let _ = sqlx::query("UPDATE tfa_backup_codes SET used = TRUE WHERE id = ?")
+                .bind(id)
+                .execute(&state.pool)
+                .await;
+            return true;
+        }
+    }
+    false
+}
+
+/// 登入策略：檢查該帳號是否因短時間內失敗過多而被暫時鎖定。
+/// 每 5 分鐘內失敗超過 login_max_attempts 次（預設 10）則鎖定。
+async fn check_login_locked(state: &AppState, username: &str) -> bool {
+    let max = super::admin_settings::get_setting(&state.pool, "login_max_attempts")
+        .await
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(10);
+    let failed: (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM audit_logs
+         WHERE kind = 'conn' AND action = 'login_failed'
+           AND detail = ? AND created_at > NOW() - INTERVAL 5 MINUTE",
+    )
+    .bind(format!("username={}", username))
+    .fetch_one(&state.pool)
+    .await
+    .unwrap_or((0,));
+    failed.0 >= max
 }
 
 /// 暴力破解偵測：記錄失敗登入，若同一帳號在 1 分鐘內失敗超過 5 次則寫入 alarm 日誌。

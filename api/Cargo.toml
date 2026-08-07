@@ -26,6 +26,7 @@ chrono = { version = "0.4", features = ["serde"] }
 totp-rs = { version = "5", features = ["otpauth", "gen_secret"] }
 data-encoding = "2"
 ipnet = "2"
+lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "builder", "tokio1", "rustls-tls", "tokio1-rustls-tls", "pool"] }
 
 [dev-dependencies]
 tower = { version = "0.4", features = ["util"] }

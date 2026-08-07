@@ -54,6 +54,11 @@ services:
       LISTEN_ADDR: 0.0.0.0:21114
       CORS_ORIGIN: ${CORS_ORIGIN:-*}
       RUST_LOG: ${RUST_LOG:-info}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      SMTP_FROM: ${SMTP_FROM:-}
     ports:
       - "21114:21114"
     networks:

@@ -242,3 +242,262 @@ pub async fn unshare(
     .await?;
     Ok(Json(json!({})))
 }
+
+// ---------- 通訊錄內容（tags / peers）CRUD ----------
+// 通訊錄內容以 JSON blob 存於 `peers.data`，結構為 {peers:[...], tags:[...]}。
+// 以下端點解析 blob → 修改 → 寫回，維持與用戶端格式相容。
+
+/// 解析 `peers.data` 的 JSON blob（含預設空結構）。
+fn parse_ab_data(data: &str) -> Value {
+    serde_json::from_str(data).unwrap_or_else(|_| json!({ "peers": [], "tags": [] }))
+}
+
+/// 依 ab_guid 找通訊錄並回傳其 blob 內容 (ab_id, data)。
+async fn load_ab_blob(state: &AppState, ab_guid: &str) -> Result<(i64, String), ApiError> {
+    let row: Option<(i64, Option<String>)> = sqlx::query_as(
+        "SELECT ab.id, p.data FROM address_books ab
+         LEFT JOIN peers p ON p.ab_id = ab.id
+         WHERE ab.guid = ?",
+    )
+    .bind(ab_guid)
+    .fetch_optional(&state.pool)
+    .await?;
+    row.ok_or_else(|| ApiError::not_found("通訊录不存在"))
+        .map(|(id, data)| (id, data.unwrap_or_default()))
+}
+
+/// 寫回通訊錄 blob。
+async fn save_ab_blob(state: &AppState, ab_id: i64, blob: &Value) -> Result<(), ApiError> {
+    let data = blob.to_string();
+    sqlx::query(
+        "INSERT INTO peers (ab_id, data) VALUES (?, ?)
+         ON DUPLICATE KEY UPDATE data = VALUES(data)",
+    )
+    .bind(ab_id)
+    .bind(&data)
+    .execute(&state.pool)
+    .await?;
+    Ok(())
+}
+
+/// 列出通訊錄的所有標籤。
+pub async fn list_tags(
+    State(state): State<AppState>,
+    _auth: AuthUser,
+    axum::extract::Path(guid): axum::extract::Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let (_id, data) = load_ab_blob(&state, &guid).await?;
+    let blob = parse_ab_data(&data);
+    Ok(Json(json!({ "tags": blob["tags"] })))
+}
+
+#[derive(serde::Deserialize)]
+pub struct TagReq {
+    /// 標籤名稱（add/update 用）
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub color: String,
+}
+
+/// 新增一個標籤。
+pub async fn add_tag(
+    State(state): State<AppState>,
+    _user: ConsoleUser,
+    axum::extract::Path(guid): axum::extract::Path<String>,
+    Json(body): Json<TagReq>,
+) -> Result<Json<Value>, ApiError> {
+    let name = body.name.trim().to_string();
+    if name.is_empty() {
+        return Err(ApiError::bad_request("标签名不能为空"));
+    }
+    let (ab_id, data) = load_ab_blob(&state, &guid).await?;
+    let mut blob = parse_ab_data(&data);
+    let tags = blob["tags"].as_array_mut().unwrap();
+    if tags.iter().any(|t| t["name"] == name) {
+        return Err(ApiError::bad_request("标签已存在"));
+    }
+    tags.push(json!({ "name": name, "color": body.color }));
+    save_ab_blob(&state, ab_id, &blob).await?;
+    Ok(Json(json!({})))
+}
+
+/// 更新標籤名稱/顏色。
+pub async fn update_tag(
+    State(state): State<AppState>,
+    _user: ConsoleUser,
+    axum::extract::Path(guid): axum::extract::Path<String>,
+    Json(body): Json<TagReq>,
+) -> Result<Json<Value>, ApiError> {
+    let name = body.name.trim().to_string();
+    if name.is_empty() {
+        return Err(ApiError::bad_request("标签名不能为空"));
+    }
+    let (ab_id, data) = load_ab_blob(&state, &guid).await?;
+    let mut blob = parse_ab_data(&data);
+    let tags = blob["tags"].as_array_mut().unwrap();
+    let mut found = false;
+    for t in tags.iter_mut() {
+        if t["name"] == name {
+            if !body.color.is_empty() {
+                t["color"] = json!(body.color);
+            }
+            found = true;
+        }
+    }
+    if !found {
+        return Err(ApiError::not_found("标签不存在"));
+    }
+    save_ab_blob(&state, ab_id, &blob).await?;
+    Ok(Json(json!({})))
+}
+
+/// 刪除標籤（也會從所有 peer 的 tags 中移除該標籤）。
+pub async fn delete_tag(
+    State(state): State<AppState>,
+    _user: ConsoleUser,
+    axum::extract::Path(guid): axum::extract::Path<String>,
+    Json(body): Json<TagReq>,
+) -> Result<Json<Value>, ApiError> {
+    let name = body.name.trim().to_string();
+    let (ab_id, data) = load_ab_blob(&state, &guid).await?;
+    let mut blob = parse_ab_data(&data);
+    // 從 tags 移除
+    blob["tags"] = json!(blob["tags"]
+        .as_array()
+        .unwrap_or(&vec![])
+        .iter()
+        .filter(|t| t["name"] != name)
+        .collect::<Vec<_>>());
+    // 從每個 peer 的 tags 移除
+    if let Some(peers) = blob["peers"].as_array_mut() {
+        for p in peers.iter_mut() {
+            if let Some(tags) = p["tags"].as_array_mut() {
+                tags.retain(|t| t.as_str() != Some(&name));
+            }
+        }
+    }
+    save_ab_blob(&state, ab_id, &blob).await?;
+    Ok(Json(json!({})))
+}
+
+#[derive(serde::Deserialize)]
+pub struct PeerReq {
+    /// peer id（RustDesk ID）
+    #[serde(default)]
+    pub peer_id: String,
+    #[serde(default)]
+    pub alias: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub hostname: String,
+    #[serde(default)]
+    pub platform: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+/// 列出通訊錄的所有聯絡人。
+pub async fn list_peers(
+    State(state): State<AppState>,
+    _user: ConsoleUser,
+    axum::extract::Path(guid): axum::extract::Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let (_id, data) = load_ab_blob(&state, &guid).await?;
+    let blob = parse_ab_data(&data);
+    Ok(Json(json!({ "peers": blob["peers"] })))
+}
+
+/// 新增一個聯絡人。
+pub async fn add_peer(
+    State(state): State<AppState>,
+    _user: ConsoleUser,
+    axum::extract::Path(guid): axum::extract::Path<String>,
+    Json(body): Json<PeerReq>,
+) -> Result<Json<Value>, ApiError> {
+    let peer_id = body.peer_id.trim().to_string();
+    if peer_id.is_empty() {
+        return Err(ApiError::bad_request("peer_id 不能为空"));
+    }
+    let (ab_id, data) = load_ab_blob(&state, &guid).await?;
+    let mut blob = parse_ab_data(&data);
+    let peers = blob["peers"].as_array_mut().unwrap();
+    if peers.iter().any(|p| p["id"] == peer_id) {
+        return Err(ApiError::bad_request("联系人已存在"));
+    }
+    peers.push(json!({
+        "id": peer_id,
+        "username": body.username,
+        "hostname": body.hostname,
+        "platform": body.platform,
+        "alias": body.alias,
+        "tags": body.tags,
+    }));
+    save_ab_blob(&state, ab_id, &blob).await?;
+    Ok(Json(json!({})))
+}
+
+/// 更新聯絡人屬性。
+pub async fn update_peer(
+    State(state): State<AppState>,
+    _user: ConsoleUser,
+    axum::extract::Path(guid): axum::extract::Path<String>,
+    Json(body): Json<PeerReq>,
+) -> Result<Json<Value>, ApiError> {
+    let peer_id = body.peer_id.trim().to_string();
+    let (ab_id, data) = load_ab_blob(&state, &guid).await?;
+    let mut blob = parse_ab_data(&data);
+    let peers = blob["peers"].as_array_mut().unwrap();
+    let mut found = false;
+    for p in peers.iter_mut() {
+        if p["id"] == peer_id {
+            if !body.alias.is_empty() {
+                p["alias"] = json!(body.alias);
+            }
+            if !body.username.is_empty() {
+                p["username"] = json!(body.username);
+            }
+            if !body.hostname.is_empty() {
+                p["hostname"] = json!(body.hostname);
+            }
+            if !body.platform.is_empty() {
+                p["platform"] = json!(body.platform);
+            }
+            if !body.tags.is_empty() {
+                p["tags"] = json!(body.tags);
+            }
+            found = true;
+        }
+    }
+    if !found {
+        return Err(ApiError::not_found("联系人不存在"));
+    }
+    save_ab_blob(&state, ab_id, &blob).await?;
+    Ok(Json(json!({})))
+}
+
+/// 刪除聯絡人。
+pub async fn delete_peer(
+    State(state): State<AppState>,
+    _user: ConsoleUser,
+    axum::extract::Path(guid): axum::extract::Path<String>,
+    Json(body): Json<PeerReq>,
+) -> Result<Json<Value>, ApiError> {
+    let peer_id = body.peer_id.trim().to_string();
+    let (ab_id, data) = load_ab_blob(&state, &guid).await?;
+    let mut blob = parse_ab_data(&data);
+    let before = blob["peers"].as_array().map(|a| a.len()).unwrap_or(0);
+    blob["peers"] = json!(blob["peers"]
+        .as_array()
+        .unwrap_or(&vec![])
+        .iter()
+        .filter(|p| p["id"] != peer_id)
+        .collect::<Vec<_>>());
+    let after = blob["peers"].as_array().map(|a| a.len()).unwrap_or(0);
+    if before == after {
+        return Err(ApiError::not_found("联系人不存在"));
+    }
+    save_ab_blob(&state, ab_id, &blob).await?;
+    Ok(Json(json!({})))
+}

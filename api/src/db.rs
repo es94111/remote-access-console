@@ -247,6 +247,62 @@ async fn run_migrations(pool: &MySqlPool) -> anyhow::Result<()> {
     .execute(pool)
     .await?;
 
+    // 2FA 備用碼：使用者鎖定時可用備用碼登入，用過即失效
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS tfa_backup_codes (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            user_id INT NOT NULL,
+            code_hash VARCHAR(255) NOT NULL,
+            used BOOLEAN NOT NULL DEFAULT FALSE,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    // 使用者邀請：受邀者用 token 自助註冊
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS invites (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            token VARCHAR(64) NOT NULL UNIQUE,
+            name VARCHAR(128) NOT NULL,
+            email VARCHAR(255) NOT NULL DEFAULT '',
+            role_id INT,
+            group_id INT,
+            is_admin BOOLEAN NOT NULL DEFAULT FALSE,
+            expires_at DATETIME NOT NULL,
+            used BOOLEAN NOT NULL DEFAULT FALSE,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (role_id) REFERENCES admin_roles(id) ON DELETE SET NULL,
+            FOREIGN KEY (group_id) REFERENCES user_groups(id) ON DELETE SET NULL
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    // Email 驗證碼：登入驗證與通知用，單次有效
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS email_codes (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            email VARCHAR(255) NOT NULL,
+            code_hash VARCHAR(255) NOT NULL,
+            purpose VARCHAR(32) NOT NULL DEFAULT 'login' COMMENT 'login/reset/notify',
+            expires_at DATETIME NOT NULL,
+            used BOOLEAN NOT NULL DEFAULT FALSE,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            INDEX idx_email_codes (email, purpose)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
     Ok(())
 }
 
