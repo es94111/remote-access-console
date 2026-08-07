@@ -18,6 +18,8 @@ pub struct User {
     pub email_verified: bool,
     pub role_id: Option<i64>,
     pub group_id: Option<i64>,
+    pub token_version: i32,
+    pub ip_whitelist: Option<String>,
 }
 
 /// 對外輸出的使用者（不含密碼、不含 2FA 機密）。
@@ -35,6 +37,9 @@ pub struct UserOut {
     pub email_verified: bool,
     pub group_id: Option<i64>,
     pub group_name: Option<String>,
+    pub role_id: Option<i64>,
+    pub token_version: i32,
+    pub ip_whitelist: Option<String>,
 }
 
 impl From<User> for UserOut {
@@ -52,6 +57,9 @@ impl From<User> for UserOut {
             email_verified: u.email_verified,
             group_id: u.group_id,
             group_name: None,
+            role_id: u.role_id,
+            token_version: u.token_version,
+            ip_whitelist: u.ip_whitelist,
         }
     }
 }

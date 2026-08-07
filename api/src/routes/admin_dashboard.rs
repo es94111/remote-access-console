@@ -5,13 +5,14 @@ use axum::extract::State;
 use axum::Json;
 use serde_json::{json, Value};
 
-use super::{AdminUser, AppState};
+use super::{require_perm, AppState, ConsoleUser};
 use crate::error::ApiError;
 
 pub async fn stats(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    user: ConsoleUser,
 ) -> Result<Json<Value>, ApiError> {
+    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "dashboard:view").await?;
     let users: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users")
         .fetch_one(&state.pool)
         .await?;

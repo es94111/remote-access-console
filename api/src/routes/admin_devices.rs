@@ -5,7 +5,7 @@ use axum::Json;
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use super::{AdminUser, AppState};
+use super::{require_perm, AppState, ConsoleUser};
 use crate::error::ApiError;
 
 #[derive(Serialize)]
@@ -29,8 +29,9 @@ pub struct DeviceList {
 
 pub async fn list_devices(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    user: ConsoleUser,
 ) -> Result<Json<DeviceList>, ApiError> {
+    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "devices:list").await?;
     let rows = sqlx::query_as::<
         _,
         (
@@ -87,9 +88,10 @@ pub async fn list_devices(
 
 pub async fn delete_device(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    user: ConsoleUser,
     Path(guid): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "devices:delete").await?;
     let res = sqlx::query("DELETE FROM devices WHERE guid = ?")
         .bind(&guid)
         .execute(&state.pool)
@@ -114,18 +116,32 @@ async fn set_device_status(state: &AppState, guid: &str, status: i8) -> Result<(
 
 pub async fn disable_device(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    user: ConsoleUser,
     Path(guid): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    let _ = require_perm(
+        &state.pool,
+        user.0.sub,
+        user.0.is_admin,
+        "devices:enable_disable",
+    )
+    .await?;
     set_device_status(&state, &guid, 0).await?;
     Ok(Json(json!({})))
 }
 
 pub async fn enable_device(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    user: ConsoleUser,
     Path(guid): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    let _ = require_perm(
+        &state.pool,
+        user.0.sub,
+        user.0.is_admin,
+        "devices:enable_disable",
+    )
+    .await?;
     set_device_status(&state, &guid, 1).await?;
     Ok(Json(json!({})))
 }
@@ -140,10 +156,17 @@ pub struct AssignDeviceGroupReq {
 /// 指派設備到設備群組（group_guid 為空則移除）。
 pub async fn assign_device_group(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    user: ConsoleUser,
     Path(guid): Path<String>,
     Json(body): Json<AssignDeviceGroupReq>,
 ) -> Result<Json<Value>, ApiError> {
+    let _ = require_perm(
+        &state.pool,
+        user.0.sub,
+        user.0.is_admin,
+        "devices:update_group",
+    )
+    .await?;
     let group_id: Option<i64> = if body.group_guid.is_empty() {
         None
     } else {

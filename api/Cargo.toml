@@ -25,6 +25,7 @@ anyhow = "1"
 chrono = { version = "0.4", features = ["serde"] }
 totp-rs = { version = "5", features = ["otpauth", "gen_secret"] }
 data-encoding = "2"
+ipnet = "2"
 
 [dev-dependencies]
 tower = { version = "0.4", features = ["util"] }

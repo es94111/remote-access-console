@@ -4,6 +4,7 @@ pub mod admin_dashboard;
 pub mod admin_devices;
 pub mod admin_groups;
 pub mod admin_roles;
+pub mod admin_settings;
 pub mod admin_tfa;
 pub mod admin_users;
 pub mod client;
@@ -43,17 +44,29 @@ pub async fn admin_login(
         .await?
         .ok_or_else(|| ApiError::bad_request("用户名或密码错误"))?;
 
-    if !user.is_admin {
-        return Err(ApiError::forbidden("非管理员账号"));
-    }
     if !crate::auth::verify_password(&body.password, &user.password_hash) {
         return Err(ApiError::bad_request("用户名或密码错误"));
     }
+    if user.status == 0 {
+        return Err(ApiError::forbidden("Account disabled"));
+    }
 
-    let token = crate::auth::sign_token(&state.cfg.jwt_secret, user.id, true, 7 * 24 * 3600)?;
+    let token = crate::auth::sign_token(
+        &state.cfg.jwt_secret,
+        user.id,
+        user.is_admin,
+        user.token_version,
+        7 * 24 * 3600,
+    )?;
+    let perms = load_perms(&state.pool, user.id, user.is_admin).await;
     Ok(axum::Json(AdminLoginResp {
         access_token: token,
-        user: json!({ "name": user.name, "display_name": user.display_name, "is_admin": user.is_admin }),
+        user: json!({
+            "name": user.name,
+            "display_name": user.display_name,
+            "is_admin": user.is_admin,
+            "permissions": perms,
+        }),
     }))
 }
 
@@ -105,6 +118,15 @@ pub fn build_router(state: AppState) -> axum::Router {
         .route(
             "/api/users/:guid/group",
             post(admin_users::assign_user_group),
+        )
+        .route(
+            "/api/users/:guid/force-logout",
+            post(admin_users::force_logout),
+        )
+        .route("/api/users/:guid/role", post(admin_users::assign_user_role))
+        .route(
+            "/api/users/:guid/ip-whitelist",
+            post(admin_users::set_ip_whitelist),
         )
         .route("/api/devices", get(admin_devices::list_devices))
         .route("/api/devices/:guid", delete(admin_devices::delete_device))
@@ -166,6 +188,11 @@ pub fn build_router(state: AppState) -> axum::Router {
                 .post(admin_groups::add_access)
                 .delete(admin_groups::remove_access),
         )
+        // 全域設定（審計輪替）
+        .route(
+            "/api/admin/settings/audit-retention",
+            get(admin_settings::get_audit_retention).post(admin_settings::set_audit_retention),
+        )
         // 2FA 管理
         .route("/api/admin/users/:guid/tfa", get(admin_tfa::status))
         .route(
@@ -209,6 +236,25 @@ where
             message: "Invalid token".into(),
         })?;
 
+        // 強制登出檢查：比對 DB 的 token_version，不符則拒絕
+        let ver: Option<(i32,)> = sqlx::query_as("SELECT token_version FROM users WHERE id = ?")
+            .bind(claims.sub)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|_| ApiError {
+                status: StatusCode::UNAUTHORIZED,
+                message: "Invalid token".into(),
+            })?;
+        match ver {
+            Some((db_ver,)) if db_ver == claims.ver => {}
+            _ => {
+                return Err(ApiError {
+                    status: StatusCode::UNAUTHORIZED,
+                    message: "Invalid token".into(),
+                })
+            }
+        }
+
         Ok(Self(claims))
     }
 }
@@ -243,6 +289,128 @@ where
         if !claims.is_admin {
             return Err(ApiError::forbidden("Admin permission required"));
         }
+
+        // 強制登出檢查
+        let ver: Option<(i32,)> = sqlx::query_as("SELECT token_version FROM users WHERE id = ?")
+            .bind(claims.sub)
+            .fetch_optional(&app_state.pool)
+            .await
+            .map_err(|_| ApiError::unauthorized("Invalid token"))?;
+        match ver {
+            Some((db_ver,)) if db_ver == claims.ver => {}
+            _ => return Err(ApiError::unauthorized("Invalid token")),
+        }
+
         Ok(Self(claims))
     }
+}
+
+/// 用戶端 IP 萃取器。優先取 ConnectInfo（真實 socket），
+/// 若無（如測試用 oneshot 直接呼叫）則回退到預設 IP，避免 500。
+pub struct ClientIp(pub String);
+
+#[async_trait::async_trait]
+impl<S> FromRequestParts<S> for ClientIp
+where
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let ip = parts
+            .extensions
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .map(|ci| ci.0.ip().to_string())
+            .unwrap_or_else(|| "0.0.0.0".to_string());
+        Ok(Self(ip))
+    }
+}
+
+/// 主控台使用者：任何已登入使用者（管理員或具角色的非管理員）。
+/// 與 AdminUser 不同，此 extractor 不要求 is_admin，供角色權限委派使用。
+pub struct ConsoleUser(pub Claims);
+
+#[async_trait::async_trait]
+impl<S> FromRequestParts<S> for ConsoleUser
+where
+    AppState: FromRef<S>,
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let app_state = AppState::from_ref(state);
+        let header = parts
+            .headers
+            .get(axum::http::header::AUTHORIZATION)
+            .ok_or_else(|| ApiError::unauthorized("Invalid token"))?
+            .to_str()
+            .map_err(|_| ApiError::unauthorized("Invalid token"))?;
+        let token = header
+            .strip_prefix("Bearer ")
+            .ok_or_else(|| ApiError::unauthorized("Invalid token"))?;
+        let claims = verify_token(&app_state.cfg.jwt_secret, token).map_err(|_| ApiError {
+            status: StatusCode::UNAUTHORIZED,
+            message: "Invalid token".into(),
+        })?;
+
+        // 強制登出檢查
+        let ver: Option<(i32,)> = sqlx::query_as("SELECT token_version FROM users WHERE id = ?")
+            .bind(claims.sub)
+            .fetch_optional(&app_state.pool)
+            .await
+            .map_err(|_| ApiError::unauthorized("Invalid token"))?;
+        match ver {
+            Some((db_ver,)) if db_ver == claims.ver => {}
+            _ => return Err(ApiError::unauthorized("Invalid token")),
+        }
+
+        Ok(Self(claims))
+    }
+}
+
+/// 依角色權限鍵檢查。管理員一律通過；非管理員檢查其 role 的 perms 是否含 perm。
+/// 回傳 (bool, Vec<String>)，bool 是否為管理員，Vec 為該使用者全部權限鍵。
+/// 此函式供管理端點在「AdminUser 已通過」後，進一步限制非管理員可做的範圍。
+pub async fn load_perms(pool: &MySqlPool, user_id: i64, is_admin: bool) -> Vec<String> {
+    if is_admin {
+        return vec![];
+    }
+    // 取該使用者的角色權限（多角色取聯集）
+    let rows: Vec<(String,)> = sqlx::query_as(
+        "SELECT r.perms FROM admin_roles r
+         JOIN users u ON u.role_id = r.id
+         WHERE u.id = ?",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    let mut set: Vec<String> = Vec::new();
+    for (perms,) in rows {
+        for p in perms.split(',') {
+            let p = p.trim();
+            if !p.is_empty() && !set.contains(&p.to_string()) {
+                set.push(p.to_string());
+            }
+        }
+    }
+    set
+}
+
+/// 檢查非管理員是否有指定權限；管理員一律通過。無權限回 Err(forbidden)。
+pub async fn require_perm(
+    pool: &MySqlPool,
+    user_id: i64,
+    is_admin: bool,
+    perm: &str,
+) -> Result<Vec<String>, ApiError> {
+    if is_admin {
+        return Ok(vec![]);
+    }
+    let perms = load_perms(pool, user_id, is_admin).await;
+    if !perms.iter().any(|p| p == perm) {
+        return Err(ApiError::forbidden("Insufficient permission"));
+    }
+    Ok(perms)
 }

@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { Link, Navigate, Route, Routes, useLocation } from 'react-router-dom';
-import { getToken, setToken } from './api';
+import { clearSession, getIsAdmin, getPerms, getToken } from './api';
 import LoginPage from './pages/Login';
 import DashboardPage from './pages/Dashboard';
 import UsersPage from './pages/Users';
@@ -9,21 +9,33 @@ import AuditsPage from './pages/Audits';
 import AddressBooksPage from './pages/AddressBooks';
 import RolesPage from './pages/Roles';
 import GroupsPage from './pages/Groups';
+import SettingsPage from './pages/Settings';
 
 function Layout() {
   const { pathname } = useLocation();
+  const isAdmin = getIsAdmin();
+  const perms = getPerms();
+  const has = (p: string) => isAdmin || perms.includes(p);
+
+  const navItems: Array<{ to: string; label: string; show: boolean }> = [
+    { to: '/', label: '總覽', show: has('dashboard:view') },
+    { to: '/users', label: '使用者', show: has('users:list') },
+    { to: '/devices', label: '設備', show: has('devices:list') },
+    { to: '/audits', label: '審計日誌', show: has('logs:view') },
+    { to: '/addressbooks', label: '通訊錄', show: has('ab:list') },
+    { to: '/groups', label: '群組', show: has('groups:list') },
+    { to: '/roles', label: '管理角色', show: has('roles:list') },
+    { to: '/settings', label: '設定', show: has('settings:view') },
+  ];
+
   return (
     <div className="layout">
       <nav className="sidebar">
         <h1>RustDesk 管理</h1>
-        <Link to="/" className={pathname === '/' ? 'active' : ''}>總覽</Link>
-        <Link to="/users" className={pathname.startsWith('/users') ? 'active' : ''}>使用者</Link>
-        <Link to="/devices" className={pathname.startsWith('/devices') ? 'active' : ''}>設備</Link>
-        <Link to="/audits" className={pathname.startsWith('/audits') ? 'active' : ''}>審計日誌</Link>
-        <Link to="/addressbooks" className={pathname.startsWith('/addressbooks') ? 'active' : ''}>通訊錄</Link>
-        <Link to="/groups" className={pathname.startsWith('/groups') ? 'active' : ''}>群組</Link>
-        <Link to="/roles" className={pathname.startsWith('/roles') ? 'active' : ''}>管理角色</Link>
-        <button className="logout" onClick={() => { setToken(null); window.location.href = '/login'; }}>
+        {navItems.filter((n) => n.show).map((n) => (
+          <Link key={n.to} to={n.to} className={pathname === n.to ? 'active' : ''}>{n.label}</Link>
+        ))}
+        <button className="logout" onClick={() => { clearSession(); window.location.href = '/login'; }}>
           登出
         </button>
       </nav>
@@ -36,6 +48,7 @@ function Layout() {
           <Route path="/addressbooks" element={<AddressBooksPage />} />
           <Route path="/groups" element={<GroupsPage />} />
           <Route path="/roles" element={<RolesPage />} />
+          <Route path="/settings" element={<SettingsPage />} />
         </Routes>
       </main>
     </div>

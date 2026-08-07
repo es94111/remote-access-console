@@ -4,7 +4,7 @@ use axum::extract::{Query, State};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 
-use super::{AdminUser, AppState};
+use super::{require_perm, AppState, ConsoleUser};
 use crate::error::ApiError;
 use crate::models::AuditLog;
 
@@ -48,9 +48,12 @@ impl From<AuditLog> for AuditLogOut {
 
 async fn list_audits(
     state: &AppState,
+    user_id: i64,
+    is_admin: bool,
     kind: &str,
     q: QueryParams,
 ) -> Result<Json<AuditList>, ApiError> {
+    let _ = require_perm(&state.pool, user_id, is_admin, "logs:view").await?;
     let limit = q.limit.unwrap_or(50).clamp(1, 500);
     let offset = q.offset.unwrap_or(0).max(0);
     let logs: Vec<AuditLog> =
@@ -67,29 +70,29 @@ async fn list_audits(
 
 pub async fn list_conn(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    user: ConsoleUser,
     q: Query<QueryParams>,
 ) -> Result<Json<AuditList>, ApiError> {
-    list_audits(&state, "conn", q.0).await
+    list_audits(&state, user.0.sub, user.0.is_admin, "conn", q.0).await
 }
 pub async fn list_file(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    user: ConsoleUser,
     q: Query<QueryParams>,
 ) -> Result<Json<AuditList>, ApiError> {
-    list_audits(&state, "file", q.0).await
+    list_audits(&state, user.0.sub, user.0.is_admin, "file", q.0).await
 }
 pub async fn list_alarm(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    user: ConsoleUser,
     q: Query<QueryParams>,
 ) -> Result<Json<AuditList>, ApiError> {
-    list_audits(&state, "alarm", q.0).await
+    list_audits(&state, user.0.sub, user.0.is_admin, "alarm", q.0).await
 }
 pub async fn list_console(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    user: ConsoleUser,
     q: Query<QueryParams>,
 ) -> Result<Json<AuditList>, ApiError> {
-    list_audits(&state, "console", q.0).await
+    list_audits(&state, user.0.sub, user.0.is_admin, "console", q.0).await
 }

@@ -7,7 +7,7 @@ use axum::Json;
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use super::{AdminUser, AppState, AuthUser};
+use super::{require_perm, AppState, AuthUser, ConsoleUser};
 use crate::error::ApiError;
 
 #[derive(Serialize)]
@@ -66,8 +66,9 @@ pub async fn shared_profiles(
 /// 管理後台總覽：所有使用者的通訊錄清單（含擁有者），僅限管理員。
 pub async fn all_profiles(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    user: ConsoleUser,
 ) -> Result<Json<Vec<AbProfileOut>>, ApiError> {
+    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "ab:list").await?;
     let rows = sqlx::query_as::<_, (String, String, Option<i64>, bool)>(
         "SELECT guid, name, owner_user_id, is_shared FROM address_books ORDER BY id",
     )
@@ -123,9 +124,10 @@ pub struct ShareReq {
 /// 查詢通訊錄的共享權限清單。
 pub async fn list_permissions(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    user: ConsoleUser,
     axum::extract::Path(guid): axum::extract::Path<String>,
 ) -> Result<Json<Vec<Value>>, ApiError> {
+    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "ab:list").await?;
     let rows = sqlx::query_as::<_, (String, String, Option<i64>, String)>(
         "SELECT abp.share_type, abp.perm, abp.target_id, u.name
          FROM address_book_permissions abp
@@ -148,10 +150,11 @@ pub async fn list_permissions(
 /// 新增/更新一條共享權限。
 pub async fn share(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    user: ConsoleUser,
     axum::extract::Path(guid): axum::extract::Path<String>,
     Json(body): Json<ShareReq>,
 ) -> Result<Json<Value>, ApiError> {
+    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "ab:share").await?;
     let share_type = if body.share_type.is_empty() {
         "user".to_string()
     } else {
@@ -206,10 +209,11 @@ pub async fn share(
 /// 移除一條共享權限。
 pub async fn unshare(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    user: ConsoleUser,
     axum::extract::Path(guid): axum::extract::Path<String>,
     Json(body): Json<ShareReq>,
 ) -> Result<Json<Value>, ApiError> {
+    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "ab:share").await?;
     let share_type = if body.share_type.is_empty() {
         "user".to_string()
     } else {

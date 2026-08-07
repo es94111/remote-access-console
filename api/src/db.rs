@@ -216,6 +216,11 @@ async fn run_migrations(pool: &MySqlPool) -> anyhow::Result<()> {
         ),
         ("role_id", "ADD COLUMN role_id INT"),
         ("group_id", "ADD COLUMN group_id INT"),
+        (
+            "token_version",
+            "ADD COLUMN token_version INT NOT NULL DEFAULT 0",
+        ),
+        ("ip_whitelist", "ADD COLUMN ip_whitelist TEXT"),
     ] {
         ensure_column(pool, "users", col, ddl).await?;
     }
@@ -227,6 +232,19 @@ async fn run_migrations(pool: &MySqlPool) -> anyhow::Result<()> {
         "device_group_id",
         "ADD COLUMN device_group_id INT",
     )
+    .await?;
+
+    // 全域設定表（key/value）：審計輪替天數等
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS settings (
+            skey VARCHAR(64) PRIMARY KEY,
+            svalue TEXT NOT NULL,
+            updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+        "#,
+    )
+    .execute(pool)
     .await?;
 
     Ok(())

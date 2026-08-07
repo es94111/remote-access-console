@@ -5,16 +5,17 @@ use axum::extract::{Path, State};
 use axum::Json;
 use serde_json::{json, Value};
 
-use super::{AdminUser, AppState};
+use super::{require_perm, AppState, ConsoleUser};
 use crate::error::ApiError;
 use crate::models::User;
 
 /// 查詢使用者 2FA 狀態（是否已啟用）。
 pub async fn status(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    user: ConsoleUser,
     Path(guid): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "users:manage_2fa").await?;
     let u: User = sqlx::query_as("SELECT * FROM users WHERE guid = ?")
         .bind(&guid)
         .fetch_optional(&state.pool)
@@ -28,9 +29,10 @@ pub async fn status(
 /// 產生新的 TOTP 密鑰與 QR URI（不立即啟用；需驗證碼後才啟用）。
 pub async fn generate(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    user: ConsoleUser,
     Path(guid): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "users:manage_2fa").await?;
     let u: User = sqlx::query_as("SELECT * FROM users WHERE guid = ?")
         .bind(&guid)
         .fetch_optional(&state.pool)
@@ -58,10 +60,11 @@ pub struct EnableReq {
 /// 用驗證碼確認後啟用 2FA。
 pub async fn enable(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    user: ConsoleUser,
     Path(guid): Path<String>,
     Json(body): Json<EnableReq>,
 ) -> Result<Json<Value>, ApiError> {
+    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "users:manage_2fa").await?;
     let u: User = sqlx::query_as("SELECT * FROM users WHERE guid = ?")
         .bind(&guid)
         .fetch_optional(&state.pool)
@@ -85,9 +88,10 @@ pub async fn enable(
 /// 停用 2FA（管理員操作）。
 pub async fn disable(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    user: ConsoleUser,
     Path(guid): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "users:manage_2fa").await?;
     sqlx::query("UPDATE users SET tfa_enabled = FALSE, tfa_secret = '' WHERE guid = ?")
         .bind(&guid)
         .execute(&state.pool)
