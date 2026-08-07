@@ -1,5 +1,8 @@
 import { useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
+import Icon from '../components/Icon';
+import { Alert } from '../components/Feedback';
+import { Field, SubmitButton } from '../components/Form';
 
 export default function Register() {
   const [params] = useSearchParams();
@@ -8,12 +11,14 @@ export default function Register() {
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [ok, setOk] = useState('');
+  const [loading, setLoading] = useState(false);
   const nav = useNavigate();
 
   async function onSubmit(e: React.FormEvent) {
     e.preventDefault();
     setError('');
     setOk('');
+    setLoading(true);
     try {
       const res = await fetch('/api/invite/register', {
         method: 'POST',
@@ -22,28 +27,59 @@ export default function Register() {
       });
       const data = await res.json().catch(() => null);
       if (!res.ok) {
-        setError(data?.error || `HTTP ${res.status}`);
+        setError(data?.error || `註冊失敗（HTTP ${res.status}），請確認邀請連結是否仍有效`);
         return;
       }
-      setOk(`註冊成功：${data.name}，請前往登入`);
+      setOk(`註冊成功：${data.name}，即將前往登入頁`);
       setTimeout(() => nav('/login'), 1500);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '註冊失敗');
+      setError(err instanceof Error ? err.message : '註冊失敗，請稍後再試');
+    } finally {
+      setLoading(false);
     }
   }
 
   return (
-    <div className="login-wrap">
-      <form className="login-card" onSubmit={onSubmit}>
-        <h1>受邀註冊</h1>
-        <label>名稱</label>
-        <input value={name} onChange={(e) => setName(e.target.value)} autoFocus required />
-        <label>密碼</label>
-        <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} required />
-        <button className="btn primary" style={{ width: '100%', padding: 10 }}>註冊</button>
-        {error && <div className="status error">{error}</div>}
-        {ok && <div className="status ok">{ok}</div>}
-      </form>
+    <div className="auth">
+      <div className="auth__card">
+        <div className="auth__brand">
+          <span className="auth__mark"><Icon name="mail" size={22} /></span>
+          <div>
+            <h1 className="auth__title">受邀註冊</h1>
+            <p className="auth__desc">建立你的 RustDesk Server 帳號</p>
+          </div>
+        </div>
+
+        {!token && (
+          <Alert tone="warning">
+            網址中缺少邀請碼，請使用管理員提供的完整邀請連結開啟本頁。
+          </Alert>
+        )}
+        {error && <Alert tone="error">{error}</Alert>}
+        {ok && <Alert tone="success">{ok}</Alert>}
+
+        <form className="auth__form" onSubmit={onSubmit}>
+          <Field
+            label="名稱"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            autoComplete="username"
+            hint="登入時使用的帳號名稱"
+            autoFocus
+            required
+          />
+          <Field
+            label="密碼"
+            type="password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            autoComplete="new-password"
+            hint="請設定足夠長度的密碼，實際規則依伺服器登入策略而定"
+            required
+          />
+          <SubmitButton loading={loading} loadingText="註冊中…" block>建立帳號</SubmitButton>
+        </form>
+      </div>
     </div>
   );
 }

@@ -1,0 +1,219 @@
+/* ---------------------------------------------------------------------------
+ * Design tokens — RustDesk Server 管理主控台
+ * 語意化 token 為唯一色彩來源，元件與頁面禁止直接寫死 hex。
+ * 亮色為預設（bare :root），深色透過 prefers-color-scheme 與 [data-theme] 覆寫。
+ * ------------------------------------------------------------------------ */
+
+:root {
+  color-scheme: light;
+
+  /* 版面 */
+  --bg: #f6f7f9;
+  --surface: #ffffff;
+  --surface-2: #f9fafb;
+  --surface-3: #f2f4f7;
+  --overlay: rgba(16, 24, 40, 0.55);
+
+  /* 邊框 */
+  --border: #e4e7ec;
+  --border-strong: #d0d5dd;
+
+  /* 文字（對比值以 --surface 為底計算） */
+  --fg: #101828;          /* 16.9:1 */
+  --fg-muted: #667085;    /*  5.3:1 — 可作內文 */
+  --fg-subtle: #98a2b3;   /*  2.8:1 — 僅裝飾／停用態，不可承載資訊 */
+  --fg-invert: #ffffff;
+
+  /* 主色 */
+  --primary: #2563eb;         /* 白字於其上 5.2:1 */
+  --primary-hover: #1d4ed8;
+  --primary-active: #1e40af;
+  --primary-soft: #eff4ff;
+  --primary-soft-fg: #1d4ed8;
+
+  /* 狀態（傳達語意的顏色一律搭配圖示或文字，不單靠顏色） */
+  --success: #067647;
+  --success-soft: #ecfdf3;
+  --success-soft-fg: #067647;
+  --warning: #b54708;
+  --warning-soft: #fffaeb;
+  --warning-soft-fg: #b54708;
+  --danger: #b42318;
+  --danger-hover: #912018;
+  --danger-soft: #fef3f2;
+  --danger-soft-fg: #b42318;
+  --neutral-soft: #f2f4f7;
+  --neutral-soft-fg: #475467;
+
+  /* 側邊導覽（深色，兩個主題共用一組值以維持品牌識別） */
+  --nav-bg: #101828;
+  --nav-fg: #cdd5e0;
+  --nav-fg-strong: #ffffff;
+  --nav-hover: #1d2939;
+  --nav-active-bg: #1d2939;
+  --nav-border: #1d2939;
+
+  /* 焦點 */
+  --ring: #2563eb;
+  --ring-offset: var(--surface);
+
+  /* 間距（4/8 節奏） */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+  --space-7: 48px;
+
+  /* 圓角 */
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-pill: 999px;
+
+  /* 陰影階層（elevation 0→3，禁止臨時值） */
+  --shadow-1: 0 1px 2px rgba(16, 24, 40, 0.05);
+  --shadow-2: 0 4px 8px -2px rgba(16, 24, 40, 0.08), 0 2px 4px -2px rgba(16, 24, 40, 0.04);
+  --shadow-3: 0 16px 32px -8px rgba(16, 24, 40, 0.16), 0 4px 8px -4px rgba(16, 24, 40, 0.06);
+
+  /* 字級（12 / 13 / 14 / 16 / 18 / 22 / 28） */
+  --text-xs: 12px;
+  --text-sm: 13px;
+  --text-base: 14px;
+  --text-md: 16px;
+  --text-lg: 18px;
+  --text-xl: 22px;
+  --text-2xl: 28px;
+
+  /* 字族 — 自架環境不外連 Google Fonts，避免離線／內網無法載入與外部請求 */
+  --font-sans: "Inter", "Noto Sans TC", system-ui, -apple-system, "Segoe UI",
+    "PingFang TC", "Microsoft JhengHei", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, "SF Mono",
+    Menlo, Consolas, "Liberation Mono", monospace;
+
+  /* 動態 */
+  --dur-fast: 120ms;
+  --dur-base: 180ms;
+  --dur-slow: 240ms;
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-in: cubic-bezier(0.4, 0, 1, 1);
+
+  /* 層級 */
+  --z-sticky: 20;
+  --z-drawer: 40;
+  --z-modal: 100;
+
+  /* 尺寸 */
+  --sidebar-w: 216px;
+  --topbar-h: 56px;
+  --control-h: 36px;
+  --control-h-sm: 30px;
+  --tap-min: 44px;
+}
+
+/* 深色：系統偏好（僅在使用者未明確選亮色時生效） */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+
+    --bg: #0b0f19;
+    --surface: #131926;
+    --surface-2: #1a2130;
+    --surface-3: #202839;
+    --overlay: rgba(2, 6, 16, 0.7);
+
+    --border: #263043;
+    --border-strong: #364457;
+
+    --fg: #e6ebf4;
+    --fg-muted: #94a3b8;
+    --fg-subtle: #64748b;
+    --fg-invert: #0b0f19;
+
+    --primary: #2563eb;
+    --primary-hover: #3b82f6;
+    --primary-active: #60a5fa;
+    --primary-soft: #16233d;
+    --primary-soft-fg: #93b8fd;
+
+    --success: #34d399;
+    --success-soft: #10261e;
+    --success-soft-fg: #6ee7b7;
+    --warning: #fbbf24;
+    --warning-soft: #2a2110;
+    --warning-soft-fg: #fcd34d;
+    --danger: #f87171;
+    --danger-hover: #ef4444;
+    --danger-soft: #2c1618;
+    --danger-soft-fg: #fca5a5;
+    --neutral-soft: #202839;
+    --neutral-soft-fg: #cbd5e1;
+
+    --nav-bg: #080c14;
+    --nav-fg: #94a3b8;
+    --nav-fg-strong: #f8fafc;
+    --nav-hover: #161d2b;
+    --nav-active-bg: #16233d;
+    --nav-border: #1c2434;
+
+    --ring: #60a5fa;
+    --ring-offset: var(--surface);
+
+    --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.4);
+    --shadow-2: 0 4px 8px -2px rgba(0, 0, 0, 0.5), 0 2px 4px -2px rgba(0, 0, 0, 0.3);
+    --shadow-3: 0 16px 32px -8px rgba(0, 0, 0, 0.6), 0 4px 8px -4px rgba(0, 0, 0, 0.4);
+  }
+}
+
+/* 深色：使用者明確選擇（優先於系統偏好） */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  --bg: #0b0f19;
+  --surface: #131926;
+  --surface-2: #1a2130;
+  --surface-3: #202839;
+  --overlay: rgba(2, 6, 16, 0.7);
+
+  --border: #263043;
+  --border-strong: #364457;
+
+  --fg: #e6ebf4;
+  --fg-muted: #94a3b8;
+  --fg-subtle: #64748b;
+  --fg-invert: #0b0f19;
+
+  --primary: #2563eb;
+  --primary-hover: #3b82f6;
+  --primary-active: #60a5fa;
+  --primary-soft: #16233d;
+  --primary-soft-fg: #93b8fd;
+
+  --success: #34d399;
+  --success-soft: #10261e;
+  --success-soft-fg: #6ee7b7;
+  --warning: #fbbf24;
+  --warning-soft: #2a2110;
+  --warning-soft-fg: #fcd34d;
+  --danger: #f87171;
+  --danger-hover: #ef4444;
+  --danger-soft: #2c1618;
+  --danger-soft-fg: #fca5a5;
+  --neutral-soft: #202839;
+  --neutral-soft-fg: #cbd5e1;
+
+  --nav-bg: #080c14;
+  --nav-fg: #94a3b8;
+  --nav-fg-strong: #f8fafc;
+  --nav-hover: #161d2b;
+  --nav-active-bg: #16233d;
+  --nav-border: #1c2434;
+
+  --ring: #60a5fa;
+  --ring-offset: var(--surface);
+
+  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --shadow-2: 0 4px 8px -2px rgba(0, 0, 0, 0.5), 0 2px 4px -2px rgba(0, 0, 0, 0.3);
+  --shadow-3: 0 16px 32px -8px rgba(0, 0, 0, 0.6), 0 4px 8px -4px rgba(0, 0, 0, 0.4);
+}

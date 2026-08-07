@@ -1,284 +1,329 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api, AdminRole, User, UserGroup } from '../api';
+import Icon from '../components/Icon';
+import Modal from '../components/Modal';
+import ActionMenu, { type MenuAction } from '../components/ActionMenu';
+import { Alert, AsyncSection, EmptyState } from '../components/Feedback';
+import { Field, SelectField, SubmitButton } from '../components/Form';
+import { Card, PageHeader, StatusBadge } from '../components/Page';
+import { BackupCodesDialog, TfaDialog, WhitelistDialog } from '../components/UserDialogs';
 
 export default function Users() {
   const [users, setUsers] = useState<User[]>([]);
   const [userGroups, setUserGroups] = useState<UserGroup[]>([]);
   const [roles, setRoles] = useState<AdminRole[]>([]);
   const [error, setError] = useState('');
+  const [actionError, setActionError] = useState('');
+  const [loading, setLoading] = useState(true);
+
   const [showForm, setShowForm] = useState(false);
+  const [saving, setSaving] = useState(false);
   const [name, setName] = useState('');
   const [password, setPassword] = useState('');
   const [email, setEmail] = useState('');
   const [displayName, setDisplayName] = useState('');
+
   const [tfaUser, setTfaUser] = useState<User | null>(null);
   const [tfaData, setTfaData] = useState<{ secret: string; otpauth_uri: string } | null>(null);
-  const [tfaCode, setTfaCode] = useState('');
   const [backupUser, setBackupUser] = useState<User | null>(null);
   const [backupCodes, setBackupCodes] = useState<string[]>([]);
+  const [whitelistUser, setWhitelistUser] = useState<User | null>(null);
 
   const load = useCallback(async () => {
+    setLoading(true);
+    setError('');
     try {
-      const [resp, groups, roleList] = await Promise.all([api.listUsers(), api.listUserGroups(), api.listRoles()]);
+      const [resp, groups, roleList] = await Promise.all([
+        api.listUsers(), api.listUserGroups(), api.listRoles(),
+      ]);
       setUsers(resp.users);
       setUserGroups(groups);
       setRoles(roleList);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '載入失敗');
+      setError(err instanceof Error ? err.message : '無法取得使用者清單');
+    } finally {
+      setLoading(false);
     }
   }, []);
 
   useEffect(() => { load(); }, [load]);
 
+  async function run(fn: () => Promise<unknown>, fallback: string) {
+    setActionError('');
+    try {
+      await fn();
+      await load();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : fallback);
+    }
+  }
+
   async function createUser(e: React.FormEvent) {
     e.preventDefault();
-    setError('');
+    setActionError('');
+    setSaving(true);
     try {
       await api.createUser({ name, password, email, display_name: displayName });
       setShowForm(false);
       setName(''); setPassword(''); setEmail(''); setDisplayName('');
-      load();
+      await load();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '建立失敗');
-    }
-  }
-
-  async function toggleStatus(u: User) {
-    try {
-      await api.setUserStatus(u.guid, u.status === 0 ? 'enable' : 'disable');
-      load();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '操作失敗');
-    }
-  }
-
-  async function remove(u: User) {
-    if (!confirm(`確定刪除使用者 ${u.name}？`)) return;
-    try {
-      await api.deleteUser(u.guid);
-      load();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '刪除失敗');
+      setActionError(err instanceof Error ? err.message : '建立使用者失敗，請確認帳號未重複且密碼符合策略');
+    } finally {
+      setSaving(false);
     }
   }
 
   async function openTfa(u: User) {
     setTfaUser(u);
     setTfaData(null);
-    setTfaCode('');
     try {
       setTfaData(await api.tfaGenerate(u.guid));
     } catch (err) {
-      setError(err instanceof Error ? err.message : '產生 2FA 失敗');
-    }
-  }
-
-  async function confirmTfa() {
-    if (!tfaUser || !tfaCode) return;
-    try {
-      await api.tfaEnable(tfaUser.guid, tfaCode);
       setTfaUser(null);
-      load();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '啟用 2FA 失敗');
+      setActionError(err instanceof Error ? err.message : '產生 2FA 密鑰失敗');
     }
   }
 
-  async function disableTfa(u: User) {
-    if (!confirm(`確定停用 ${u.name} 的 2FA？`)) return;
+  async function confirmTfa(code: string) {
+    if (!tfaUser) return;
     try {
-      await api.tfaDisable(u.guid);
-      load();
+      await api.tfaEnable(tfaUser.guid, code);
+      setTfaUser(null);
+      await load();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '停用 2FA 失敗');
-    }
-  }
-
-  async function assignGroup(u: User, groupGuid: string) {
-    try {
-      await api.assignUserGroup(u.guid, groupGuid);
-      load();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '指派群組失敗');
-    }
-  }
-
-  async function assignRole(u: User, roleGuid: string) {
-    try {
-      await api.assignUserRole(u.guid, roleGuid);
-      load();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '指派角色失敗');
-    }
-  }
-
-  async function forceLogout(u: User) {
-    if (!confirm(`確定強制登出使用者 ${u.name}？他將被踢出所有裝置。`)) return;
-    try {
-      await api.forceLogout(u.guid);
-      load();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '強制登出失敗');
+      setActionError(err instanceof Error ? err.message : '驗證碼不正確，請確認裝置時間後重試');
     }
   }
 
   async function openBackupCodes(u: User) {
-    if (!confirm(`確定為 ${u.name} 產生新的 2FA 備用碼？舊的備用碼會被清除。`)) return;
+    if (!confirm(`確定為「${u.name}」產生新的 2FA 備用碼？舊的備用碼會立即失效。`)) return;
+    setActionError('');
     try {
       const resp = await api.generateBackupCodes(u.guid);
       setBackupUser(u);
       setBackupCodes(resp.codes);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '產生備用碼失敗');
+      setActionError(err instanceof Error ? err.message : '產生備用碼失敗');
     }
   }
 
-  async function setWhitelist(u: User) {
-    const input = prompt(
-      `設定 ${u.name} 的 IP 白名單（逗號分隔 IP/CIDR，留空清除）：`,
-      u.ip_whitelist || ''
-    );
-    if (input === null) return;
-    try {
-      await api.setIpWhitelist(u.guid, input.trim());
-      load();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '設定白名單失敗');
+  async function saveWhitelist(value: string) {
+    if (!whitelistUser) return;
+    await run(() => api.setIpWhitelist(whitelistUser.guid, value), '設定 IP 白名單失敗');
+    setWhitelistUser(null);
+  }
+
+  function rowActions(u: User): MenuAction[] {
+    const actions: MenuAction[] = [
+      { label: u.status === 0 ? '啟用帳號' : '停用帳號', icon: 'power', onSelect: () =>
+          run(() => api.setUserStatus(u.guid, u.status === 0 ? 'enable' : 'disable'), '變更帳號狀態失敗') },
+      { label: u.tfa_enabled ? '重新設定 2FA' : '設定 2FA', icon: 'key', onSelect: () => openTfa(u) },
+    ];
+    if (u.tfa_enabled) {
+      actions.push({ label: '產生備用碼', icon: 'copy', onSelect: () => openBackupCodes(u) });
+      actions.push({
+        label: '停用 2FA',
+        icon: 'lock',
+        onSelect: () => {
+          if (!confirm(`確定停用「${u.name}」的兩步驟驗證？帳號安全性將降低。`)) return;
+          run(() => api.tfaDisable(u.guid), '停用 2FA 失敗');
+        },
+      });
     }
+    actions.push({ label: 'IP 白名單', icon: 'shield', onSelect: () => setWhitelistUser(u) });
+    actions.push({
+      label: '強制登出',
+      icon: 'logout',
+      separated: true,
+      onSelect: () => {
+        if (!confirm(`確定強制登出「${u.name}」？他將被踢出所有已登入的裝置。`)) return;
+        run(() => api.forceLogout(u.guid), '強制登出失敗');
+      },
+    });
+    actions.push({
+      label: '刪除使用者',
+      icon: 'trash',
+      danger: true,
+      onSelect: () => {
+        if (!confirm(`確定刪除使用者「${u.name}」？此操作無法復原。`)) return;
+        run(() => api.deleteUser(u.guid), '刪除使用者失敗');
+      },
+    });
+    return actions;
   }
 
   return (
-    <div>
-      <h2>使用者管理</h2>
-      <div style={{ marginBottom: 12 }}>
-        <button className="btn primary" onClick={() => setShowForm(!showForm)}>
-          {showForm ? '取消' : '新增使用者'}
-        </button>
-      </div>
+    <>
+      <PageHeader
+        title="使用者管理"
+        description="管理帳號狀態、群組歸屬、管理角色與兩步驟驗證。"
+        actions={
+          <button type="button" className="btn btn--primary" onClick={() => setShowForm(true)}>
+            <Icon name="plus" size={16} />新增使用者
+          </button>
+        }
+      />
+
+      {actionError && <Alert tone="error">{actionError}</Alert>}
+
+      <Card flush description={loading ? undefined : `共 ${users.length} 位使用者`}>
+        <AsyncSection
+          loading={loading}
+          error={error}
+          isEmpty={users.length === 0}
+          onRetry={load}
+          empty={
+            <EmptyState
+              icon="users"
+              title="尚無使用者"
+              description="直接建立帳號，或到「邀請」頁面產生註冊連結讓成員自行註冊。"
+              action={
+                <button type="button" className="btn btn--primary" onClick={() => setShowForm(true)}>
+                  <Icon name="plus" size={16} />新增使用者
+                </button>
+              }
+            />
+          }
+        >
+          <div className="table-wrap">
+            <table className="table">
+              <caption className="sr-only">使用者列表</caption>
+              <thead>
+                <tr>
+                  <th scope="col">帳號</th>
+                  <th scope="col">顯示名稱</th>
+                  <th scope="col">Email</th>
+                  <th scope="col">管理角色</th>
+                  <th scope="col">群組</th>
+                  <th scope="col">IP 白名單</th>
+                  <th scope="col">狀態</th>
+                  <th scope="col">2FA</th>
+                  <th scope="col" className="table__actions">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {users.map((u) => (
+                  <tr key={u.guid}>
+                    <td>
+                      {u.name}
+                      {u.is_admin && (
+                        <>
+                          {' '}
+                          <StatusBadge tone="warning" dot={false}>管理員</StatusBadge>
+                        </>
+                      )}
+                    </td>
+                    <td>{u.display_name || <span className="text-muted">—</span>}</td>
+                    <td>{u.email || <span className="text-muted">—</span>}</td>
+                    <td>
+                      <SelectField
+                        label={`${u.name} 的管理角色`}
+                        compact
+                        value={u.role_id ?? ''}
+                        disabled={u.is_admin}
+                        onChange={(e) => run(() => api.assignUserRole(u.guid, e.target.value), '指派角色失敗')}
+                      >
+                        <option value="">無角色</option>
+                        {roles.map((r) => <option key={r.guid} value={r.guid}>{r.name}</option>)}
+                      </SelectField>
+                    </td>
+                    <td>
+                      <SelectField
+                        label={`${u.name} 的使用者群組`}
+                        compact
+                        value={u.group_name ?? ''}
+                        onChange={(e) => {
+                          const g = userGroups.find((x) => x.name === e.target.value);
+                          run(() => api.assignUserGroup(u.guid, g ? g.guid : ''), '指派群組失敗');
+                        }}
+                      >
+                        <option value="">未分組</option>
+                        {userGroups.map((g) => <option key={g.guid} value={g.name}>{g.name}</option>)}
+                      </SelectField>
+                    </td>
+                    <td className="table__id table__truncate" title={u.ip_whitelist || undefined}>
+                      {u.ip_whitelist || '不限制'}
+                    </td>
+                    <td>
+                      <StatusBadge tone={u.status === 0 ? 'danger' : 'success'}>
+                        {u.status === 0 ? '已停用' : '啟用中'}
+                      </StatusBadge>
+                    </td>
+                    <td>
+                      <StatusBadge tone={u.tfa_enabled ? 'success' : 'neutral'}>
+                        {u.tfa_enabled ? '已啟用' : '未啟用'}
+                      </StatusBadge>
+                    </td>
+                    <td className="table__actions">
+                      <ActionMenu actions={rowActions(u)} label={`${u.name} 的操作選單`} />
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </AsyncSection>
+      </Card>
 
       {showForm && (
-        <form className="card" onSubmit={createUser} style={{ marginBottom: 16 }}>
-          <h3>新增使用者</h3>
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-            <div><label>帳號 *</label><input value={name} onChange={(e) => setName(e.target.value)} required /></div>
-            <div><label>密碼 *</label><input type="password" value={password} onChange={(e) => setPassword(e.target.value)} required /></div>
-            <div><label>Email</label><input value={email} onChange={(e) => setEmail(e.target.value)} /></div>
-            <div><label>顯示名稱</label><input value={displayName} onChange={(e) => setDisplayName(e.target.value)} /></div>
-          </div>
-          <button className="btn primary" style={{ marginTop: 12 }}>建立</button>
-        </form>
+        <Modal
+          title="新增使用者"
+          description="建立後可再指派群組與管理角色。"
+          size="lg"
+          onClose={() => setShowForm(false)}
+          footer={
+            <>
+              <button type="button" className="btn" onClick={() => setShowForm(false)}>取消</button>
+              <SubmitButton loading={saving} form="user-form" loadingText="建立中…">建立使用者</SubmitButton>
+            </>
+          }
+        >
+          <form id="user-form" className="form-grid" onSubmit={createUser}>
+            <Field
+              label="帳號"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              autoComplete="off"
+              required
+            />
+            <Field
+              label="密碼"
+              type="password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              autoComplete="new-password"
+              hint="需符合「設定」頁面中的登入策略。"
+              required
+            />
+            <Field
+              label="Email"
+              type="email"
+              inputMode="email"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              placeholder="name@example.com"
+              hint="選填，用於 Email 登入驗證碼。"
+            />
+            <Field
+              label="顯示名稱"
+              value={displayName}
+              onChange={(e) => setDisplayName(e.target.value)}
+              hint="選填，顯示於用戶端與主控台。"
+            />
+          </form>
+        </Modal>
       )}
 
-      {error && <div className="status error">{error}</div>}
-
-      <div className="card">
-        <table>
-          <thead>
-            <tr><th>帳號</th><th>顯示名稱</th><th>Email</th><th>管理員</th><th>管理角色</th><th>群組</th><th>IP白名單</th><th>狀態</th><th>2FA</th><th>操作</th></tr>
-          </thead>
-          <tbody>
-            {users.map((u) => (
-              <tr key={u.guid}>
-                <td>{u.name}</td>
-                <td>{u.display_name || '-'}</td>
-                <td>{u.email || '-'}</td>
-                <td>{u.is_admin ? '管理員' : '一般'}</td>
-                <td>
-                  <select
-                    value={u.role_id ?? ''}
-                    onChange={(e) => assignRole(u, e.target.value)}
-                    style={{ padding: '4px 6px', border: '1px solid var(--border)', borderRadius: 4, fontSize: 12 }}
-                    disabled={u.is_admin}
-                  >
-                    <option value="">無角色</option>
-                    {roles.map((r) => (
-                      <option key={r.guid} value={r.guid}>{r.name}</option>
-                    ))}
-                  </select>
-                </td>
-                <td>
-                  <select
-                    value={u.group_name ?? ''}
-                    onChange={(e) => {
-                      const g = userGroups.find((x) => x.name === e.target.value);
-                      assignGroup(u, g ? g.guid : '');
-                    }}
-                    style={{ padding: '4px 6px', border: '1px solid var(--border)', borderRadius: 4, fontSize: 12 }}
-                  >
-                    <option value="">未分組</option>
-                    {userGroups.map((g) => (
-                      <option key={g.guid} value={g.name}>{g.name}</option>
-                    ))}
-                  </select>
-                </td>
-                <td style={{ fontSize: 12 }}>{u.ip_whitelist || '-'}</td>
-                <td>
-                  <span className={`badge ${u.status === 0 ? 'off' : 'ok'}`}>
-                    {u.status === 0 ? '停用' : '啟用'}
-                  </span>
-                </td>
-                <td>
-                  <span className={`badge ${u.tfa_enabled ? 'ok' : 'off'}`}>
-                    {u.tfa_enabled ? '已啟用' : '未啟用'}
-                  </span>
-                </td>
-                <td>
-                  <button className="btn sm" onClick={() => openTfa(u)}>2FA</button>
-                  {u.tfa_enabled && <button className="btn sm" onClick={() => disableTfa(u)}>停用2FA</button>}
-                  {u.tfa_enabled && <button className="btn sm" onClick={() => openBackupCodes(u)}>備用碼</button>}
-                  <button className="btn sm" onClick={() => toggleStatus(u)}>
-                    {u.status === 0 ? '啟用' : '停用'}
-                  </button>
-                  <button className="btn sm" onClick={() => forceLogout(u)}>強制登出</button>
-                  <button className="btn sm" onClick={() => setWhitelist(u)}>IP白名單</button>
-                  <button className="btn sm danger" onClick={() => remove(u)}>刪除</button>
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-
-      {tfaUser && tfaData && (
-        <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,.5)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 100 }}>
-          <div className="card" style={{ maxWidth: 420, width: '100%', padding: 20 }}>
-            <h3>設定 2FA — {tfaUser.name}</h3>
-            <p style={{ fontSize: 12, color: '#666' }}>
-              用 Google Authenticator / Aegis 掃描以下 URI，或手動輸入密鑰：
-            </p>
-            <div style={{ background: '#111', padding: 10, borderRadius: 6, fontSize: 12, wordBreak: 'break-all', marginBottom: 12 }}>
-              {tfaData.otpauth_uri}
-            </div>
-            <p style={{ fontSize: 12, color: '#666' }}>密鑰：<code>{tfaData.secret}</code></p>
-            <div style={{ marginTop: 12 }}>
-              <label>輸入 App 顯示的 6 位驗證碼</label>
-              <input value={tfaCode} onChange={(e) => setTfaCode(e.target.value)} placeholder="000000" />
-            </div>
-            <div style={{ marginTop: 12, display: 'flex', gap: 8 }}>
-              <button className="btn primary" onClick={confirmTfa} disabled={tfaCode.length !== 6}>啟用</button>
-              <button className="btn" onClick={() => setTfaUser(null)}>取消</button>
-            </div>
-          </div>
-        </div>
+      {tfaUser && (
+        <TfaDialog user={tfaUser} data={tfaData} onConfirm={confirmTfa} onClose={() => setTfaUser(null)} />
       )}
-
       {backupUser && (
-        <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,.5)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 100 }}>
-          <div className="card" style={{ maxWidth: 420, width: '100%', padding: 20 }}>
-            <h3>2FA 備用碼 — {backupUser.name}</h3>
-            <p style={{ fontSize: 12, color: '#666', marginBottom: 12 }}>
-              以下備用碼僅顯示一次，請立即保存。每個備用碼只能用一次，用於無法使用驗證器 App 時登入。
-            </p>
-            <div style={{ background: '#111', padding: 12, borderRadius: 6, fontFamily: 'monospace', fontSize: 14, lineHeight: 1.8 }}>
-              {backupCodes.map((c) => <div key={c}>{c}</div>)}
-            </div>
-            <div style={{ marginTop: 12, display: 'flex', gap: 8 }}>
-              <button className="btn primary" onClick={() => navigator.clipboard.writeText(backupCodes.join('\n'))}>複製</button>
-              <button className="btn" onClick={() => setBackupUser(null)}>關閉</button>
-            </div>
-          </div>
-        </div>
+        <BackupCodesDialog user={backupUser} codes={backupCodes} onClose={() => setBackupUser(null)} />
       )}
-    </div>
+      {whitelistUser && (
+        <WhitelistDialog user={whitelistUser} onSave={saveWhitelist} onClose={() => setWhitelistUser(null)} />
+      )}
+    </>
   );
 }

@@ -1,6 +1,10 @@
-import { useSyncExternalStore } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Link, Navigate, Route, Routes, useLocation } from 'react-router-dom';
-import { clearSession, getIsAdmin, getPerms, getSessionSnapshot, subscribeSessionChanged } from './api';
+import {
+  clearSession, getIsAdmin, getPerms, getSessionSnapshot, getUserName, subscribeSessionChanged,
+} from './api';
+import Icon, { type IconName } from './components/Icon';
+import ThemeToggle from './components/ThemeToggle';
 import LoginPage from './pages/Login';
 import RegisterPage from './pages/Register';
 import DashboardPage from './pages/Dashboard';
@@ -13,48 +17,118 @@ import GroupsPage from './pages/Groups';
 import SettingsPage from './pages/Settings';
 import InvitesPage from './pages/Invites';
 
+interface NavItem { to: string; label: string; icon: IconName; perm: string }
+
+const NAV: NavItem[] = [
+  { to: '/', label: '總覽', icon: 'gauge', perm: 'dashboard:view' },
+  { to: '/users', label: '使用者', icon: 'users', perm: 'users:list' },
+  { to: '/devices', label: '設備', icon: 'monitor', perm: 'devices:list' },
+  { to: '/audits', label: '審計日誌', icon: 'logs', perm: 'logs:view' },
+  { to: '/addressbooks', label: '通訊錄', icon: 'book', perm: 'ab:list' },
+  { to: '/groups', label: '群組', icon: 'layers', perm: 'groups:list' },
+  { to: '/roles', label: '管理角色', icon: 'shield', perm: 'roles:list' },
+  { to: '/invites', label: '邀請', icon: 'mail', perm: 'users:invite' },
+  { to: '/settings', label: '設定', icon: 'settings', perm: 'settings:view' },
+];
+
 function Layout() {
   const { pathname } = useLocation();
+  const [navOpen, setNavOpen] = useState(false);
+  const mainRef = useRef<HTMLElement>(null);
   const isAdmin = getIsAdmin();
   const perms = getPerms();
-  const has = (p: string) => isAdmin || perms.includes(p);
+  const userName = getUserName();
+  const items = NAV.filter((n) => isAdmin || perms.includes(n.perm));
+  const current = items.find((n) => n.to === pathname);
 
-  const navItems: Array<{ to: string; label: string; show: boolean }> = [
-    { to: '/', label: '總覽', show: has('dashboard:view') },
-    { to: '/users', label: '使用者', show: has('users:list') },
-    { to: '/devices', label: '設備', show: has('devices:list') },
-    { to: '/audits', label: '審計日誌', show: has('logs:view') },
-    { to: '/addressbooks', label: '通訊錄', show: has('ab:list') },
-    { to: '/groups', label: '群組', show: has('groups:list') },
-    { to: '/roles', label: '管理角色', show: has('roles:list') },
-    { to: '/invites', label: '邀請', show: has('users:invite') },
-    { to: '/settings', label: '設定', show: has('settings:view') },
-  ];
+  // 換頁時關閉抽屜，並把焦點移到主要內容，讓讀屏使用者知道位置已改變
+  useEffect(() => {
+    setNavOpen(false);
+    mainRef.current?.focus();
+  }, [pathname]);
 
   return (
     <div className="layout">
-      <nav className="sidebar">
-        <h1>RustDesk 管理</h1>
-        {navItems.filter((n) => n.show).map((n) => (
-          <Link key={n.to} to={n.to} className={pathname === n.to ? 'active' : ''}>{n.label}</Link>
-        ))}
-        <button className="logout" onClick={() => { clearSession(); window.location.href = '/login'; }}>
-          登出
-        </button>
+      <a className="skip-link" href="#main">跳至主要內容</a>
+
+      {navOpen && (
+        <button
+          type="button"
+          className="sidebar-scrim"
+          aria-label="關閉導覽選單"
+          onClick={() => setNavOpen(false)}
+        />
+      )}
+
+      <nav className="sidebar" data-open={navOpen} aria-label="主要導覽">
+        <div className="sidebar__brand">
+          <span className="sidebar__brand-mark"><Icon name="wifi" size={16} /></span>
+          <span className="sidebar__brand-text">
+            <span className="sidebar__brand-title">RustDesk Server</span>
+            <span className="sidebar__brand-sub">管理主控台</span>
+          </span>
+        </div>
+
+        <div className="sidebar__nav">
+          {items.map((n) => (
+            <Link
+              key={n.to}
+              to={n.to}
+              className="sidebar__link"
+              aria-current={pathname === n.to ? 'page' : undefined}
+            >
+              <Icon name={n.icon} />
+              {n.label}
+            </Link>
+          ))}
+        </div>
+
+        <div className="sidebar__footer">
+          {userName && (
+            <p className="sidebar__user">
+              登入身分：{userName}{isAdmin ? '（管理員）' : ''}
+            </p>
+          )}
+          <ThemeToggle />
+          <button
+            type="button"
+            className="sidebar__action"
+            onClick={() => { clearSession(); window.location.href = '/login'; }}
+          >
+            <Icon name="logout" />
+            登出
+          </button>
+        </div>
       </nav>
-      <main className="content">
-        <Routes>
-          <Route path="/" element={<DashboardPage />} />
-          <Route path="/users" element={<UsersPage />} />
-          <Route path="/devices" element={<DevicesPage />} />
-          <Route path="/audits" element={<AuditsPage />} />
-          <Route path="/addressbooks" element={<AddressBooksPage />} />
-          <Route path="/groups" element={<GroupsPage />} />
-          <Route path="/roles" element={<RolesPage />} />
-          <Route path="/invites" element={<InvitesPage />} />
-          <Route path="/settings" element={<SettingsPage />} />
-        </Routes>
-      </main>
+
+      <div className="main">
+        <div className="topbar">
+          <button
+            type="button"
+            className="btn btn--ghost btn--icon"
+            aria-label="開啟導覽選單"
+            aria-expanded={navOpen}
+            onClick={() => setNavOpen(true)}
+          >
+            <Icon name="menu" />
+          </button>
+          <span className="topbar__title">{current?.label ?? 'RustDesk Server'}</span>
+        </div>
+
+        <main className="content" id="main" ref={mainRef} tabIndex={-1}>
+          <Routes>
+            <Route path="/" element={<DashboardPage />} />
+            <Route path="/users" element={<UsersPage />} />
+            <Route path="/devices" element={<DevicesPage />} />
+            <Route path="/audits" element={<AuditsPage />} />
+            <Route path="/addressbooks" element={<AddressBooksPage />} />
+            <Route path="/groups" element={<GroupsPage />} />
+            <Route path="/roles" element={<RolesPage />} />
+            <Route path="/invites" element={<InvitesPage />} />
+            <Route path="/settings" element={<SettingsPage />} />
+          </Routes>
+        </main>
+      </div>
     </div>
   );
 }
