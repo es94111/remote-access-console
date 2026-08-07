@@ -14,6 +14,8 @@ export default function Users() {
   const [tfaUser, setTfaUser] = useState<User | null>(null);
   const [tfaData, setTfaData] = useState<{ secret: string; otpauth_uri: string } | null>(null);
   const [tfaCode, setTfaCode] = useState('');
+  const [backupUser, setBackupUser] = useState<User | null>(null);
+  const [backupCodes, setBackupCodes] = useState<string[]>([]);
 
   const load = useCallback(async () => {
     try {
@@ -120,6 +122,17 @@ export default function Users() {
     }
   }
 
+  async function openBackupCodes(u: User) {
+    if (!confirm(`確定為 ${u.name} 產生新的 2FA 備用碼？舊的備用碼會被清除。`)) return;
+    try {
+      const resp = await api.generateBackupCodes(u.guid);
+      setBackupUser(u);
+      setBackupCodes(resp.codes);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '產生備用碼失敗');
+    }
+  }
+
   async function setWhitelist(u: User) {
     const input = prompt(
       `設定 ${u.name} 的 IP 白名單（逗號分隔 IP/CIDR，留空清除）：`,
@@ -212,6 +225,7 @@ export default function Users() {
                 <td>
                   <button className="btn sm" onClick={() => openTfa(u)}>2FA</button>
                   {u.tfa_enabled && <button className="btn sm" onClick={() => disableTfa(u)}>停用2FA</button>}
+                  {u.tfa_enabled && <button className="btn sm" onClick={() => openBackupCodes(u)}>備用碼</button>}
                   <button className="btn sm" onClick={() => toggleStatus(u)}>
                     {u.status === 0 ? '啟用' : '停用'}
                   </button>
@@ -243,6 +257,24 @@ export default function Users() {
             <div style={{ marginTop: 12, display: 'flex', gap: 8 }}>
               <button className="btn primary" onClick={confirmTfa} disabled={tfaCode.length !== 6}>啟用</button>
               <button className="btn" onClick={() => setTfaUser(null)}>取消</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {backupUser && (
+        <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,.5)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 100 }}>
+          <div className="card" style={{ maxWidth: 420, width: '100%', padding: 20 }}>
+            <h3>2FA 備用碼 — {backupUser.name}</h3>
+            <p style={{ fontSize: 12, color: '#666', marginBottom: 12 }}>
+              以下備用碼僅顯示一次，請立即保存。每個備用碼只能用一次，用於無法使用驗證器 App 時登入。
+            </p>
+            <div style={{ background: '#111', padding: 12, borderRadius: 6, fontFamily: 'monospace', fontSize: 14, lineHeight: 1.8 }}>
+              {backupCodes.map((c) => <div key={c}>{c}</div>)}
+            </div>
+            <div style={{ marginTop: 12, display: 'flex', gap: 8 }}>
+              <button className="btn primary" onClick={() => navigator.clipboard.writeText(backupCodes.join('\n'))}>複製</button>
+              <button className="btn" onClick={() => setBackupUser(null)}>關閉</button>
             </div>
           </div>
         </div>

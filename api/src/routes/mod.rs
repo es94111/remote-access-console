@@ -3,6 +3,7 @@ pub mod admin_audits;
 pub mod admin_dashboard;
 pub mod admin_devices;
 pub mod admin_groups;
+pub mod admin_invites;
 pub mod admin_roles;
 pub mod admin_settings;
 pub mod admin_tfa;
@@ -93,6 +94,7 @@ pub fn build_router(state: AppState) -> axum::Router {
         // 用戶端相容端點
         .route("/api/login-options", get(client::login_options))
         .route("/api/login", post(client::login))
+        .route("/api/login/email-code", post(client::send_email_code))
         .route("/api/logout", post(client::logout))
         .route("/api/currentUser", post(client::current_user))
         .route("/api/ab/get", post(client::ab_get))
@@ -156,8 +158,27 @@ pub fn build_router(state: AppState) -> axum::Router {
         )
         .route("/api/admin/ab/:guid/share", post(admin_ab::share))
         .route("/api/admin/ab/:guid/unshare", post(admin_ab::unshare))
+        // 通訊錄內容（tags / peers）CRUD
+        .route("/api/ab/tags/:guid", get(admin_ab::list_tags))
+        .route("/api/ab/tag/add/:guid", post(admin_ab::add_tag))
+        .route("/api/ab/tag/update/:guid", post(admin_ab::update_tag))
+        .route("/api/ab/tag/:guid", delete(admin_ab::delete_tag))
+        .route("/api/ab/peers/:guid", get(admin_ab::list_peers))
+        .route("/api/ab/peer/add/:guid", post(admin_ab::add_peer))
+        .route("/api/ab/peer/update/:guid", post(admin_ab::update_peer))
+        .route("/api/ab/peer/:guid", delete(admin_ab::delete_peer))
         // 儀表板統計
         .route("/api/admin/dashboard/stats", get(admin_dashboard::stats))
+        // 使用者邀請
+        .route(
+            "/api/admin/invites",
+            get(admin_invites::list_invites).post(admin_invites::create_invite),
+        )
+        .route(
+            "/api/admin/invites/:token",
+            delete(admin_invites::revoke_invite),
+        )
+        .route("/api/invite/register", post(admin_invites::register))
         // 管理角色
         .route(
             "/api/admin/roles",
@@ -203,6 +224,29 @@ pub fn build_router(state: AppState) -> axum::Router {
         .route(
             "/api/admin/users/:guid/tfa/disable",
             post(admin_tfa::disable),
+        )
+        .route(
+            "/api/admin/users/:guid/tfa/backup-codes",
+            post(admin_tfa::generate_backup_codes),
+        )
+        // TOTP 強制
+        .route(
+            "/api/admin/settings/tfa-enforced",
+            get(admin_settings::get_tfa_enforced).post(admin_settings::set_tfa_enforced),
+        )
+        // 登入策略
+        .route(
+            "/api/admin/settings/login-policy",
+            get(admin_settings::get_login_policy).post(admin_settings::set_login_policy),
+        )
+        // SMTP
+        .route(
+            "/api/admin/settings/smtp",
+            get(admin_settings::get_smtp_config).post(admin_settings::set_smtp_config),
+        )
+        .route(
+            "/api/admin/settings/smtp/test",
+            post(admin_settings::test_smtp),
         )
         .with_state(state)
 }

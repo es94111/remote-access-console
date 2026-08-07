@@ -253,6 +253,75 @@ export const api = {
   setAuditRetention(days: number) {
     return request<{ audit_retention_days: number }>('/admin/settings/audit-retention', { method: 'POST', body: JSON.stringify({ days }) });
   },
+
+  // TOTP 強制
+  getTfaEnforced() {
+    return request<{ tfa_enforced: boolean }>('/admin/settings/tfa-enforced');
+  },
+  setTfaEnforced(tfa_enforced: boolean) {
+    return request<{ tfa_enforced: boolean }>('/admin/settings/tfa-enforced', { method: 'POST', body: JSON.stringify({ tfa_enforced }) });
+  },
+
+  // 登入策略
+  getLoginPolicy() {
+    return request<LoginPolicy>('/admin/settings/login-policy');
+  },
+  setLoginPolicy(policy: LoginPolicy) {
+    return request<LoginPolicy>('/admin/settings/login-policy', { method: 'POST', body: JSON.stringify(policy) });
+  },
+
+  // SMTP
+  getSmtpConfig() {
+    return request<SmtpConfig>('/admin/settings/smtp');
+  },
+  setSmtpConfig(body: { smtp_host: string; smtp_port: number; smtp_user: string; smtp_pass: string; smtp_from: string }) {
+    return request<unknown>('/admin/settings/smtp', { method: 'POST', body: JSON.stringify(body) });
+  },
+  testSmtp(to?: string) {
+    return request<{ sent: boolean; to: string }>('/admin/settings/smtp/test', { method: 'POST', body: JSON.stringify({ to: to || '' }) });
+  },
+
+  // 使用者邀請
+  listInvites() {
+    return request<Invite[]>('/admin/invites');
+  },
+  createInvite(body: { name: string; email?: string; is_admin?: boolean }) {
+    return request<{ token: string; link: string; name: string; expires_at: string }>('/admin/invites', { method: 'POST', body: JSON.stringify(body) });
+  },
+  revokeInvite(token: string) {
+    return request<unknown>(`/admin/invites/${token}`, { method: 'DELETE' });
+  },
+
+  // 2FA 備用碼
+  generateBackupCodes(guid: string) {
+    return request<{ codes: string[] }>(`/admin/users/${guid}/tfa/backup-codes`, { method: 'POST', body: '{}' });
+  },
+
+  // 通訊錄 tags / peers CRUD
+  listTags(abGuid: string) {
+    return request<{ tags: AbTag[] }>(`/ab/tags/${abGuid}`);
+  },
+  addTag(abGuid: string, body: { name: string; color?: string }) {
+    return request<unknown>(`/ab/tag/add/${abGuid}`, { method: 'POST', body: JSON.stringify(body) });
+  },
+  updateTag(abGuid: string, body: { name: string; color?: string }) {
+    return request<unknown>(`/ab/tag/update/${abGuid}`, { method: 'POST', body: JSON.stringify(body) });
+  },
+  deleteTag(abGuid: string, body: { name: string }) {
+    return request<unknown>(`/ab/tag/${abGuid}`, { method: 'DELETE', body: JSON.stringify(body) });
+  },
+  listPeers(abGuid: string) {
+    return request<{ peers: AbPeer[] }>(`/ab/peers/${abGuid}`);
+  },
+  addPeer(abGuid: string, body: AbPeer) {
+    return request<unknown>(`/ab/peer/add/${abGuid}`, { method: 'POST', body: JSON.stringify(body) });
+  },
+  updatePeer(abGuid: string, body: AbPeer) {
+    return request<unknown>(`/ab/peer/update/${abGuid}`, { method: 'POST', body: JSON.stringify(body) });
+  },
+  deletePeer(abGuid: string, body: { peer_id: string }) {
+    return request<unknown>(`/ab/peer/${abGuid}`, { method: 'DELETE', body: JSON.stringify(body) });
+  },
 };
 
 export interface DashboardStats {
@@ -268,4 +337,41 @@ export interface AdminRole {
   guid: string;
   name: string;
   perms: string;
+}
+
+export interface LoginPolicy {
+  password_min_length: number;
+  password_require_special: boolean;
+  login_max_attempts: number;
+}
+
+export interface SmtpConfig {
+  smtp_host: string;
+  smtp_port: number;
+  smtp_user: string;
+  smtp_from: string;
+  configured: boolean;
+}
+
+export interface Invite {
+  token: string;
+  name: string;
+  email: string;
+  is_admin: boolean;
+  expires_at: string;
+  used: boolean;
+}
+
+export interface AbTag {
+  name: string;
+  color: string;
+}
+
+export interface AbPeer {
+  peer_id: string;
+  alias: string;
+  username: string;
+  hostname: string;
+  platform: string;
+  tags: string[];
 }

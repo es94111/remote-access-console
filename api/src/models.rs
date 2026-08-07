@@ -154,3 +154,37 @@ pub struct GroupAccess {
     pub from_group_id: i64,
     pub to_group_id: i64,
 }
+
+/// 2FA 備用碼。
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct TfaBackupCode {
+    pub id: i64,
+    pub user_id: i64,
+    pub code_hash: String,
+    pub used: bool,
+}
+
+/// 使用者邀請。
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct Invite {
+    pub id: i64,
+    pub token: String,
+    pub name: String,
+    pub email: String,
+    pub role_id: Option<i64>,
+    pub group_id: Option<i64>,
+    pub is_admin: bool,
+    pub expires_at: chrono::NaiveDateTime,
+    pub used: bool,
+}
+
+/// Email 驗證碼。
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct EmailCode {
+    pub id: i64,
+    pub email: String,
+    pub code_hash: String,
+    pub purpose: String,
+    pub expires_at: chrono::NaiveDateTime,
+    pub used: bool,
+}

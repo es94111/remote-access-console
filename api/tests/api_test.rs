@@ -39,6 +39,9 @@ async fn reset_tables(pool: &sqlx::MySqlPool) {
         "device_groups",
         "address_book_permissions",
         "admin_roles",
+        "email_codes",
+        "invites",
+        "tfa_backup_codes",
         "audit_logs",
         "peers",
         "address_books",
@@ -167,7 +170,7 @@ async fn admin_login_wrong_password() {
 async fn client_login_and_ab_roundtrip() {
     let app = test_app().await;
     let token = get_admin_token(&app).await;
-    create_user(&app, &token, "alice", "pw123").await;
+    create_user(&app, &token, "alice", "password123").await;
 
     // 用戶端用 alice 登入
     let (status, login) = post_json(
@@ -175,7 +178,7 @@ async fn client_login_and_ab_roundtrip() {
         "/api/login",
         None,
         json!({
-            "username":"alice","password":"pw123","id":"abc123","uuid":"dXZ1aWQ=",
+            "username":"alice","password":"password123","id":"abc123","uuid":"dXZ1aWQ=",
             "type":"account","deviceInfo":{"os":"windows","type":"client","name":"alice-pc"}
         }),
     )
@@ -252,14 +255,14 @@ async fn create_user_requires_admin() {
 async fn disable_user_blocks_login() {
     let app = test_app().await;
     let token = get_admin_token(&app).await;
-    let guid = create_user(&app, &token, "carol", "pw").await;
+    let guid = create_user(&app, &token, "carol", "password123").await;
 
     // carol 可登入
     let (s1, _) = post_json(
         &app,
         "/api/login",
         None,
-        json!({"username":"carol","password":"pw","id":"c","uuid":"u","type":"account"}),
+        json!({"username":"carol","password":"password123","id":"c","uuid":"u","type":"account"}),
     )
     .await;
     assert_eq!(s1, StatusCode::OK);
@@ -280,7 +283,7 @@ async fn disable_user_blocks_login() {
         &app,
         "/api/login",
         None,
-        json!({"username":"carol","password":"pw","id":"c","uuid":"u","type":"account"}),
+        json!({"username":"carol","password":"password123","id":"c","uuid":"u","type":"account"}),
     )
     .await;
     assert_eq!(s3, StatusCode::FORBIDDEN, "{v3}");
@@ -339,15 +342,15 @@ async fn admin_roles_crud() {
 async fn ab_share_permission_flow() {
     let app = test_app().await;
     let token = get_admin_token(&app).await;
-    let _alice_guid = create_user(&app, &token, "alice", "pw123").await;
-    let bob_guid = create_user(&app, &token, "bob", "pw456").await;
+    let _alice_guid = create_user(&app, &token, "alice", "password123").await;
+    let bob_guid = create_user(&app, &token, "bob", "password456").await;
 
     // alice 登入取得個人通訊錄 guid（先 ab/get 觸發建立）
     let (_, login) = post_json(
         &app,
         "/api/login",
         None,
-        json!({"username":"alice","password":"pw123","id":"a","uuid":"u","type":"account"}),
+        json!({"username":"alice","password":"password123","id":"a","uuid":"u","type":"account"}),
     )
     .await;
     let alice_token = login["access_token"].as_str().unwrap().to_string();
@@ -385,7 +388,7 @@ async fn ab_share_permission_flow() {
 async fn tfa_generate_and_enable() {
     let app = test_app().await;
     let token = get_admin_token(&app).await;
-    let guid = create_user(&app, &token, "dave", "pw").await;
+    let guid = create_user(&app, &token, "dave", "password123").await;
 
     // 產生密鑰
     let (s, v) = post_json(
@@ -483,7 +486,7 @@ async fn groups_and_access_crud() {
         &app,
         "/api/users",
         Some(&token),
-        json!({"name":"u1","password":"pass1"}),
+        json!({"name":"u1","password":"password123"}),
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");
@@ -553,14 +556,14 @@ async fn groups_and_access_crud() {
 async fn force_logout_invalidates_token() {
     let app = test_app().await;
     let token = get_admin_token(&app).await;
-    let guid = create_user(&app, &token, "eve", "pw").await;
+    let guid = create_user(&app, &token, "eve", "password123").await;
 
     // eve 登入取得 token
     let (_, login) = post_json(
         &app,
         "/api/login",
         None,
-        json!({"username":"eve","password":"pw","id":"e","uuid":"u","type":"account"}),
+        json!({"username":"eve","password":"password123","id":"e","uuid":"u","type":"account"}),
     )
     .await;
     let eve_token = login["access_token"].as_str().unwrap().to_string();
@@ -589,7 +592,7 @@ async fn force_logout_invalidates_token() {
 async fn ip_whitelist_blocks_login() {
     let app = test_app().await;
     let token = get_admin_token(&app).await;
-    let guid = create_user(&app, &token, "frank", "pw").await;
+    let guid = create_user(&app, &token, "frank", "password123").await;
 
     // 設定白名單為 10.0.0.0/8（測試來源 IP 是 0.0.0.0，不在內）
     let (s, v) = post_json(
@@ -606,7 +609,7 @@ async fn ip_whitelist_blocks_login() {
         &app,
         "/api/login",
         None,
-        json!({"username":"frank","password":"pw","id":"f","uuid":"u","type":"account"}),
+        json!({"username":"frank","password":"password123","id":"f","uuid":"u","type":"account"}),
     )
     .await;
     assert_eq!(s2, StatusCode::FORBIDDEN, "{v2}");
@@ -624,7 +627,7 @@ async fn ip_whitelist_blocks_login() {
         &app,
         "/api/login",
         None,
-        json!({"username":"frank","password":"pw","id":"f","uuid":"u","type":"account"}),
+        json!({"username":"frank","password":"password123","id":"f","uuid":"u","type":"account"}),
     )
     .await;
     assert_eq!(s4, StatusCode::OK, "{v4}");
@@ -647,7 +650,7 @@ async fn role_permission_enforced() {
     let role_guid = v["guid"].as_str().unwrap().to_string();
 
     // 建立使用者並指派角色
-    let user_guid = create_user(&app, &token, "gina", "pw").await;
+    let user_guid = create_user(&app, &token, "gina", "password123").await;
     let (s, v) = post_json(
         &app,
         &format!("/api/users/{user_guid}/role"),
@@ -662,7 +665,7 @@ async fn role_permission_enforced() {
         &app,
         "/api/admin/login",
         None,
-        json!({"username":"gina","password":"pw"}),
+        json!({"username":"gina","password":"password123"}),
     )
     .await;
     let gina_token = login["access_token"].as_str().unwrap().to_string();
@@ -702,4 +705,170 @@ async fn audit_retention_settings() {
     let (s3, v3) = get_json(&app, "/api/admin/settings/audit-retention", Some(&token)).await;
     assert_eq!(s3, StatusCode::OK, "{v3}");
     assert_eq!(v3["audit_retention_days"], 30);
+}
+
+/// 使用者邀請：建立→列出→註冊→重複註冊被拒。
+#[tokio::test]
+async fn invite_flow() {
+    let app = test_app().await;
+    let token = get_admin_token(&app).await;
+
+    // 建立邀請
+    let (s, v) = post_json(
+        &app,
+        "/api/admin/invites",
+        Some(&token),
+        json!({"name":"invitee","email":"invitee@example.com"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let invite_token = v["token"].as_str().expect("建立邀請應回 token").to_string();
+
+    // 列出邀請
+    let (s2, v2) = get_json(&app, "/api/admin/invites", Some(&token)).await;
+    assert_eq!(s2, StatusCode::OK, "{v2}");
+    assert!(!v2.as_array().unwrap().is_empty());
+
+    // 用 token 註冊
+    let (s3, v3) = post_json(
+        &app,
+        "/api/invite/register",
+        None,
+        json!({"token":invite_token,"name":"invitee","password":"password123"}),
+    )
+    .await;
+    assert_eq!(s3, StatusCode::OK, "{v3}");
+    assert!(v3["guid"].is_string());
+
+    // 重複用同一 token 註冊被拒
+    let (s4, v4) = post_json(
+        &app,
+        "/api/invite/register",
+        None,
+        json!({"token":invite_token,"name":"invitee2","password":"password123"}),
+    )
+    .await;
+    assert_eq!(s4, StatusCode::BAD_REQUEST, "{v4}");
+}
+
+/// 登入策略：弱密碼被拒。
+#[tokio::test]
+async fn login_policy_rejects_weak_password() {
+    let app = test_app().await;
+    let token = get_admin_token(&app).await;
+
+    // 設定 min length 8
+    let (s, _) = post_json(
+        &app,
+        "/api/admin/settings/login-policy",
+        Some(&token),
+        json!({"password_min_length":8,"password_require_special":false,"login_max_attempts":10}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+
+    // 短密碼被拒
+    let (s2, v2) = post_json(
+        &app,
+        "/api/users",
+        Some(&token),
+        json!({"name":"weak","password":"abc"}),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::BAD_REQUEST, "{v2}");
+    assert!(v2["error"].is_string());
+
+    // 長密碼可建立
+    let (s3, _) = post_json(
+        &app,
+        "/api/users",
+        Some(&token),
+        json!({"name":"strong","password":"long-enough-pass"}),
+    )
+    .await;
+    assert_eq!(s3, StatusCode::OK);
+}
+
+/// TOTP 強制：enforced 後未啟用 2FA 的使用者登入被拒。
+#[tokio::test]
+async fn tfa_enforced_blocks_login() {
+    let app = test_app().await;
+    let token = get_admin_token(&app).await;
+    create_user(&app, &token, "no2fa", "password123").await;
+
+    // 預設未強制，可登入
+    let (s0, _) = post_json(
+        &app,
+        "/api/login",
+        None,
+        json!({"username":"no2fa","password":"password123","id":"n","uuid":"u","type":"account"}),
+    )
+    .await;
+    assert_eq!(s0, StatusCode::OK);
+
+    // 強制
+    let (s, _) = post_json(
+        &app,
+        "/api/admin/settings/tfa-enforced",
+        Some(&token),
+        json!({"tfa_enforced":true}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+
+    // 未啟用 2FA 的使用者登入被拒
+    let (s2, v2) = post_json(
+        &app,
+        "/api/login",
+        None,
+        json!({"username":"no2fa","password":"password123","id":"n","uuid":"u","type":"account"}),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::FORBIDDEN, "{v2}");
+}
+
+/// 通訊錄 tags / peers CRUD。
+#[tokio::test]
+async fn ab_tags_and_peers_crud() {
+    let app = test_app().await;
+    let token = get_admin_token(&app).await;
+
+    // 先給 admin 建個人通訊錄（呼叫 ab/get 觸發 find_or_create_ab）
+    let admin_token = get_admin_token(&app).await;
+    let (s, _) = post_json(&app, "/api/ab/get", Some(&admin_token), json!({})).await;
+    assert_eq!(s, StatusCode::OK);
+
+    // 找 admin 的個人通訊錄 guid
+    let (_, profiles) = get_json(&app, "/api/admin/ab/all", Some(&token)).await;
+    let ab_guid = profiles[0]["guid"].as_str().unwrap().to_string();
+
+    // 新增標籤
+    let (s2, v2) = post_json(
+        &app,
+        &format!("/api/ab/tag/add/{ab_guid}"),
+        Some(&token),
+        json!({"name":"work","color":"blue"}),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK, "{v2}");
+
+    // 列標籤
+    let (s3, v3) = get_json(&app, &format!("/api/ab/tags/{ab_guid}"), Some(&token)).await;
+    assert_eq!(s3, StatusCode::OK, "{v3}");
+    assert_eq!(v3["tags"][0]["name"], "work");
+
+    // 新增聯絡人
+    let (s4, v4) = post_json(
+        &app,
+        &format!("/api/ab/peer/add/{ab_guid}"),
+        Some(&token),
+        json!({"peer_id":"abcd","alias":"My PC","tags":["work"]}),
+    )
+    .await;
+    assert_eq!(s4, StatusCode::OK, "{v4}");
+
+    // 列聯絡人
+    let (s5, v5) = get_json(&app, &format!("/api/ab/peers/{ab_guid}"), Some(&token)).await;
+    assert_eq!(s5, StatusCode::OK, "{v5}");
+    assert_eq!(v5["peers"][0]["id"], "abcd");
 }

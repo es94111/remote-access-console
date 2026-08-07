@@ -152,7 +152,7 @@ npm run build # 產出 dist/
 - 在「使用者」頁指派角色給使用者。
 - 非管理員登入後台後，側欄只顯示其有權限的頁面；無權限的 API 呼叫回 `403`。
 
-常用權限鍵：`dashboard:view`、`users:list`、`users:create`、`users:delete`、`users:enable_disable`、`users:update_group`、`users:update_role`、`users:force_logout`、`users:manage_2fa`、`users:edit`、`devices:list`、`devices:delete`、`devices:enable_disable`、`devices:update_group`、`logs:view`、`ab:list`、`ab:share`、`groups:list`、`groups:create`、`groups:delete`、`groups:update`、`roles:list`、`roles:create`、`roles:update`、`roles:delete`、`settings:view`、`settings:update`。
+常用權限鍵：`dashboard:view`、`users:list`、`users:create`、`users:delete`、`users:enable_disable`、`users:update_group`、`users:update_role`、`users:force_logout`、`users:manage_2fa`、`users:edit`、`users:invite`、`devices:list`、`devices:delete`、`devices:enable_disable`、`devices:update_group`、`logs:view`、`ab:list`、`ab:share`、`groups:list`、`groups:create`、`groups:delete`、`groups:update`、`roles:list`、`roles:create`、`roles:update`、`roles:delete`、`settings:view`、`settings:update`。
 
 ### 強制登出
 
@@ -166,6 +166,30 @@ npm run build # 產出 dist/
 
 「設定」頁可設定審計日誌保留天數（預設 90 天）。背景任務每小時刪除超過保留天數的日誌，避免資料庫無限成長。
 
+### 2FA 備用碼
+
+使用者啟用 2FA 後，管理員可在「使用者」頁為其產生**備用碼**（8 組一次性碼）。當使用者無法使用驗證器 App 時，可用備用碼登入；每個備用碼只能用一次。
+
+### TOTP 強制
+
+「設定」頁可強制所有使用者啟用 2FA。開啟後，未啟用 2FA 的使用者將無法登入。
+
+### 使用者邀請
+
+管理員可在「邀請」頁建立邀請連結，指定受邀者名稱/Email/角色/群組/管理員權限。受邀者用連結自助註冊，邀請具到期時間（預設 7 天）、單次有效、可撤銷。
+
+### Email 登入驗證
+
+設定 SMTP 後，用戶端可用 Email 驗證碼登入（不需密碼）。驗證碼 5 分鐘內有效、單次使用。
+
+### 登入策略
+
+「設定」頁可設定密碼最小長度、是否需特殊字元、以及 5 分鐘內最大失敗登入次數（超過則暫時鎖定）。
+
+### SMTP
+
+「設定」頁可設定 SMTP（主機/埠/帳號/密碼/寄件人），供 Email 驗證碼登入使用，並可測試寄信。亦可用環境變數設定。
+
 ## 架構限制（與官方 Server Pro 的差異）
 
 本專案使用**官方 OSS hbbs/hbbr**，它不知道使用者/群組/設備資料庫。因此以下 Server Pro 功能**無法完整實作**：
@@ -173,4 +197,4 @@ npm run build # 產出 dist/
 - **連線中斷**：官方需 Pro 版 hbbs 接受主控台的斷線指令，OSS hbbs 無此通道。
 - **rendezvous 層存取控制**：官方在 hbbs 層查庫強制存取控制；本專案只能在 API 登入層做，實際打洞/中繼仍由 OSS hbbs 放行。
 
-其餘未實作的功能（Strategy、Control Role、SMTP、LDAP/OIDC、Relay 多伺服器、自訂用戶端建置、2FA 備用碼、Email 登入驗證）為後續可補齊項目。
+其餘未實作的功能（Strategy、Control Role、LDAP/OIDC、Relay 多伺服器、自訂用戶端建置）為後續可補齊項目。

@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Link, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { clearSession, getIsAdmin, getPerms, getToken } from './api';
 import LoginPage from './pages/Login';
+import RegisterPage from './pages/Register';
 import DashboardPage from './pages/Dashboard';
 import UsersPage from './pages/Users';
 import DevicesPage from './pages/Devices';
@@ -10,6 +11,7 @@ import AddressBooksPage from './pages/AddressBooks';
 import RolesPage from './pages/Roles';
 import GroupsPage from './pages/Groups';
 import SettingsPage from './pages/Settings';
+import InvitesPage from './pages/Invites';
 
 function Layout() {
   const { pathname } = useLocation();
@@ -25,6 +27,7 @@ function Layout() {
     { to: '/addressbooks', label: '通訊錄', show: has('ab:list') },
     { to: '/groups', label: '群組', show: has('groups:list') },
     { to: '/roles', label: '管理角色', show: has('roles:list') },
+    { to: '/invites', label: '邀請', show: has('users:invite') },
     { to: '/settings', label: '設定', show: has('settings:view') },
   ];
 
@@ -48,6 +51,7 @@ function Layout() {
           <Route path="/addressbooks" element={<AddressBooksPage />} />
           <Route path="/groups" element={<GroupsPage />} />
           <Route path="/roles" element={<RolesPage />} />
+          <Route path="/invites" element={<InvitesPage />} />
           <Route path="/settings" element={<SettingsPage />} />
         </Routes>
       </main>
@@ -60,6 +64,7 @@ export default function App() {
   return (
     <Routes>
       <Route path="/login" element={authed ? <Navigate to="/" /> : <LoginPage />} />
+      <Route path="/register" element={<RegisterPage />} />
       <Route path="/*" element={authed ? <Layout /> : <Navigate to="/login" />} />
     </Routes>
   );
