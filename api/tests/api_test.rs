@@ -32,7 +32,15 @@ async fn test_app() -> axum::Router {
 
 /// 清空資料表，避免測試間互相污染。
 async fn reset_tables(pool: &sqlx::MySqlPool) {
-    for t in ["audit_logs", "peers", "address_books", "devices", "users"] {
+    for t in [
+        "address_book_permissions",
+        "admin_roles",
+        "audit_logs",
+        "peers",
+        "address_books",
+        "devices",
+        "users",
+    ] {
         let _ = sqlx::query(&format!("DELETE FROM {t}")).execute(pool).await;
     }
 }
@@ -54,6 +62,40 @@ async fn post_json(
     let resp = app
         .clone()
         .oneshot(req.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, v)
+}
+
+/// 打一個 GET 請求，回傳 (status, json)。
+async fn get_json(app: &axum::Router, path: &str, token: Option<&str>) -> (StatusCode, Value) {
+    let mut req = Request::builder().method("GET").uri(path);
+    if let Some(t) = token {
+        req = req.header("authorization", format!("Bearer {t}"));
+    }
+    let resp = app
+        .clone()
+        .oneshot(req.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, v)
+}
+
+/// 打一個 DELETE 請求，回傳 (status, json)。
+async fn delete_json(app: &axum::Router, path: &str, token: Option<&str>) -> (StatusCode, Value) {
+    let mut req = Request::builder().method("DELETE").uri(path);
+    if let Some(t) = token {
+        req = req.header("authorization", format!("Bearer {t}"));
+    }
+    let resp = app
+        .clone()
+        .oneshot(req.body(Body::empty()).unwrap())
         .await
         .unwrap();
     let status = resp.status();
@@ -238,4 +280,153 @@ async fn disable_user_blocks_login() {
     )
     .await;
     assert_eq!(s3, StatusCode::FORBIDDEN, "{v3}");
+}
+
+#[tokio::test]
+async fn login_options_returns_capabilities() {
+    let app = test_app().await;
+    // GET 請求
+    let req = Request::builder()
+        .method("GET")
+        .uri("/api/login-options")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let v: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(v["login"].is_array());
+}
+
+#[tokio::test]
+async fn dashboard_stats_requires_admin() {
+    let app = test_app().await;
+    let (status, v) = get_json(&app, "/api/admin/dashboard/stats", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{v}");
+}
+
+#[tokio::test]
+async fn admin_roles_crud() {
+    let app = test_app().await;
+    let token = get_admin_token(&app).await;
+
+    // 建立角色
+    let (s, v) = post_json(
+        &app,
+        "/api/admin/roles",
+        Some(&token),
+        json!({"name":"viewer","perms":"users:list,devices:list"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let guid = v["guid"].as_str().unwrap().to_string();
+
+    // 列表 (GET)
+    let (s2, v2) = get_json(&app, "/api/admin/roles", Some(&token)).await;
+    assert_eq!(s2, StatusCode::OK, "{v2}");
+    assert_eq!(v2.as_array().unwrap().len(), 1);
+
+    // 刪除
+    let (s3, _) = delete_json(&app, &format!("/api/admin/roles/{guid}"), Some(&token)).await;
+    assert_eq!(s3, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn ab_share_permission_flow() {
+    let app = test_app().await;
+    let token = get_admin_token(&app).await;
+    let _alice_guid = create_user(&app, &token, "alice", "pw123").await;
+    let bob_guid = create_user(&app, &token, "bob", "pw456").await;
+
+    // alice 登入取得個人通訊錄 guid（先 ab/get 觸發建立）
+    let (_, login) = post_json(
+        &app,
+        "/api/login",
+        None,
+        json!({"username":"alice","password":"pw123","id":"a","uuid":"u","type":"account"}),
+    )
+    .await;
+    let alice_token = login["access_token"].as_str().unwrap().to_string();
+    let _ = post_json(&app, "/api/ab/get", Some(&alice_token), json!({})).await;
+    let (_, ab) = get_json(&app, "/api/ab/personal", Some(&alice_token)).await;
+    assert_eq!(ab.as_array().unwrap().len(), 1, "{ab}");
+    let ab_guid = ab.as_array().unwrap()[0]["guid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 管理員把 alice 的通訊錄共享給 bob（唯讀）
+    let (s, v) = post_json(
+        &app,
+        &format!("/api/admin/ab/{ab_guid}/share"),
+        Some(&token),
+        json!({"share_type":"user","target":bob_guid,"perm":"read"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    // 查權限清單 (GET)
+    let (s2, v2) = get_json(
+        &app,
+        &format!("/api/admin/ab/{ab_guid}/permissions"),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK, "{v2}");
+    assert_eq!(v2.as_array().unwrap().len(), 1);
+    assert_eq!(v2.as_array().unwrap()[0]["perm"], "read");
+}
+
+#[tokio::test]
+async fn tfa_generate_and_enable() {
+    let app = test_app().await;
+    let token = get_admin_token(&app).await;
+    let guid = create_user(&app, &token, "dave", "pw").await;
+
+    // 產生密鑰
+    let (s, v) = post_json(
+        &app,
+        &format!("/api/admin/users/{guid}/tfa/generate"),
+        Some(&token),
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let secret = v["secret"].as_str().unwrap().to_string();
+    assert!(v["otpauth_uri"].as_str().unwrap().starts_with("otpauth://"));
+
+    // 用錯誤驗證碼啟用 → 失敗
+    let (s2, _) = post_json(
+        &app,
+        &format!("/api/admin/users/{guid}/tfa/enable"),
+        Some(&token),
+        json!({"code":"000000"}),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::BAD_REQUEST);
+
+    // 用正確驗證碼啟用
+    let raw = data_encoding::BASE32_NOPAD
+        .decode(secret.as_bytes())
+        .unwrap();
+    let totp =
+        totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 0, 30, raw, None, String::new()).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let code = totp.generate(now / 30);
+    let (s3, v3) = post_json(
+        &app,
+        &format!("/api/admin/users/{guid}/tfa/enable"),
+        Some(&token),
+        json!({"code": code}),
+    )
+    .await;
+    assert_eq!(s3, StatusCode::OK, "{v3}");
+
+    // 狀態應為已啟用 (GET)
+    let (s4, v4) = get_json(&app, &format!("/api/admin/users/{guid}/tfa"), Some(&token)).await;
+    assert_eq!(s4, StatusCode::OK, "{v4}");
+    assert_eq!(v4["enabled"], true);
 }

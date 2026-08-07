@@ -1,6 +1,9 @@
 pub mod admin_ab;
 pub mod admin_audits;
+pub mod admin_dashboard;
 pub mod admin_devices;
+pub mod admin_roles;
+pub mod admin_tfa;
 pub mod admin_users;
 pub mod client;
 
@@ -74,6 +77,7 @@ pub fn build_router(state: AppState) -> axum::Router {
         // 管理員登入
         .route("/api/admin/login", post(admin_login))
         // 用戶端相容端點
+        .route("/api/login-options", get(client::login_options))
         .route("/api/login", post(client::login))
         .route("/api/logout", post(client::logout))
         .route("/api/currentUser", post(client::current_user))
@@ -81,6 +85,12 @@ pub fn build_router(state: AppState) -> axum::Router {
         .route("/api/ab", post(client::ab_set))
         .route("/api/heartbeat", post(client::heartbeat))
         .route("/api/sysinfo", post(client::sysinfo))
+        .route("/api/sysinfo_ver", post(client::sysinfo_ver))
+        .route("/api/switch-grant", post(client::switch_grant))
+        .route("/api/record", post(client::record))
+        .route("/api/plugin-sign", post(client::plugin_sign))
+        .route("/api/devices/cli", post(client::devices_cli))
+        .route("/api/devices/deploy", post(client::devices_deploy))
         .route("/api/audit/conn", post(client::audit_conn))
         .route("/api/audit/file", post(client::audit_file))
         // 管理端點
@@ -108,6 +118,33 @@ pub fn build_router(state: AppState) -> axum::Router {
         .route("/api/ab/personal", get(admin_ab::personal))
         .route("/api/ab/shared/profiles", get(admin_ab::shared_profiles))
         .route("/api/ab/peers", get(admin_ab::peers))
+        .route("/api/admin/ab/all", get(admin_ab::all_profiles))
+        .route(
+            "/api/admin/ab/:guid/permissions",
+            get(admin_ab::list_permissions),
+        )
+        .route("/api/admin/ab/:guid/share", post(admin_ab::share))
+        .route("/api/admin/ab/:guid/unshare", post(admin_ab::unshare))
+        // 儀表板統計
+        .route("/api/admin/dashboard/stats", get(admin_dashboard::stats))
+        // 管理角色
+        .route(
+            "/api/admin/roles",
+            get(admin_roles::list_roles).post(admin_roles::create_role),
+        )
+        .route("/api/admin/roles/:guid", delete(admin_roles::delete_role))
+        .route("/api/admin/roles/:guid", post(admin_roles::update_role))
+        // 2FA 管理
+        .route("/api/admin/users/:guid/tfa", get(admin_tfa::status))
+        .route(
+            "/api/admin/users/:guid/tfa/generate",
+            post(admin_tfa::generate),
+        )
+        .route("/api/admin/users/:guid/tfa/enable", post(admin_tfa::enable))
+        .route(
+            "/api/admin/users/:guid/tfa/disable",
+            post(admin_tfa::disable),
+        )
         .with_state(state)
 }
 

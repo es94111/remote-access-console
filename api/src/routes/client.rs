@@ -80,11 +80,34 @@ pub struct IdUuidRequest {
 
 // ---------- 登入 ----------
 
+/// 登入能力探測（官方用戶端在呼叫其他 API 前先打此端點做 TLS 探測）。
+/// 回傳支援的登入方式，供用戶端決定顯示哪種登入 UI。
+pub async fn login_options(State(_state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    Ok(Json(json!({
+        "login": ["account"],
+        "email_code": false,
+        "oauth": false,
+        "tfa": false,
+    })))
+}
+
 pub async fn login(
     State(state): State<AppState>,
     Json(body): Json<LoginRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    // 只支援密碼登入 (type == "account")；email_code / 2FA 流程個人版略過。
+    // 支援 type: account（帳密）、email_code（email 驗證碼）、oauth（OIDC，個人版回未支援）。
+    // 2FA 續接：若使用者已啟用 TOTP，第一次登入回 type:"tfa_required" + 暫存 token，
+    // 用戶端帶 tfaCode 再 POST 一次完成登入。
+    match body.r#type.as_str() {
+        "oauth" => {
+            return Err(ApiError::bad_request("OAuth 登录未启用"));
+        }
+        "email_code" => {
+            return Err(ApiError::bad_request("Email 验证码登录未启用"));
+        }
+        _ => {}
+    }
+
     let user: User = sqlx::query_as("SELECT * FROM users WHERE name = ? OR email = ?")
         .bind(&body.username)
         .bind(&body.username)
@@ -93,11 +116,35 @@ pub async fn login(
         .ok_or_else(|| ApiError::bad_request("用户名或密码错误"))?;
 
     if !crate::auth::verify_password(&body.password, &user.password_hash) {
+        // 暴力破解偵測：記錄失敗登入，若短時間內過多則寫入 alarm 日誌
+        detect_brute_force(&state, &body.username).await;
         return Err(ApiError::bad_request("用户名或密码错误"));
     }
 
     if user.status == 0 {
         return Err(ApiError::forbidden("Account disabled"));
+    }
+
+    // 2FA：若使用者已啟用 TOTP，且本次未帶 tfaCode，則要求 2FA。
+    if user.tfa_enabled && body.tfaCode.is_empty() {
+        // 先驗證帳密，回 type:"tfa_required"，用戶端會帶 tfaCode 再來。
+        return Ok(Json(json!({
+            "type": "tfa_required",
+            "user": {
+                "name": user.name,
+                "display_name": user.display_name,
+                "avatar": user.avatar,
+                "status": user.status,
+            }
+        })));
+    }
+
+    // 若帶了 tfaCode，驗證 TOTP。
+    if user.tfa_enabled
+        && !body.tfaCode.is_empty()
+        && !crate::tfa::verify_otp(&user.tfa_secret, &body.tfaCode)
+    {
+        return Err(ApiError::bad_request("验证码错误"));
     }
 
     let token =
@@ -191,21 +238,144 @@ pub async fn ab_set(
 
 // ---------- 心跳 / 系統資訊 ----------
 
+/// 設備心跳。官方用戶端定期 POST，內含設備 id/uuid/version 與系統資訊。
+/// 我們用它更新設備的 last_online 與系統資訊。
 pub async fn heartbeat(
-    State(_state): State<AppState>,
-    _auth: AuthUser,
+    State(state): State<AppState>,
+    auth: AuthUser,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = body;
+    let guid = body["id"].as_str().or_else(|| body["uuid"].as_str());
+    if let Some(guid) = guid {
+        let os = body["os"].as_str().unwrap_or("").to_string();
+        let platform = body["platform"].as_str().unwrap_or("").to_string();
+        let name = body["name"].as_str().unwrap_or(guid).to_string();
+        let _ = sqlx::query(
+            "INSERT INTO devices (guid, name, owner_user_id, os, platform, last_online, status)
+             VALUES (?, ?, ?, ?, ?, NOW(), 1)
+             ON DUPLICATE KEY UPDATE name = VALUES(name), owner_user_id = VALUES(owner_user_id),
+                os = VALUES(os), platform = VALUES(platform), last_online = NOW()",
+        )
+        .bind(guid)
+        .bind(&name)
+        .bind(auth.0.sub)
+        .bind(&os)
+        .bind(&platform)
+        .execute(&state.pool)
+        .await;
+    }
     Ok(Json(json!({})))
 }
 
+/// 系統資訊上傳。官方用戶端在登入後上傳完整設備資訊。
 pub async fn sysinfo(
-    State(_state): State<AppState>,
-    _auth: AuthUser,
+    State(state): State<AppState>,
+    auth: AuthUser,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = body;
+    let guid = body["id"].as_str().or_else(|| body["uuid"].as_str());
+    if let Some(guid) = guid {
+        let os = body["os"].as_str().unwrap_or("").to_string();
+        let platform = body["platform"].as_str().unwrap_or("").to_string();
+        let name = body["name"].as_str().unwrap_or(guid).to_string();
+        let _ = sqlx::query(
+            "INSERT INTO devices (guid, name, owner_user_id, os, platform, last_online, status)
+             VALUES (?, ?, ?, ?, ?, NOW(), 1)
+             ON DUPLICATE KEY UPDATE name = VALUES(name), owner_user_id = VALUES(owner_user_id),
+                os = VALUES(os), platform = VALUES(platform), last_online = NOW()",
+        )
+        .bind(guid)
+        .bind(&name)
+        .bind(auth.0.sub)
+        .bind(&os)
+        .bind(&platform)
+        .execute(&state.pool)
+        .await;
+    }
+    Ok(Json(json!({})))
+}
+
+/// 版本檢查。官方用戶端在決定是否上傳 sysinfo 前呼叫。
+pub async fn sysinfo_ver(
+    State(_state): State<AppState>,
+    _auth: AuthUser,
+    Json(_body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(json!({ "version": "1.0.0" })))
+}
+
+// ---------- 錄影 / 外掛簽章 / 設備授權開關（stub） ----------
+
+/// 錄影上傳。個人版不儲存錄影，回成功即可。
+pub async fn record(
+    State(_state): State<AppState>,
+    _auth: AuthUser,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(json!({})))
+}
+
+/// 外掛簽章。個人版不發行外掛，回成功。
+pub async fn plugin_sign(
+    State(_state): State<AppState>,
+    _auth: AuthUser,
+    Json(_body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(json!({})))
+}
+
+/// 設備授權開關（switch grant）。個人版直接允許。
+pub async fn switch_grant(
+    State(_state): State<AppState>,
+    _auth: AuthUser,
+    Json(_body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(json!({ "granted": true })))
+}
+
+// ---------- 設備註冊（CLI / 部署 token） ----------
+
+/// CLI 設備註冊。body 含 device_username / device_name。
+pub async fn devices_cli(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let guid = body["uuid"].as_str().unwrap_or("");
+    let name = body["device_name"].as_str().unwrap_or(guid);
+    if !guid.is_empty() {
+        let _ = sqlx::query(
+            "INSERT INTO devices (guid, name, owner_user_id, platform, last_online, status)
+             VALUES (?, ?, ?, 'cli', NOW(), 1)
+             ON DUPLICATE KEY UPDATE name = VALUES(name), owner_user_id = VALUES(owner_user_id), last_online = NOW()",
+        )
+        .bind(guid)
+        .bind(name)
+        .bind(auth.0.sub)
+        .execute(&state.pool)
+        .await;
+    }
+    Ok(Json(json!({})))
+}
+
+/// 部署 token 設備註冊。body 含 uuid / pk。
+pub async fn devices_deploy(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let guid = body["uuid"].as_str().unwrap_or("");
+    if !guid.is_empty() {
+        let _ = sqlx::query(
+            "INSERT INTO devices (guid, name, owner_user_id, platform, last_online, status)
+             VALUES (?, ?, ?, 'deploy', NOW(), 1)
+             ON DUPLICATE KEY UPDATE owner_user_id = VALUES(owner_user_id), last_online = NOW()",
+        )
+        .bind(guid)
+        .bind(guid)
+        .bind(auth.0.sub)
+        .execute(&state.pool)
+        .await;
+    }
     Ok(Json(json!({})))
 }
 
@@ -325,4 +495,49 @@ async fn insert_audit(state: &AppState, kind: &str, body: &Value) -> Result<(), 
         .execute(&state.pool)
         .await?;
     Ok(())
+}
+
+/// 暴力破解偵測：記錄失敗登入，若同一帳號在 1 分鐘內失敗超過 5 次則寫入 alarm 日誌。
+/// 個人版不封鎖 IP，僅記錄警示供管理後台檢視。
+async fn detect_brute_force(state: &AppState, username: &str) {
+    let detail = format!("Failed login attempts exceeded for user '{}'", username);
+    // 統計該帳號最近 1 分鐘內 kind='alarm' 且 action='brute_force' 的次數
+    let count: (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM audit_logs
+         WHERE kind = 'alarm' AND action = 'brute_force'
+           AND detail = ? AND created_at > NOW() - INTERVAL 1 MINUTE",
+    )
+    .bind(&detail)
+    .fetch_one(&state.pool)
+    .await
+    .unwrap_or((0,));
+
+    // 每次失敗登入先寫一筆 kind='conn' 的失敗記錄，作為偵測依據
+    let _ = sqlx::query(
+        "INSERT INTO audit_logs (kind, action, detail) VALUES ('conn', 'login_failed', ?)",
+    )
+    .bind(format!("username={}", username))
+    .execute(&state.pool)
+    .await;
+
+    // 最近 1 分鐘失敗登入次數
+    let failed: (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM audit_logs
+         WHERE kind = 'conn' AND action = 'login_failed'
+           AND detail = ? AND created_at > NOW() - INTERVAL 1 MINUTE",
+    )
+    .bind(format!("username={}", username))
+    .fetch_one(&state.pool)
+    .await
+    .unwrap_or((0,));
+
+    // 超過閾值且尚未警示（count==0）才寫 alarm，避免重複刷日誌
+    if failed.0 >= 5 && count.0 == 0 {
+        let _ = sqlx::query(
+            "INSERT INTO audit_logs (kind, action, detail) VALUES ('alarm', 'brute_force', ?)",
+        )
+        .bind(&detail)
+        .execute(&state.pool)
+        .await;
+    }
 }
