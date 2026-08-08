@@ -1,5 +1,6 @@
 use rustdesk_api::config::Config;
 use rustdesk_api::db;
+use rustdesk_api::geoip;
 use rustdesk_api::routes::{build_router, AppState};
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::trace::TraceLayer;
@@ -15,6 +16,42 @@ async fn main() -> anyhow::Result<()> {
     let cfg = Config::from_env()?;
     let pool = db::init_pool(&cfg).await?;
     let state = AppState::new(pool.clone(), cfg.clone());
+
+    // 啟動時嘗試載入現有 GeoIP 庫；不存在則背景下載。
+    {
+        let db_path = std::path::PathBuf::from(&cfg.geoip_db_path);
+        let resolver = state.geoip.clone();
+        let license_key = cfg.maxmind_license_key.clone();
+        let prefer_dbip = cfg.geoip_source.eq_ignore_ascii_case("dbip");
+        tokio::spawn(async move {
+            // 先試載入現有檔
+            let age = geoip::db_age_days(&db_path);
+            if db_path.exists() && age.is_some() {
+                if let Err(e) = resolver.load(&db_path) {
+                    tracing::warn!("載入現有 GeoIP 庫失敗：{e}");
+                } else {
+                    let src = if prefer_dbip || license_key.trim().is_empty() {
+                        geoip::GeoIpSource::Dbip
+                    } else {
+                        geoip::GeoIpSource::Maxmind
+                    };
+                    resolver.set_source(src).await;
+                    tracing::info!(
+                        "GeoIP 庫已載入（來源 {}，{} 天前）",
+                        src.as_str(),
+                        age.unwrap_or(0)
+                    );
+                }
+            }
+            // 不存在或過舊則立即下載一次；之後每 24 小時檢查。
+            let key_for_download: Option<String> = if prefer_dbip || license_key.is_empty() {
+                None
+            } else {
+                Some(license_key.clone())
+            };
+            refresh_loop(&resolver, &db_path, key_for_download.as_deref()).await;
+        });
+    }
 
     // 背景審計日誌輪替：定期刪除超過保留天數的日誌
     {
@@ -68,4 +105,28 @@ async fn main() -> anyhow::Result<()> {
     )
     .await?;
     Ok(())
+}
+
+/// GeoIP 庫下載/更新迴圈：檔案不存在或超過 7 天則更新，之後每 24 小時檢查一次。
+async fn refresh_loop(
+    resolver: &rustdesk_api::geoip::GeoIpResolver,
+    db_path: &std::path::Path,
+    license_key: Option<&str>,
+) {
+    const MAX_AGE_DAYS: i64 = 7;
+    const CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+    loop {
+        let age = rustdesk_api::geoip::db_age_days(db_path);
+        let need = match age {
+            None => true,
+            Some(d) => d >= MAX_AGE_DAYS,
+        };
+        if need {
+            if let Err(e) = rustdesk_api::geoip::refresh_geoip(resolver, db_path, license_key).await
+            {
+                tracing::warn!("GeoIP 庫更新失敗（將於下次檢查重試）：{e}");
+            }
+        }
+        tokio::time::sleep(CHECK_INTERVAL).await;
+    }
 }

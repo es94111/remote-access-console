@@ -27,6 +27,7 @@ export default function Groups() {
   const [saving, setSaving] = useState(false);
   const [gName, setGName] = useState('');
   const [gNote, setGNote] = useState('');
+  const [gRegion, setGRegion] = useState('');
 
   const [fromGroup, setFromGroup] = useState('');
   const [toGroup, setToGroup] = useState('');
@@ -71,6 +72,7 @@ export default function Groups() {
     setFormKind(kind);
     setGName('');
     setGNote('');
+    setGRegion('');
   }
 
   async function createGroup(e: React.FormEvent) {
@@ -80,7 +82,11 @@ export default function Groups() {
     setSaving(true);
     try {
       const body = { name: gName, note: gNote };
-      await (formKind === 'user' ? api.createUserGroup(body) : api.createDeviceGroup(body));
+      if (formKind === 'user') {
+        await api.createUserGroup(body);
+      } else {
+        await api.createDeviceGroup({ ...body, relay_region: gRegion });
+      }
       setFormKind(null);
       await load();
     } catch (err) {
@@ -151,6 +157,7 @@ export default function Groups() {
             <tr>
               <th scope="col">名稱</th>
               <th scope="col">{meta.unit}數</th>
+              {kind === 'device' && <th scope="col">中繼區域</th>}
               <th scope="col">備註</th>
               <th scope="col" className="table__actions">操作</th>
             </tr>
@@ -162,6 +169,9 @@ export default function Groups() {
                 <td className="table__num">
                   {'member_count' in g ? g.member_count : g.device_count}
                 </td>
+                {kind === 'device' && (
+                  <td className="text-muted">{'relay_region' in g && g.relay_region ? g.relay_region : <span>自動</span>}</td>
+                )}
                 <td className="text-muted">{g.note || '—'}</td>
                 <td className="table__actions">
                   <button
@@ -406,6 +416,16 @@ export default function Groups() {
         >
           <form id="group-form" className="stack" onSubmit={createGroup}>
             <Field label="群組名稱" value={gName} onChange={(e) => setGName(e.target.value)} required />
+            {formKind === 'device' && (
+              <Field
+                label="中繼區域"
+                value={gRegion}
+                onChange={(e) => setGRegion(e.target.value)}
+                placeholder="TW / JP / US"
+                hint="選填。綁定此群組使用哪個區域的中繼（ISO 國碼或標籤）。留空則依設備公網 IP 自動選擇。"
+                mono
+              />
+            )}
             <Field
               label="備註"
               value={gNote}

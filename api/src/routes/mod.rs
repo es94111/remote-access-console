@@ -89,11 +89,16 @@ pub async fn admin_login(
 pub struct AppState {
     pub pool: MySqlPool,
     pub cfg: Config,
+    pub geoip: crate::geoip::GeoIpResolver,
 }
 
 impl AppState {
     pub fn new(pool: MySqlPool, cfg: Config) -> Self {
-        Self { pool, cfg }
+        Self {
+            pool,
+            cfg,
+            geoip: crate::geoip::GeoIpResolver::new(),
+        }
     }
 }
 
@@ -275,7 +280,7 @@ pub fn build_router(state: AppState) -> axum::Router {
         )
         .route(
             "/api/admin/groups/devices/:guid",
-            delete(admin_groups::delete_device_group),
+            delete(admin_groups::delete_device_group).put(admin_groups::update_device_group),
         )
         .route(
             "/api/admin/groups/access",
@@ -400,6 +405,15 @@ pub fn build_router(state: AppState) -> axum::Router {
         .route(
             "/api/admin/settings/relay",
             get(admin_relay::get_relay_config).post(admin_relay::set_relay_config),
+        )
+        // GeoIP 庫狀態與手動更新（地理位置中繼自動選擇用）
+        .route(
+            "/api/admin/settings/relay/geoip-status",
+            get(admin_relay::get_geoip_status),
+        )
+        .route(
+            "/api/admin/settings/relay/refresh-geoip",
+            post(admin_relay::refresh_geoip_config),
         )
         // OIDC 設定
         .route(

@@ -86,6 +86,16 @@ pub struct PageQuery {
     pub status: Option<i8>,
 }
 
+/// 自訂用戶端設定下載的查詢參數。
+/// `device`：依設備群組/GeoIP 挑中繼；`ip`：直接以該 IP 挑中繼；皆不帶則回通用設定。
+#[derive(Default, Deserialize)]
+pub struct ClientConfigQuery {
+    #[serde(default)]
+    pub device: String,
+    #[serde(default)]
+    pub ip: String,
+}
+
 // ---------- 路由 ----------
 
 // ---------- 登入 ----------
@@ -553,6 +563,7 @@ pub async fn ab_set(
 /// 心跳 body 不含 name，故名稱只在首次建立時以 guid 暫代，之後由登入流程補上。
 pub async fn heartbeat(
     State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
     let guid = body["id"].as_str().or_else(|| body["uuid"].as_str());
@@ -565,25 +576,34 @@ pub async fn heartbeat(
         } else {
             name.clone()
         };
+        let last_ip = if ip == "0.0.0.0" {
+            String::new()
+        } else {
+            ip.clone()
+        };
         let _ = sqlx::query(
-            "INSERT INTO devices (guid, name, owner_user_id, os, platform, last_online, status)
-             VALUES (?, ?, NULL, ?, ?, NOW(), 1)
+            "INSERT INTO devices (guid, name, owner_user_id, os, platform, last_online, status, last_ip)
+             VALUES (?, ?, NULL, ?, ?, NOW(), 1, ?)
              ON DUPLICATE KEY UPDATE
                 name = IF(? = '', name, ?),
                 os = IF(? = '', os, ?),
                 platform = IF(? = '', platform, ?),
-                last_online = NOW()",
+                last_online = NOW(),
+                last_ip = IF(? = '', last_ip, ?)",
         )
         .bind(guid)
         .bind(&insert_name)
         .bind(&os)
         .bind(&platform)
+        .bind(&last_ip)
         .bind(&name)
         .bind(&name)
         .bind(&os)
         .bind(&os)
         .bind(&platform)
         .bind(&platform)
+        .bind(&last_ip)
+        .bind(&last_ip)
         .execute(&state.pool)
         .await;
     }
@@ -594,6 +614,7 @@ pub async fn heartbeat(
 /// 回傳固定字串 "SYSINFO_UPDATED"（官方用戶端以此判斷上傳成功，避免重複上傳）。
 pub async fn sysinfo(
     State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
     Json(body): Json<Value>,
 ) -> Result<String, ApiError> {
     let guid = body["id"].as_str().or_else(|| body["uuid"].as_str());
@@ -606,25 +627,34 @@ pub async fn sysinfo(
         } else {
             name.clone()
         };
+        let last_ip = if ip == "0.0.0.0" {
+            String::new()
+        } else {
+            ip.clone()
+        };
         let _ = sqlx::query(
-            "INSERT INTO devices (guid, name, owner_user_id, os, platform, last_online, status)
-             VALUES (?, ?, NULL, ?, ?, NOW(), 1)
+            "INSERT INTO devices (guid, name, owner_user_id, os, platform, last_online, status, last_ip)
+             VALUES (?, ?, NULL, ?, ?, NOW(), 1, ?)
              ON DUPLICATE KEY UPDATE
                 name = IF(? = '', name, ?),
                 os = IF(? = '', os, ?),
                 platform = IF(? = '', platform, ?),
-                last_online = NOW()",
+                last_online = NOW(),
+                last_ip = IF(? = '', last_ip, ?)",
         )
         .bind(guid)
         .bind(&insert_name)
         .bind(&os)
         .bind(&platform)
+        .bind(&last_ip)
         .bind(&name)
         .bind(&name)
         .bind(&os)
         .bind(&os)
         .bind(&platform)
         .bind(&platform)
+        .bind(&last_ip)
+        .bind(&last_ip)
         .execute(&state.pool)
         .await;
     }
@@ -918,22 +948,31 @@ pub async fn audit_console(
 /// 產生用戶端設定（config.json 內容）。
 /// 提供給後台「自訂用戶端」一鍵下載，替代手動填寫 ID 伺服器 / Relay / Key。
 /// 管理員需要 settings:view 權限。
+///
+/// 支援地理位置自動選擇（OSS 相容）：
+/// - `?device=<guid>`：依設備群組綁定的區域、或設備公網 IP 的 GeoIP 國碼挑中繼。
+/// - `?ip=<ip>`：直接以該 IP 做 GeoIP 選擇（不查設備）。
+/// - 都不帶：沿用既有行為（第一台中繼或 RELAY_HOST 環境變數），供管理員下載通用設定。
 pub async fn client_config(
     State(state): State<AppState>,
     user: super::ConsoleUser,
+    Query(query): Query<ClientConfigQuery>,
 ) -> Result<axum::response::Response, ApiError> {
     let _ = super::require_perm(&state.pool, user.0.sub, user.0.is_admin, "settings:view").await?;
-    // 優先使用後台設定的中繼伺服器清單第一台；無則 fallback RELAY_HOST 環境變數
-    let relay_servers = super::admin_relay::load_relay_servers(&state.pool).await;
-    let relay_host = relay_servers
-        .first()
-        .map(|s| {
-            if s.port == 21117 {
-                s.host.clone()
-            } else {
-                format!("{}:{}", s.host, s.port)
-            }
-        })
+    // 挑選中繼：依設備 → 依 IP → fallback 第一台 / RELAY_HOST
+    let picked = if !query.device.trim().is_empty() {
+        super::admin_relay::pick_relay_for_device(&state, query.device.trim()).await
+    } else if !query.ip.trim().is_empty() {
+        super::admin_relay::pick_relay_for_ip(&state, query.ip.trim()).await
+    } else {
+        super::admin_relay::load_relay_servers(&state.pool)
+            .await
+            .first()
+            .cloned()
+    };
+    let relay_host = picked
+        .as_ref()
+        .map(super::admin_relay::relay_host_str)
         .unwrap_or_else(|| state.cfg.relay_host.clone());
     if relay_host.is_empty() {
         return Err(ApiError::bad_request(

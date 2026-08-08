@@ -25,6 +25,9 @@ pub struct CreateGroupReq {
     pub name: String,
     #[serde(default)]
     pub note: String,
+    /// 設備群組專用：綁定的中繼區域標籤（ISO 國碼或自訂標籤）；使用者群組忽略此欄。
+    #[serde(default)]
+    pub relay_region: String,
 }
 
 /// 列表（含成員數）。
@@ -115,6 +118,8 @@ pub struct DeviceGroupOut {
     pub name: String,
     pub note: Option<String>,
     pub device_count: i64,
+    /// 綁定的中繼區域標籤（空字串 = 未指派，走自動 IP 判定）
+    pub relay_region: String,
 }
 
 /// 列表（含設備數）。
@@ -123,23 +128,26 @@ pub async fn list_device_groups(
     user: ConsoleUser,
 ) -> Result<Json<Vec<DeviceGroupOut>>, ApiError> {
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "groups:list").await?;
-    let rows = sqlx::query_as::<_, (String, String, Option<String>, i64)>(
-        "SELECT g.guid, g.name, g.note, COUNT(d.id) AS device_count
+    let rows = sqlx::query_as::<_, (String, String, Option<String>, i64, String)>(
+        "SELECT g.guid, g.name, g.note, COUNT(d.id) AS device_count, g.relay_region
          FROM device_groups g
          LEFT JOIN devices d ON d.device_group_id = g.id
-         GROUP BY g.id, g.guid, g.name, g.note
+         GROUP BY g.id, g.guid, g.name, g.note, g.relay_region
          ORDER BY g.id",
     )
     .fetch_all(&state.pool)
     .await?;
     Ok(Json(
         rows.into_iter()
-            .map(|(guid, name, note, device_count)| DeviceGroupOut {
-                guid,
-                name,
-                note,
-                device_count,
-            })
+            .map(
+                |(guid, name, note, device_count, relay_region)| DeviceGroupOut {
+                    guid,
+                    name,
+                    note,
+                    device_count,
+                    relay_region,
+                },
+            )
             .collect(),
     ))
 }
@@ -154,7 +162,8 @@ pub async fn create_device_group(
         return Err(ApiError::bad_request("name 不能為空"));
     }
     let guid = uuid::Uuid::new_v4().to_string();
-    sqlx::query("INSERT INTO device_groups (guid, name, note) VALUES (?, ?, ?)")
+    let region = body.relay_region.trim().to_uppercase();
+    sqlx::query("INSERT INTO device_groups (guid, name, note, relay_region) VALUES (?, ?, ?, ?)")
         .bind(&guid)
         .bind(&body.name)
         .bind(if body.note.is_empty() {
@@ -162,6 +171,7 @@ pub async fn create_device_group(
         } else {
             Some(&body.note)
         })
+        .bind(&region)
         .execute(&state.pool)
         .await?;
     super::log_console(
@@ -172,6 +182,51 @@ pub async fn create_device_group(
     )
     .await;
     Ok(Json(json!({ "guid": guid })))
+}
+
+/// 更新設備群組（目前用於設定中繼區域；名稱/備註一併可改）。
+pub async fn update_device_group(
+    State(state): State<AppState>,
+    user: ConsoleUser,
+    Path(guid): Path<String>,
+    Json(body): Json<CreateGroupReq>,
+) -> Result<Json<Value>, ApiError> {
+    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "groups:update").await?;
+    if body.name.trim().is_empty() {
+        return Err(ApiError::bad_request("name 不能為空"));
+    }
+    let region = body.relay_region.trim().to_uppercase();
+    let res =
+        sqlx::query("UPDATE device_groups SET name = ?, note = ?, relay_region = ? WHERE guid = ?")
+            .bind(body.name.trim())
+            .bind(if body.note.is_empty() {
+                None
+            } else {
+                Some(body.note.as_str())
+            })
+            .bind(&region)
+            .bind(&guid)
+            .execute(&state.pool)
+            .await?;
+    if res.rows_affected() == 0 {
+        return Err(ApiError::not_found("設備群組不存在"));
+    }
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "device_group_update",
+        &format!(
+            "更新設備群組 {}（中繼區域: {}）",
+            body.name.trim(),
+            if region.is_empty() {
+                "自動"
+            } else {
+                region.as_str()
+            }
+        ),
+    )
+    .await;
+    Ok(Json(json!({})))
 }
 
 pub async fn delete_device_group(

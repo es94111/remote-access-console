@@ -19,6 +19,12 @@ export default function Modal({ title, description, onClose, children, footer, s
   const descId = useId();
   const dialogRef = useRef<HTMLDivElement>(null);
   const restoreFocusRef = useRef<HTMLElement | null>(null);
+  // onClose 常為行內函式（每次渲染皆為新參照），若直接放入 effect 依賴會在父元件
+  // 重新渲染時重啟 effect，導致 focusables()[0].focus() 把焦點搶回第一個可聚焦元素
+  // （即標題列的關閉按鈕），使用者輸入時焦點會被「跳走」。改以 ref 持有最新值，
+  // effect 只在掛載時執行一次。
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   const focusables = useCallback(() => {
     const root = dialogRef.current;
@@ -30,9 +36,13 @@ export default function Modal({ title, description, onClose, children, footer, s
     ).filter((el) => el.offsetParent !== null);
   }, []);
 
+  // 初次開啟時聚焦第一個欄位；優先選表單輸入框而非標題列的關閉按鈕，
+  // 避免焦點落在裝飾性按鈕上。
   useEffect(() => {
     restoreFocusRef.current = document.activeElement as HTMLElement | null;
-    focusables()[0]?.focus();
+    const items = focusables();
+    const firstInput = items.find((el) => el.tagName === 'INPUT' || el.tagName === 'SELECT' || el.tagName === 'TEXTAREA');
+    (firstInput ?? items[0])?.focus();
 
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
@@ -40,14 +50,14 @@ export default function Modal({ title, description, onClose, children, footer, s
     function onKeyDown(e: KeyboardEvent) {
       if (e.key === 'Escape') {
         e.stopPropagation();
-        onClose();
+        onCloseRef.current();
         return;
       }
       if (e.key !== 'Tab') return;
-      const items = focusables();
-      if (items.length === 0) return;
-      const first = items[0];
-      const last = items[items.length - 1];
+      const list = focusables();
+      if (list.length === 0) return;
+      const first = list[0];
+      const last = list[list.length - 1];
       if (e.shiftKey && document.activeElement === first) {
         e.preventDefault();
         last.focus();
@@ -63,7 +73,7 @@ export default function Modal({ title, description, onClose, children, footer, s
       document.body.style.overflow = prevOverflow;
       restoreFocusRef.current?.focus();
     };
-  }, [focusables, onClose]);
+  }, [focusables]);
 
   return (
     <div

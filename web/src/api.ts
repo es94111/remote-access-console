@@ -127,6 +127,7 @@ export interface DeviceGroup {
   name: string;
   note: string | null;
   device_count: number;
+  relay_region: string;
 }
 
 export interface GroupAccess {
@@ -312,8 +313,11 @@ export const api = {
   listDeviceGroups() {
     return request<DeviceGroup[]>('/admin/groups/devices');
   },
-  createDeviceGroup(body: { name: string; note?: string }) {
+  createDeviceGroup(body: { name: string; note?: string; relay_region?: string }) {
     return request<{ guid: string }>('/admin/groups/devices', { method: 'POST', body: JSON.stringify(body) });
+  },
+  updateDeviceGroup(guid: string, body: { name: string; note?: string; relay_region?: string }) {
+    return request<unknown>(`/admin/groups/devices/${guid}`, { method: 'PUT', body: JSON.stringify(body) });
   },
   deleteDeviceGroup(guid: string) {
     return request<unknown>(`/admin/groups/devices/${guid}`, { method: 'DELETE' });
@@ -375,6 +379,12 @@ export const api = {
   },
   setRelayConfig(servers: RelayServer[]) {
     return request<RelayConfig>('/admin/settings/relay', { method: 'POST', body: JSON.stringify({ servers }) });
+  },
+  getRelayGeoipStatus() {
+    return request<RelayGeoipStatus>('/admin/settings/relay/geoip-status');
+  },
+  refreshRelayGeoip() {
+    return request<{ ok: boolean; source: string }>('/admin/settings/relay/refresh-geoip', { method: 'POST', body: '{}' });
   },
 
   // OIDC
@@ -602,10 +612,18 @@ export interface RelayServer {
   host: string;
   port: number;
   note: string;
+  region?: string;
 }
 export interface RelayConfig {
   servers: RelayServer[];
   hbbs_command: string;
+}
+export interface RelayGeoipStatus {
+  available: boolean;
+  source: string; // maxmind | dbip | none
+  db_age_days: number | null;
+  db_path: string;
+  has_maxmind_key: boolean;
 }
 
 export interface OidcConfig {
