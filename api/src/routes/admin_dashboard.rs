@@ -32,15 +32,16 @@ pub async fn stats(
         .await?;
 
     // 近期連線審計（最近 10 筆）
-    let recent = sqlx::query_as::<_, (i64, String, String, Option<String>)>(
-        "SELECT id, kind, action, detail FROM audit_logs ORDER BY id DESC LIMIT 10",
+    let recent = sqlx::query_as::<_, (i64, String, String, String, Option<String>)>(
+        "SELECT id, DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%s') AS created_at,
+                kind, action, detail FROM audit_logs ORDER BY id DESC LIMIT 10",
     )
     .fetch_all(&state.pool)
     .await?;
     let recent: Vec<Value> = recent
         .into_iter()
-        .map(|(id, kind, action, detail)| {
-            json!({ "id": id, "kind": kind, "action": action, "detail": detail })
+        .map(|(id, created_at, kind, action, detail)| {
+            json!({ "id": id, "created_at": created_at, "kind": kind, "action": action, "detail": detail })
         })
         .collect();
 

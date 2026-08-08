@@ -548,7 +548,7 @@ export interface DashboardStats {
   online_devices: number;
   address_books: number;
   audit_logs: number;
-  recent_audits: Array<{ id: number; kind: string; action: string; detail: string | null }>;
+  recent_audits: Array<{ id: number; created_at: string; kind: string; action: string; detail: string | null }>;
 }
 
 export interface AdminRole {

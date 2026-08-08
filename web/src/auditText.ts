@@ -15,8 +15,70 @@ const ACTION_LABELS: Record<string, string> = {
   // alarm（伺服器端產生）
   ip_whitelist: 'IP 白名單攔截',
   brute_force: '暴力破解偵測',
-  // console
+  // console — 使用者
+  user_login: '登入主控台',
+  user_create: '建立使用者',
+  user_delete: '刪除使用者',
+  user_disable: '停用使用者',
+  user_enable: '啟用使用者',
+  user_force_logout: '強制登出使用者',
+  user_update_group: '變更使用者群組',
+  user_update_role: '變更使用者角色',
+  user_update_ip_whitelist: '變更 IP 白名單',
+  // console — 設備
+  device_delete: '刪除設備',
+  device_disable: '停用設備',
+  device_enable: '啟用設備',
+  device_update_group: '變更設備群組',
+  // console — 群組與跨群組存取
+  group_create: '建立使用者群組',
+  group_delete: '刪除使用者群組',
+  group_access_add: '新增跨群組存取',
+  group_access_remove: '移除跨群組存取',
+  device_group_create: '建立設備群組',
+  device_group_delete: '刪除設備群組',
+  device_group_access_add: '新增設備群組存取',
+  device_group_access_remove: '移除設備群組存取',
+  // console — 角色與權限
+  role_create: '建立管理角色',
+  role_delete: '刪除管理角色',
+  role_update: '更新管理角色',
+  control_role_create: '建立控制角色',
+  control_role_delete: '刪除控制角色',
+  control_role_update: '更新控制角色',
+  control_role_assign: '指派控制角色',
+  // console — 設定
   settings_update: '更新設定',
+  settings_audit_retention: '變更日誌保留天數',
+  settings_deployment_preset: '更新部署預設',
+  settings_login_policy: '更新登入策略',
+  settings_other: '更新其他設定',
+  settings_smtp: '更新 SMTP 設定',
+  settings_tfa_enforced: '變更 2FA 強制設定',
+  settings_relay: '更新中繼伺服器設定',
+  settings_oidc: '更新 OIDC 設定',
+  settings_ldap: '更新 LDAP 設定',
+  // console — 通訊錄
+  ab_set_password: '設定通訊錄密碼',
+  ab_share: '共享通訊錄',
+  ab_unshare: '取消共享通訊錄',
+  // console — API Token
+  api_token_create: '建立 API Token',
+  api_token_delete: '刪除 API Token',
+  // console — 邀請
+  invite_create: '建立邀請',
+  invite_revoke: '撤銷邀請',
+  // console — 策略
+  strategy_create: '建立策略',
+  strategy_delete: '刪除策略',
+  strategy_update: '更新策略',
+  strategy_assign: '指派策略',
+  strategy_unassign: '取消指派策略',
+  strategy_duplicate: '複製策略',
+  // console — 2FA
+  tfa_enable: '啟用 2FA',
+  tfa_disable: '停用 2FA',
+  tfa_backup_codes: '產生 2FA 備用碼',
 };
 
 /** alarm_<typ> 的警示類型翻譯（對應官方 AlarmAuditType） */
@@ -73,6 +135,10 @@ function describeDetail(kind: string, action: string, detail: string): string | 
     const m = /username=(.+)/.exec(detail);
     if (m) return `帳號「${m[1]}」登入失敗`;
   }
+
+  // 主控台操作與暴力破解擴充警示的 detail 是伺服器直接寫入的中文描述，原樣顯示
+  if (kind === 'console') return detail;
+  if (action === 'brute_force_30' || action === 'brute_force_1h') return detail;
 
   let parsed: unknown;
   try {
@@ -142,5 +208,5 @@ export function auditText(kind: string, action: string, detail: string | null): 
   const actionText = translateAction(kind, action);
   if (!detail) return { action: actionText, detail: '—' };
   const detailText = describeDetail(kind, action, detail);
-  return { action: actionText, detail: detailText ?? '（無法解析的詳細資料）' };
+  return { action: actionText, detail: detailText ?? '（無法顯示的詳細內容）' };
 }

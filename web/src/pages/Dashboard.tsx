@@ -110,13 +110,14 @@ export default function Dashboard() {
             <table className="table">
               <caption className="sr-only">近期稽核事件列表</caption>
               <thead>
-                <tr><th scope="col">類型</th><th scope="col">動作</th><th scope="col">詳情</th></tr>
+                <tr><th scope="col">時間</th><th scope="col">類型</th><th scope="col">動作</th><th scope="col">詳情</th></tr>
               </thead>
               <tbody>
                 {stats?.recent_audits.map((a) => {
                   const text = auditText(a.kind, a.action, a.detail);
                   return (
                     <tr key={a.id}>
+                      <td className="table__time">{new Date(a.created_at).toLocaleString('zh-TW')}</td>
                       <td><StatusBadge tone="info" dot={false}>{translateKind(a.kind)}</StatusBadge></td>
                       <td>{text.action}</td>
                       <td className="table__truncate text-muted" title={text.detail}>
