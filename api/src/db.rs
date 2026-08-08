@@ -355,6 +355,24 @@ async fn run_migrations(pool: &MySqlPool) -> anyhow::Result<()> {
     .execute(pool)
     .await?;
 
+    // 寄信紀錄：SMTP / Zeabur 寄出的信件，供後台查詢狀態
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS email_logs (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            email_id VARCHAR(64) NOT NULL DEFAULT '',
+            provider VARCHAR(16) NOT NULL DEFAULT 'smtp' COMMENT 'smtp/zeabur',
+            recipient VARCHAR(255) NOT NULL,
+            subject VARCHAR(255) NOT NULL,
+            status VARCHAR(32) NOT NULL DEFAULT 'sent',
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            INDEX idx_email_logs (created_at)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
     // 策略：批次同步用戶端設定到使用者/設備/群組
     sqlx::query(
         r#"

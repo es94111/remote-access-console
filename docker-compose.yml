@@ -57,11 +57,15 @@ services:
       LISTEN_ADDR: 0.0.0.0:21114
       CORS_ORIGIN: ${CORS_ORIGIN:-*}
       RUST_LOG: ${RUST_LOG:-info}
+      SMTP_PROVIDER: ${SMTP_PROVIDER:-smtp}
       SMTP_HOST: ${SMTP_HOST:-}
       SMTP_PORT: ${SMTP_PORT:-587}
       SMTP_USER: ${SMTP_USER:-}
       SMTP_PASS: ${SMTP_PASS:-}
       SMTP_FROM: ${SMTP_FROM:-}
+      ZEABUR_API_KEY: ${ZEABUR_API_KEY:-}
+      ZEABUR_FROM: ${ZEABUR_FROM:-}
+      RELAY_SERVERS: ${RELAY_SERVERS:-}
       OIDC_REDIRECT_URI: ${OIDC_REDIRECT_URI:-/api/oauth/callback}
       LDAP_URL: ${LDAP_URL:-}
       LDAP_BIND_DN: ${LDAP_BIND_DN:-}

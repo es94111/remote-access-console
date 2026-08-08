@@ -147,7 +147,7 @@ pub async fn client_peers(
         .ab
         .as_deref()
         .filter(|guid| !guid.is_empty())
-        .ok_or_else(|| ApiError::bad_request("ab 不能为空"))?;
+        .ok_or_else(|| ApiError::bad_request("ab 不能為空"))?;
     let (_, blob) = load_authorized_blob(&state, guid, &auth, false).await?;
     let rows = blob["peers"].as_array().cloned().unwrap_or_default();
     let total = rows.len();
@@ -268,7 +268,7 @@ pub async fn set_ab_password(
         .execute(&state.pool)
         .await?;
     if res.rows_affected() == 0 {
-        return Err(ApiError::not_found("通訊录不存在"));
+        return Err(ApiError::not_found("通訊錄不存在"));
     }
     super::log_console(
         &state.pool,
@@ -328,7 +328,7 @@ pub async fn share(
         body.perm
     };
     if !matches!(perm.as_str(), "read" | "write" | "control") {
-        return Err(ApiError::bad_request("perm 必须是 read/write/control"));
+        return Err(ApiError::bad_request("perm 必須是 read/write/control"));
     }
     // 非管理員把通訊錄共享到「使用者群組」時，需檢查全域開關。
     if !user.0.is_admin && share_type == "group" {
@@ -344,7 +344,7 @@ pub async fn share(
         .bind(&guid)
         .fetch_optional(&state.pool)
         .await?
-        .ok_or_else(|| ApiError::not_found("通訊录不存在"))?;
+        .ok_or_else(|| ApiError::not_found("通訊錄不存在"))?;
     let target_id = resolve_share_target(&state, &share_type, &body.target).await?;
 
     // MySQL UNIQUE 對 NULL 不去重；everyone 先移除舊規則。
@@ -393,7 +393,7 @@ pub async fn unshare(
         .bind(&guid)
         .fetch_optional(&state.pool)
         .await?
-        .ok_or_else(|| ApiError::not_found("通訊录不存在"))?;
+        .ok_or_else(|| ApiError::not_found("通訊錄不存在"))?;
     let target_id = resolve_share_target(&state, &share_type, &body.target).await?;
     if let Some(target_id) = target_id {
         sqlx::query(
@@ -440,7 +440,7 @@ fn default_share_type(share_type: String) -> Result<String, ApiError> {
     };
     if !matches!(share_type.as_str(), "user" | "group" | "everyone") {
         return Err(ApiError::bad_request(
-            "share_type 必须是 user/group/everyone",
+            "share_type 必須是 user/group/everyone",
         ));
     }
     Ok(share_type)
@@ -469,9 +469,9 @@ async fn resolve_share_target(
     };
     row.map(|(id,)| Some(id)).ok_or_else(|| {
         ApiError::not_found(if share_type == "group" {
-            "目标群组不存在"
+            "目標群組不存在"
         } else {
-            "目标用户不存在"
+            "目標使用者不存在"
         })
     })
 }
@@ -563,7 +563,7 @@ async fn load_ab_blob(state: &AppState, guid: &str) -> Result<(i64, Value), ApiE
     .fetch_optional(&state.pool)
     .await?;
     row.map(|(id, data)| (id, parse_ab_data(data.as_deref().unwrap_or(""))))
-        .ok_or_else(|| ApiError::not_found("通訊录不存在"))
+        .ok_or_else(|| ApiError::not_found("通訊錄不存在"))
 }
 
 async fn load_authorized_blob(
@@ -591,7 +591,7 @@ async fn ab_access_level(
             .fetch_optional(&state.pool)
             .await?;
     let Some((ab_id, owner_user_id)) = row else {
-        return Err(ApiError::not_found("通訊录不存在"));
+        return Err(ApiError::not_found("通訊錄不存在"));
     };
     if is_admin || owner_user_id == Some(user_id) {
         return Ok(3);
@@ -700,12 +700,12 @@ pub async fn add_tag(
 ) -> Result<StatusCode, ApiError> {
     let name = body.name.trim();
     if name.is_empty() {
-        return Err(ApiError::bad_request("标签名不能为空"));
+        return Err(ApiError::bad_request("標籤名稱不能為空"));
     }
     let (ab_id, mut blob) = load_authorized_blob(&state, &guid, &auth, true).await?;
     let tags = blob["tags"].as_array_mut().expect("normalized tags");
     if tags.iter().any(|tag| tag.as_str() == Some(name)) {
-        return Err(ApiError::bad_request("标签已存在"));
+        return Err(ApiError::bad_request("標籤已存在"));
     }
     tags.push(json!(name));
     blob["tag_colors"][name] = body.color.as_ref().map(normalize_color).unwrap_or(json!(0));
@@ -721,14 +721,14 @@ pub async fn update_tag(
 ) -> Result<StatusCode, ApiError> {
     let name = body.name.trim();
     if name.is_empty() {
-        return Err(ApiError::bad_request("标签名不能为空"));
+        return Err(ApiError::bad_request("標籤名稱不能為空"));
     }
     let (ab_id, mut blob) = load_authorized_blob(&state, &guid, &auth, true).await?;
     let found = blob["tags"]
         .as_array()
         .is_some_and(|tags| tags.iter().any(|tag| tag.as_str() == Some(name)));
     if !found {
-        return Err(ApiError::not_found("标签不存在"));
+        return Err(ApiError::not_found("標籤不存在"));
     }
     if let Some(color) = body.color.as_ref() {
         blob["tag_colors"][name] = normalize_color(color);
@@ -754,15 +754,15 @@ pub async fn rename_tag(
     let old = body.old.trim();
     let new = body.new.trim();
     if old.is_empty() || new.is_empty() {
-        return Err(ApiError::bad_request("标签名不能为空"));
+        return Err(ApiError::bad_request("標籤名稱不能為空"));
     }
     let (ab_id, mut blob) = load_authorized_blob(&state, &guid, &auth, true).await?;
     let tags = blob["tags"].as_array_mut().expect("normalized tags");
     if tags.iter().any(|tag| tag.as_str() == Some(new)) {
-        return Err(ApiError::bad_request("标签已存在"));
+        return Err(ApiError::bad_request("標籤已存在"));
     }
     let Some(tag) = tags.iter_mut().find(|tag| tag.as_str() == Some(old)) else {
-        return Err(ApiError::not_found("标签不存在"));
+        return Err(ApiError::not_found("標籤不存在"));
     };
     *tag = json!(new);
     let color = blob["tag_colors"]
@@ -793,7 +793,7 @@ pub async fn delete_tag(
 ) -> Result<StatusCode, ApiError> {
     let names = string_targets(&body, &["name"]);
     if names.is_empty() {
-        return Err(ApiError::bad_request("标签名不能为空"));
+        return Err(ApiError::bad_request("標籤名稱不能為空"));
     }
     let (ab_id, mut blob) = load_authorized_blob(&state, &guid, &auth, true).await?;
     if let Some(tags) = blob["tags"].as_array_mut() {
@@ -863,12 +863,12 @@ pub async fn add_peer(
 ) -> Result<StatusCode, ApiError> {
     let id = body.id.trim();
     if id.is_empty() {
-        return Err(ApiError::bad_request("id 不能为空"));
+        return Err(ApiError::bad_request("id 不能為空"));
     }
     let (ab_id, mut blob) = load_authorized_blob(&state, &guid, &auth, true).await?;
     let peers = blob["peers"].as_array_mut().expect("normalized peers");
     if peers.iter().any(|peer| peer["id"] == id) {
-        return Err(ApiError::bad_request("联系人已存在"));
+        return Err(ApiError::bad_request("聯絡人已存在"));
     }
     let mut peer = json!({
         "id": id,
@@ -900,13 +900,13 @@ pub async fn update_peer(
 ) -> Result<StatusCode, ApiError> {
     let id = body.id.trim();
     if id.is_empty() {
-        return Err(ApiError::bad_request("id 不能为空"));
+        return Err(ApiError::bad_request("id 不能為空"));
     }
     let (ab_id, mut blob) = load_authorized_blob(&state, &guid, &auth, true).await?;
     let peer = blob["peers"]
         .as_array_mut()
         .and_then(|peers| peers.iter_mut().find(|peer| peer["id"] == id))
-        .ok_or_else(|| ApiError::not_found("联系人不存在"))?;
+        .ok_or_else(|| ApiError::not_found("聯絡人不存在"))?;
     set_if_some(peer, "alias", body.alias);
     set_if_some(peer, "username", body.username);
     set_if_some(peer, "hostname", body.hostname);
@@ -929,7 +929,7 @@ pub async fn delete_peer(
 ) -> Result<StatusCode, ApiError> {
     let ids = string_targets(&body, &["id", "peer_id"]);
     if ids.is_empty() {
-        return Err(ApiError::bad_request("id 不能为空"));
+        return Err(ApiError::bad_request("id 不能為空"));
     }
     let (ab_id, mut blob) = load_authorized_blob(&state, &guid, &auth, true).await?;
     let mut deleted = Vec::new();
@@ -948,7 +948,7 @@ pub async fn delete_peer(
         *peers = kept;
     }
     if deleted.is_empty() {
-        return Err(ApiError::not_found("联系人不存在"));
+        return Err(ApiError::not_found("聯絡人不存在"));
     }
     blob["trash"]
         .as_array_mut()
@@ -992,20 +992,20 @@ pub async fn restore_peer(
 ) -> Result<StatusCode, ApiError> {
     let peer_id = body.peer_id.trim();
     if peer_id.is_empty() {
-        return Err(ApiError::bad_request("id 不能为空"));
+        return Err(ApiError::bad_request("id 不能為空"));
     }
     let (ab_id, mut blob) = load_authorized_blob(&state, &guid, &auth, true).await?;
     if blob["peers"]
         .as_array()
         .is_some_and(|peers| peers.iter().any(|peer| peer["id"] == peer_id))
     {
-        return Err(ApiError::bad_request("联系人已存在"));
+        return Err(ApiError::bad_request("聯絡人已存在"));
     }
     let trash = blob["trash"].as_array_mut().expect("normalized trash");
     let index = trash
         .iter()
         .position(|peer| peer["id"] == peer_id)
-        .ok_or_else(|| ApiError::not_found("回收站联系人不存在"))?;
+        .ok_or_else(|| ApiError::not_found("回收站聯絡人不存在"))?;
     let peer = trash.remove(index);
     blob["peers"]
         .as_array_mut()
@@ -1026,7 +1026,7 @@ pub async fn purge_peer(
     let before = trash.len();
     trash.retain(|peer| peer["id"] != peer_id);
     if trash.len() == before {
-        return Err(ApiError::not_found("回收站联系人不存在"));
+        return Err(ApiError::not_found("回收站聯絡人不存在"));
     }
     save_ab_blob(&state, ab_id, &blob).await?;
     Ok(StatusCode::NO_CONTENT)

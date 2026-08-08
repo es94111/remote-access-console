@@ -97,7 +97,7 @@ pub async fn delete_device(
         .execute(&state.pool)
         .await?;
     if res.rows_affected() == 0 {
-        return Err(ApiError::not_found("设备不存在"));
+        return Err(ApiError::not_found("設備不存在"));
     }
     super::log_console(
         &state.pool,
@@ -116,7 +116,7 @@ async fn set_device_status(state: &AppState, guid: &str, status: i8) -> Result<(
         .execute(&state.pool)
         .await?;
     if res.rows_affected() == 0 {
-        return Err(ApiError::not_found("设备不存在"));
+        return Err(ApiError::not_found("設備不存在"));
     }
     Ok(())
 }
@@ -195,7 +195,7 @@ pub async fn assign_device_group(
             .bind(&body.group_guid)
             .fetch_optional(&state.pool)
             .await?
-            .ok_or_else(|| ApiError::not_found("设备群组不存在"))?;
+            .ok_or_else(|| ApiError::not_found("設備群組不存在"))?;
         Some(g.0)
     };
     let res = sqlx::query("UPDATE devices SET device_group_id = ? WHERE guid = ?")
@@ -204,7 +204,7 @@ pub async fn assign_device_group(
         .execute(&state.pool)
         .await?;
     if res.rows_affected() == 0 {
-        return Err(ApiError::not_found("设备不存在"));
+        return Err(ApiError::not_found("設備不存在"));
     }
     super::log_console(
         &state.pool,

@@ -1,14 +1,14 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
-  api, ApiToken, DeploymentPreset, LdapConfig, LoginPolicy, OidcConfig, OtherSwitches, SmtpConfig,
+  api, ApiToken, DeploymentPreset, EmailLog, LdapConfig, LoginPolicy, OidcConfig, OtherSwitches, RelayServer, SmtpConfig,
 } from '../api';
 import Icon from '../components/Icon';
 import { Alert, ErrorState } from '../components/Feedback';
-import { CheckField, Field, SubmitButton } from '../components/Form';
+import { CheckField, Field, SelectField, SubmitButton } from '../components/Form';
 import { Card, PageHeader, StatusBadge } from '../components/Page';
 
 type SectionKey =
-  | 'audit' | 'tfa' | 'policy' | 'smtp' | 'smtpTest' | 'oidc' | 'oidcTest'
+  | 'audit' | 'tfa' | 'policy' | 'smtp' | 'smtpTest' | 'emails' | 'relay' | 'oidc' | 'oidcTest'
   | 'ldap' | 'ldapTest' | 'other' | 'preset' | 'apiToken';
 
 const EMPTY_OTHER: OtherSwitches = {
@@ -27,10 +27,14 @@ export default function Settings() {
     password_min_length: 8, password_require_special: false, login_max_attempts: 10,
   });
   const [smtp, setSmtp] = useState<SmtpConfig>({
-    smtp_host: '', smtp_port: 587, smtp_user: '', smtp_from: '', configured: false,
+    provider: 'smtp', smtp_host: '', smtp_port: 587, smtp_user: '', smtp_from: '', zeabur_from: '', has_zeabur_key: false, configured: false,
   });
   const [smtpPass, setSmtpPass] = useState('');
+  const [zeaburKey, setZeaburKey] = useState('');
   const [smtpTestTo, setSmtpTestTo] = useState('');
+  const [emailLogs, setEmailLogs] = useState<EmailLog[]>([]);
+  const [relayServers, setRelayServers] = useState<RelayServer[]>([]);
+  const [relayHbbsCommand, setRelayHbbsCommand] = useState('');
   const [oidc, setOidc] = useState<OidcConfig>({
     oidc_enabled: false, oidc_issuer: '', oidc_client_id: '', oidc_scopes: 'openid profile email', oidc_display_name: 'SSO', has_secret: false,
   });
@@ -56,10 +60,11 @@ export default function Settings() {
     setLoading(true);
     setLoadError('');
     try {
-      const [ret, tf, pol, sm, oi, ld, ot, pr, tk] = await Promise.all([
+      const [ret, tf, pol, sm, oi, ld, ot, pr, tk, el, rl] = await Promise.all([
         api.getAuditRetention(), api.getTfaEnforced(), api.getLoginPolicy(), api.getSmtpConfig(),
         api.getOidcConfig(), api.getLdapConfig(), api.getOtherSwitches(),
-        api.getDeploymentPreset(), api.listApiTokens(),
+        api.getDeploymentPreset(), api.listApiTokens(), api.listEmailLogs().catch(() => ({ logs: [] })),
+        api.getRelayConfig().catch(() => ({ servers: [], hbbs_command: '' })),
       ]);
       setDays(ret.audit_retention_days);
       setTfaEnforced(tf.tfa_enforced);
@@ -70,6 +75,9 @@ export default function Settings() {
       setOther(ot);
       setPreset(pr);
       setTokens(tk);
+      setEmailLogs(el.logs);
+      setRelayServers(rl.servers);
+      setRelayHbbsCommand(rl.hbbs_command);
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : '無法讀取伺服器設定');
     } finally {
@@ -112,14 +120,26 @@ export default function Settings() {
     return '登入策略已更新';
   });
   const saveSmtp = submitter('smtp', async () => {
-    await api.setSmtpConfig({ ...smtp, smtp_pass: smtpPass });
+    await api.setSmtpConfig({ ...smtp, smtp_pass: smtpPass, zeabur_api_key: zeaburKey });
     setSmtpPass('');
+    setZeaburKey('');
     setSmtp(await api.getSmtpConfig());
-    return 'SMTP 設定已更新';
+    return '寄信設定已更新';
   });
   const testSmtp = submitter('smtpTest', async () => {
     const resp = await api.testSmtp(smtpTestTo);
+    setEmailLogs((await api.listEmailLogs()).logs);
     return `測試信已寄出至 ${resp.to}`;
+  });
+  const refreshEmails = submitter('emails', async () => {
+    setEmailLogs((await api.listEmailLogs()).logs);
+    return '寄信紀錄已更新';
+  });
+  const saveRelay = submitter('relay', async () => {
+    const resp = await api.setRelayConfig(relayServers);
+    setRelayServers(resp.servers);
+    setRelayHbbsCommand(resp.hbbs_command);
+    return '中繼伺服器設定已更新';
   });
   const saveOidc = submitter('oidc', async () => {
     await api.setOidcConfig({ ...oidc, oidc_client_secret: oidcSecret });
@@ -214,19 +234,64 @@ export default function Settings() {
           </div>{actions('policy')}</form>
         </Card>
 
-        <Card title="SMTP 寄信" description="用於寄送 Email 登入驗證碼與系統通知。" actions={<StatusBadge tone={smtp.configured ? 'success' : 'warning'}>{smtp.configured ? '已設定' : '未設定'}</StatusBadge>}>
-          {!smtp.configured && <Alert tone="warning">尚未設定 SMTP，Email 登入驗證碼功能無法使用。</Alert>}
+        <Card title="寄信設定" description="用於寄送 Email 登入驗證碼與系統通知。" actions={<StatusBadge tone={smtp.configured ? 'success' : 'warning'}>{smtp.configured ? '已設定' : '未設定'}</StatusBadge>}>
+          {!smtp.configured && <Alert tone="warning">尚未設定寄信，Email 登入驗證碼功能無法使用。</Alert>}
           <form onSubmit={saveSmtp}><div className="stack">
-            <Field label="主機" value={smtp.smtp_host} onChange={(e) => setSmtp({ ...smtp, smtp_host: e.target.value })} placeholder="smtp.example.com" autoComplete="off" mono />
-            <Field label="連接埠" type="number" min={1} max={65535} value={smtp.smtp_port} onChange={(e) => setSmtp({ ...smtp, smtp_port: Number(e.target.value) })} hint="常見為 587（STARTTLS）或 465（SSL）。" />
-            <Field label="帳號" value={smtp.smtp_user} onChange={(e) => setSmtp({ ...smtp, smtp_user: e.target.value })} autoComplete="off" />
-            <Field label="密碼" type="password" value={smtpPass} onChange={(e) => setSmtpPass(e.target.value)} autoComplete="new-password" hint="留空表示不變更現有密碼。" />
-            <Field label="寄件人" type="email" value={smtp.smtp_from} onChange={(e) => setSmtp({ ...smtp, smtp_from: e.target.value })} placeholder="noreply@example.com" mono />
+            <SelectField label="寄送方式" value={smtp.provider} onChange={(e) => setSmtp({ ...smtp, provider: e.target.value })}>
+              <option value="smtp">SMTP</option>
+              <option value="zeabur">Zeabur Email</option>
+            </SelectField>
+            {smtp.provider === 'zeabur' ? (
+              <>
+                <Field label="API Key" type="password" value={zeaburKey} onChange={(e) => setZeaburKey(e.target.value)} placeholder={smtp.has_zeabur_key ? '（已設定，留空不變）' : ''} hint="在 Zeabur Email 管理頁建立 API 金鑰；留空表示不變更現有金鑰。" autoComplete="new-password" mono />
+                <Field label="寄件人" type="email" value={smtp.zeabur_from} onChange={(e) => setSmtp({ ...smtp, zeabur_from: e.target.value })} placeholder="hello@yourdomain.com" hint="需為已在 Zeabur 驗證的網域位址。" mono />
+              </>
+            ) : (
+              <>
+                <Field label="主機" value={smtp.smtp_host} onChange={(e) => setSmtp({ ...smtp, smtp_host: e.target.value })} placeholder="smtp.example.com" autoComplete="off" mono />
+                <Field label="連接埠" type="number" min={1} max={65535} value={smtp.smtp_port} onChange={(e) => setSmtp({ ...smtp, smtp_port: Number(e.target.value) })} hint="常見為 587（STARTTLS）或 465（SSL）。" />
+                <Field label="帳號" value={smtp.smtp_user} onChange={(e) => setSmtp({ ...smtp, smtp_user: e.target.value })} autoComplete="off" />
+                <Field label="密碼" type="password" value={smtpPass} onChange={(e) => setSmtpPass(e.target.value)} autoComplete="new-password" hint="留空表示不變更現有密碼。" />
+                <Field label="寄件人" type="email" value={smtp.smtp_from} onChange={(e) => setSmtp({ ...smtp, smtp_from: e.target.value })} placeholder="noreply@example.com" mono />
+              </>
+            )}
           </div>{actions('smtp')}</form>
         </Card>
 
-        <Card title="SMTP 測試" description="寄一封測試信，確認設定是否正確。">
+        <Card title="寄信測試" description="寄一封測試信，確認設定是否正確。">
           <form onSubmit={testSmtp}><Field label="收件人" type="email" inputMode="email" value={smtpTestTo} onChange={(e) => setSmtpTestTo(e.target.value)} placeholder="test@example.com" hint="留空則寄到上方設定的寄件人位址。" />{actions('smtpTest', '寄出測試信')}</form>
+        </Card>
+
+        <Card title="寄信紀錄" description="最近寄出的信件與狀態；Zeabur 提供者可查詢即時狀態。" actions={<button type="button" className="btn" onClick={refreshEmails} disabled={busy === 'emails'}><Icon name="refresh" size={16} />重新整理</button>}>
+          {emailLogs.length === 0 ? <p className="text-muted text-sm">尚未有寄信紀錄。</p> : <div className="table-wrap"><table className="table"><caption className="sr-only">寄信紀錄</caption><thead><tr><th scope="col">時間</th><th scope="col">收件人</th><th scope="col">主旨</th><th scope="col">提供者</th><th scope="col">狀態</th><th scope="col" className="table__actions">操作</th></tr></thead><tbody>
+            {emailLogs.map((log) => <tr key={log.id}><td className="table__time">{new Date(log.created_at).toLocaleString('zh-TW')}</td><td>{log.recipient}</td><td className="table__truncate" style={{ maxWidth: 200 }}>{log.subject}</td><td>{log.provider === 'zeabur' ? 'Zeabur' : 'SMTP'}</td><td><StatusBadge tone={log.status === 'sent' ? 'success' : 'warning'}>{log.status}</StatusBadge></td><td className="table__actions">{log.provider === 'zeabur' && log.email_id ? <button type="button" className="btn btn--sm" onClick={async () => { setError(''); try { const r = await api.emailLogStatus(log.id); setError(`Zeabur 狀態：${JSON.stringify(r.detail)}`); } catch (err) { setError(err instanceof Error ? err.message : '查詢狀態失敗'); } }}><Icon name="refresh" size={14} />查詢狀態</button> : <span className="text-muted text-sm">—</span>}</td></tr>)}
+          </tbody></table></div>}
+        </Card>
+
+        <Card title="中繼伺服器" description="設定一台或多台中繼伺服器（hbbr），供用戶端設定下載使用。">
+          <form onSubmit={saveRelay}><div className="stack">
+            {relayServers.length === 0 && <Alert tone="warning">尚未設定中繼伺服器，「自訂用戶端設定」下載將無法使用。</Alert>}
+            {relayServers.map((s, i) => (
+              <div className="row" key={i} style={{ alignItems: 'flex-end' }}>
+                <Field label="主機" value={s.host} onChange={(e) => { const next = [...relayServers]; next[i] = { ...s, host: e.target.value }; setRelayServers(next); }} placeholder="relay.example.com" mono />
+                <Field label="連接埠" type="number" min={1} max={65535} value={s.port} onChange={(e) => { const next = [...relayServers]; next[i] = { ...s, port: Number(e.target.value) }; setRelayServers(next); }} hint="預設 21117。" />
+                <Field label="備註" value={s.note} onChange={(e) => { const next = [...relayServers]; next[i] = { ...s, note: e.target.value }; setRelayServers(next); }} placeholder="例如：東京機房" />
+                <button type="button" className="btn btn--danger" onClick={() => setRelayServers(relayServers.filter((_, j) => j !== i))}><Icon name="trash" size={14} />移除</button>
+              </div>
+            ))}
+            <div className="form-actions">
+              <button type="button" className="btn" onClick={() => setRelayServers([...relayServers, { host: '', port: 21117, note: '' }])}><Icon name="plus" size={16} />新增中繼伺服器</button>
+              <SubmitButton loading={busy === 'relay'} loadingText="儲存中…">儲存</SubmitButton>
+              {saved === 'relay' && <span className="badge badge--success"><Icon name="check" size={13} />{savedText}</span>}
+            </div>
+            {relayHbbsCommand && (
+              <div className="field">
+                <span className="field__label">hbbs 啟動參數</span>
+                <div className="secret-block">hbbs -r {relayHbbsCommand}</div>
+                <p className="field__hint">將此參數套用到 hbbs 的啟動指令，用戶端即可使用這些中繼伺服器。多台中繼的地理位置自動選擇需 Pro 版 hbbs。</p>
+              </div>
+            )}
+          </div></form>
         </Card>
 
         <Card title="OIDC（SSO）" description="連接 OpenID Connect 身分供應商（Azure AD / Google / Keycloak 等）。" actions={<StatusBadge tone={oidc.oidc_enabled ? 'success' : 'warning'}>{oidc.oidc_enabled ? '已啟用' : '未啟用'}</StatusBadge>}>

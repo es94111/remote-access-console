@@ -43,6 +43,7 @@ async fn reset_tables(pool: &sqlx::MySqlPool) {
         "group_access",
         "address_book_permissions",
         "email_codes",
+        "email_logs",
         "invites",
         "tfa_backup_codes",
         "audit_logs",
@@ -1637,4 +1638,135 @@ async fn tfa_status_includes_expired_flag() {
         .find(|u| u["name"] == "tfa-expire-user")
         .unwrap();
     assert_eq!(u["tfa_expired"], false);
+}
+
+#[tokio::test]
+async fn relay_config_roundtrip() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+
+    // 初始為空
+    let (s0, empty) = get_json(&app, "/api/admin/settings/relay", Some(&admin)).await;
+    assert_eq!(s0, StatusCode::OK, "{empty}");
+    assert_eq!(empty["servers"].as_array().unwrap().len(), 0);
+    assert_eq!(empty["hbbs_command"], "");
+
+    // 儲存兩台中繼
+    let (s1, saved) = post_json(
+        &app,
+        "/api/admin/settings/relay",
+        Some(&admin),
+        json!({
+            "servers": [
+                { "host": "relay1.example.com", "port": 21117, "note": "東京" },
+                { "host": "relay2.example.com", "port": 21118, "note": "大阪" }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK, "{saved}");
+    assert_eq!(saved["servers"].as_array().unwrap().len(), 2);
+    // 預設埠 21117 省略，非預設埠帶上
+    assert_eq!(
+        saved["hbbs_command"],
+        "relay1.example.com,relay2.example.com:21118"
+    );
+
+    // 回讀
+    let (s2, read) = get_json(&app, "/api/admin/settings/relay", Some(&admin)).await;
+    assert_eq!(s2, StatusCode::OK, "{read}");
+    assert_eq!(read["servers"][0]["host"], "relay1.example.com");
+    assert_eq!(read["servers"][1]["port"], 21118);
+
+    // 主機為空被拒
+    let (s3, bad) = post_json(
+        &app,
+        "/api/admin/settings/relay",
+        Some(&admin),
+        json!({ "servers": [{ "host": "", "port": 21117, "note": "" }] }),
+    )
+    .await;
+    assert_eq!(s3, StatusCode::BAD_REQUEST, "{bad}");
+}
+
+#[tokio::test]
+async fn smtp_provider_zeabur_roundtrip() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+
+    // 預設 smtp provider
+    let (s0, cfg) = get_json(&app, "/api/admin/settings/smtp", Some(&admin)).await;
+    assert_eq!(s0, StatusCode::OK, "{cfg}");
+    assert_eq!(cfg["provider"], "smtp");
+    assert_eq!(cfg["has_zeabur_key"], false);
+
+    // 切換到 zeabur
+    let (s1, _) = post_json(
+        &app,
+        "/api/admin/settings/smtp",
+        Some(&admin),
+        json!({
+            "provider": "zeabur",
+            "smtp_host": "",
+            "smtp_port": 587,
+            "smtp_user": "",
+            "smtp_pass": "",
+            "smtp_from": "",
+            "zeabur_api_key": "zs_test_key",
+            "zeabur_from": "hello@example.com"
+        }),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK);
+
+    let (s2, cfg2) = get_json(&app, "/api/admin/settings/smtp", Some(&admin)).await;
+    assert_eq!(s2, StatusCode::OK, "{cfg2}");
+    assert_eq!(cfg2["provider"], "zeabur");
+    assert_eq!(cfg2["zeabur_from"], "hello@example.com");
+    assert_eq!(cfg2["has_zeabur_key"], true);
+    // 不回傳 key 明文
+    assert!(cfg2.get("zeabur_api_key").is_none());
+}
+
+#[tokio::test]
+async fn email_logs_list_and_status() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+
+    // 初始無紀錄
+    let (s0, logs) = get_json(&app, "/api/admin/settings/emails", Some(&admin)).await;
+    assert_eq!(s0, StatusCode::OK, "{logs}");
+    assert_eq!(logs["logs"].as_array().unwrap().len(), 0);
+
+    // 不存在的紀錄查狀態 → 404
+    let (s1, _) = get_json(&app, "/api/admin/settings/emails/999/status", Some(&admin)).await;
+    assert_eq!(s1, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn tfa_wrong_code_returns_traditional_chinese() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+    let user_guid = create_user(&app, &admin, "tfa-zh-user", "pass1234").await;
+
+    // 產生密鑰
+    let (s0, gen) = post_json(
+        &app,
+        &format!("/api/admin/users/{user_guid}/tfa/generate"),
+        Some(&admin),
+        json!({}),
+    )
+    .await;
+    assert_eq!(s0, StatusCode::OK, "{gen}");
+
+    // 錯誤驗證碼 → 400，訊息為繁體中文
+    let (s1, err) = post_json(
+        &app,
+        &format!("/api/admin/users/{user_guid}/tfa/enable"),
+        Some(&admin),
+        json!({ "code": "000000" }),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::BAD_REQUEST, "{err}");
+    assert_eq!(err["error"], "驗證碼錯誤");
 }

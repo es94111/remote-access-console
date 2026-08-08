@@ -128,10 +128,10 @@ pub async fn login(
             let oidc = crate::routes::admin_oidc::OidcFull::load(&state.pool).await;
             if oidc.is_configured() {
                 return Err(ApiError::bad_request(
-                    "请通过浏览器 SSO 登入流程（/api/oauth/redirect）",
+                    "請透過瀏覽器 SSO 登入流程（/api/oauth/redirect）",
                 ));
             }
-            return Err(ApiError::bad_request("OAuth 登录未启用"));
+            return Err(ApiError::bad_request("OAuth 登入未啟用"));
         }
         "email_code" => {
             // Email 驗證碼登入：body.username 為 email，body.verificationCode 為驗證碼
@@ -200,7 +200,7 @@ pub async fn login(
             }
             // 暴力破解偵測
             detect_brute_force(&state, &body.username).await;
-            return Err(ApiError::bad_request("用户名或密码错误"));
+            return Err(ApiError::bad_request("使用者名稱或密碼錯誤"));
         }
     };
 
@@ -247,7 +247,7 @@ pub async fn login(
         }
         // 暴力破解偵測：記錄失敗登入，若短時間內過多則寫入 alarm 日誌
         detect_brute_force(&state, &body.username).await;
-        return Err(ApiError::bad_request("用户名或密码错误"));
+        return Err(ApiError::bad_request("使用者名稱或密碼錯誤"));
     }
 
     if user.status == 0 {
@@ -308,7 +308,7 @@ pub async fn login(
         let otp_ok = crate::tfa::verify_otp(&user.tfa_secret, &body.tfaCode);
         let backup_ok = verify_backup_code(&state, user.id, &body.tfaCode).await;
         if !otp_ok && !backup_ok {
-            return Err(ApiError::bad_request("验证码错误"));
+            return Err(ApiError::bad_request("驗證碼錯誤"));
         }
     }
 
@@ -346,12 +346,12 @@ pub async fn send_email_code(
 ) -> Result<Json<Value>, ApiError> {
     let email = body["username"].as_str().unwrap_or("").trim().to_string();
     if email.is_empty() {
-        return Err(ApiError::bad_request("email 不能为空"));
+        return Err(ApiError::bad_request("email 不能為空"));
     }
 
     let smtp = crate::smtp::SmtpConfig::load(&state.pool).await;
     if !smtp.is_configured() {
-        return Err(ApiError::bad_request("SMTP 尚未設定，无法发送验证码"));
+        return Err(ApiError::bad_request("SMTP 尚未設定，無法寄送驗證碼"));
     }
 
     // 該 email 必須對應到一個使用者
@@ -390,9 +390,20 @@ pub async fn send_email_code(
     // 寄信
     let subject = "RustDesk 登入驗證碼";
     let body_text = format!("您的登入驗證碼是：{code}\n驗證碼 5 分鐘內有效。");
-    crate::smtp::send_email(&smtp, &email, subject, &body_text)
+    let email_id = crate::smtp::send_email(&smtp, &email, subject, &body_text)
         .await
-        .map_err(|e| ApiError::bad_request(format!("发送失败: {e}")))?;
+        .map_err(|e| ApiError::bad_request(format!("寄送失敗: {e}")))?;
+    // 寫入寄信紀錄
+    let _ = sqlx::query(
+        "INSERT INTO email_logs (email_id, provider, recipient, subject, status)
+         VALUES (?, ?, ?, ?, 'sent')",
+    )
+    .bind(email_id.unwrap_or_default())
+    .bind(&smtp.provider)
+    .bind(&email)
+    .bind(subject)
+    .execute(&state.pool)
+    .await;
 
     Ok(Json(json!({ "sent": true })))
 }
@@ -402,7 +413,7 @@ async fn email_code_login(state: &AppState, body: &LoginRequest) -> Result<Json<
     let email = body.username.trim().to_string();
     let code = body.verificationCode.trim().to_string();
     if email.is_empty() || code.is_empty() {
-        return Err(ApiError::bad_request("email 和验证码不能为空"));
+        return Err(ApiError::bad_request("email 和驗證碼不能為空"));
     }
 
     // 找未用的驗證碼，檢查是否匹配且未過期
@@ -427,7 +438,7 @@ async fn email_code_login(state: &AppState, body: &LoginRequest) -> Result<Json<
         }
     }
     if !matched {
-        return Err(ApiError::bad_request("验证码错误或已过期"));
+        return Err(ApiError::bad_request("驗證碼錯誤或已過期"));
     }
 
     // 依 email 找使用者並登入
@@ -435,7 +446,7 @@ async fn email_code_login(state: &AppState, body: &LoginRequest) -> Result<Json<
         .bind(&email)
         .fetch_optional(&state.pool)
         .await?
-        .ok_or_else(|| ApiError::bad_request("用户不存在"))?;
+        .ok_or_else(|| ApiError::bad_request("使用者不存在"))?;
     if user.status == 0 {
         return Err(ApiError::forbidden("Account disabled"));
     }
@@ -912,10 +923,21 @@ pub async fn client_config(
     user: super::ConsoleUser,
 ) -> Result<axum::response::Response, ApiError> {
     let _ = super::require_perm(&state.pool, user.0.sub, user.0.is_admin, "settings:view").await?;
-    let relay_host = state.cfg.relay_host.clone();
+    // 優先使用後台設定的中繼伺服器清單第一台；無則 fallback RELAY_HOST 環境變數
+    let relay_servers = super::admin_relay::load_relay_servers(&state.pool).await;
+    let relay_host = relay_servers
+        .first()
+        .map(|s| {
+            if s.port == 21117 {
+                s.host.clone()
+            } else {
+                format!("{}:{}", s.host, s.port)
+            }
+        })
+        .unwrap_or_else(|| state.cfg.relay_host.clone());
     if relay_host.is_empty() {
         return Err(ApiError::bad_request(
-            "RELAY_HOST 尚未設定，無法產生用戶端設定",
+            "尚未設定中繼伺服器，無法產生用戶端設定",
         ));
     }
     // RustDesk 用戶端設定格式（對應官方 custom client generator 的 config）
@@ -1543,7 +1565,7 @@ async fn detect_brute_force(state: &AppState, username: &str) {
     // 警報擴充：
     // 1) 連續 30 次以上嘗試登入（同帳號，不限時間窗，累計最近 24 小時）
     // 2) 1 小時內多次嘗試登入（≥ 10 次）
-    let detail_30 = format!("连续30次以上尝试登录: {}", username);
+    let detail_30 = format!("連續 30 次以上嘗試登入: {}", username);
     let count_30: (i64,) = sqlx::query_as(
         "SELECT COUNT(*) FROM audit_logs
          WHERE kind = 'alarm' AND action = 'brute_force_30'
@@ -1562,7 +1584,7 @@ async fn detect_brute_force(state: &AppState, username: &str) {
         .await;
     }
 
-    let detail_1h = format!("1小时内多次尝试登录: {}", username);
+    let detail_1h = format!("1 小時內多次嘗試登入: {}", username);
     let count_1h: (i64,) = sqlx::query_as(
         "SELECT COUNT(*) FROM audit_logs
          WHERE kind = 'alarm' AND action = 'brute_force_1h'

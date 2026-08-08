@@ -8,6 +8,7 @@ pub mod admin_groups;
 pub mod admin_invites;
 pub mod admin_ldap;
 pub mod admin_oidc;
+pub mod admin_relay;
 pub mod admin_roles;
 pub mod admin_settings;
 pub mod admin_strategies;
@@ -48,10 +49,10 @@ pub async fn admin_login(
         .bind(&body.username)
         .fetch_optional(&state.pool)
         .await?
-        .ok_or_else(|| ApiError::bad_request("用户名或密码错误"))?;
+        .ok_or_else(|| ApiError::bad_request("使用者名稱或密碼錯誤"))?;
 
     if !crate::auth::verify_password(&body.password, &user.password_hash) {
-        return Err(ApiError::bad_request("用户名或密码错误"));
+        return Err(ApiError::bad_request("使用者名稱或密碼錯誤"));
     }
     if user.status == 0 {
         return Err(ApiError::forbidden("Account disabled"));
@@ -385,6 +386,20 @@ pub fn build_router(state: AppState) -> axum::Router {
         .route(
             "/api/admin/settings/smtp/test",
             post(admin_settings::test_smtp),
+        )
+        // 寄信紀錄與狀態查詢
+        .route(
+            "/api/admin/settings/emails",
+            get(admin_settings::list_email_logs),
+        )
+        .route(
+            "/api/admin/settings/emails/:id/status",
+            get(admin_settings::email_log_status),
+        )
+        // 中繼伺服器設定
+        .route(
+            "/api/admin/settings/relay",
+            get(admin_relay::get_relay_config).post(admin_relay::set_relay_config),
         )
         // OIDC 設定
         .route(

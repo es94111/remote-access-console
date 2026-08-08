@@ -45,7 +45,7 @@ pub async fn create_invite(
 ) -> Result<Json<Value>, ApiError> {
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "users:invite").await?;
     if body.name.trim().is_empty() {
-        return Err(ApiError::bad_request("name 不能为空"));
+        return Err(ApiError::bad_request("name 不能為空"));
     }
 
     // 解析角色 / 群組 guid → id
@@ -140,7 +140,7 @@ pub async fn revoke_invite(
         .execute(&state.pool)
         .await?;
     if res.rows_affected() == 0 {
-        return Err(ApiError::not_found("邀请不存在或已使用"));
+        return Err(ApiError::not_found("邀請不存在或已使用"));
     }
     super::log_console(
         &state.pool,
@@ -170,7 +170,7 @@ pub async fn register(
     Json(body): Json<RegisterReq>,
 ) -> Result<Json<Value>, ApiError> {
     if body.token.trim().is_empty() || body.name.trim().is_empty() || body.password.is_empty() {
-        return Err(ApiError::bad_request("token/name/password 不能为空"));
+        return Err(ApiError::bad_request("token/name/password 不能為空"));
     }
 
     // 檢查密碼強度（登入策略）
@@ -180,13 +180,13 @@ pub async fn register(
         .bind(&body.token)
         .fetch_optional(&state.pool)
         .await?
-        .ok_or_else(|| ApiError::bad_request("邀请链接无效"))?;
+        .ok_or_else(|| ApiError::bad_request("邀請連結無效"))?;
 
     if invite.used {
-        return Err(ApiError::bad_request("邀请链接已使用"));
+        return Err(ApiError::bad_request("邀請連結已使用"));
     }
     if invite.expires_at < chrono::Utc::now().naive_utc() {
-        return Err(ApiError::bad_request("邀请链接已过期"));
+        return Err(ApiError::bad_request("邀請連結已過期"));
     }
 
     // 檢查名稱是否重複
@@ -195,7 +195,7 @@ pub async fn register(
         .fetch_optional(&state.pool)
         .await?;
     if exists.is_some() {
-        return Err(ApiError::bad_request("用户名已存在"));
+        return Err(ApiError::bad_request("使用者名稱已存在"));
     }
 
     let guid = uuid::Uuid::new_v4().to_string();
@@ -241,10 +241,10 @@ pub async fn validate_password_policy(state: &AppState, password: &str) -> Resul
             .unwrap_or(false);
 
     if password.len() < min_len {
-        return Err(ApiError::bad_request(format!("密码长度至少 {min_len} 位")));
+        return Err(ApiError::bad_request(format!("密碼長度至少 {min_len} 位")));
     }
     if require_special && !password.chars().any(|c| !c.is_alphanumeric()) {
-        return Err(ApiError::bad_request("密码需包含特殊字符"));
+        return Err(ApiError::bad_request("密碼需包含特殊字元"));
     }
     Ok(())
 }

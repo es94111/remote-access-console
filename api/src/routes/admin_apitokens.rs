@@ -59,7 +59,7 @@ pub async fn create_token(
     )
     .await?;
     if body.name.trim().is_empty() {
-        return Err(ApiError::bad_request("name 不能为空"));
+        return Err(ApiError::bad_request("name 不能為空"));
     }
     let guid = uuid::Uuid::new_v4().to_string();
     // 產生隨機明文 token（48 bytes base64url），用 OsRng 避免版本相依

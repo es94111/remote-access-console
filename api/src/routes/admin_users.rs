@@ -187,7 +187,7 @@ pub async fn create_user(
 ) -> Result<Json<Value>, ApiError> {
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "users:create").await?;
     if body.name.is_empty() || body.password.is_empty() {
-        return Err(ApiError::bad_request("name 和 password 不能为空"));
+        return Err(ApiError::bad_request("name 和 password 不能為空"));
     }
     // 密碼強度檢查（登入策略）
     super::admin_invites::validate_password_policy(&state, &body.password).await?;
@@ -200,7 +200,7 @@ pub async fn create_user(
         .fetch_optional(&state.pool)
         .await?;
     if exists.is_some() {
-        return Err(ApiError::bad_request("用户名已存在"));
+        return Err(ApiError::bad_request("使用者名稱已存在"));
     }
 
     sqlx::query(
@@ -237,7 +237,7 @@ pub async fn delete_user(
         .execute(&state.pool)
         .await?;
     if res.rows_affected() == 0 {
-        return Err(ApiError::not_found("用户不存在"));
+        return Err(ApiError::not_found("使用者不存在"));
     }
     super::log_console(
         &state.pool,
@@ -256,7 +256,7 @@ async fn set_user_status(state: &AppState, guid: &str, status: i8) -> Result<(),
         .execute(&state.pool)
         .await?;
     if res.rows_affected() == 0 {
-        return Err(ApiError::not_found("用户不存在"));
+        return Err(ApiError::not_found("使用者不存在"));
     }
     Ok(())
 }
@@ -335,7 +335,7 @@ pub async fn assign_user_group(
             .bind(&body.group_guid)
             .fetch_optional(&state.pool)
             .await?
-            .ok_or_else(|| ApiError::not_found("群组不存在"))?;
+            .ok_or_else(|| ApiError::not_found("群組不存在"))?;
         Some(g.0)
     };
     let res = sqlx::query("UPDATE users SET group_id = ? WHERE guid = ?")
@@ -344,7 +344,7 @@ pub async fn assign_user_group(
         .execute(&state.pool)
         .await?;
     if res.rows_affected() == 0 {
-        return Err(ApiError::not_found("用户不存在"));
+        return Err(ApiError::not_found("使用者不存在"));
     }
     super::log_console(
         &state.pool,
@@ -374,7 +374,7 @@ pub async fn force_logout(
         .execute(&state.pool)
         .await?;
     if res.rows_affected() == 0 {
-        return Err(ApiError::not_found("用户不存在"));
+        return Err(ApiError::not_found("使用者不存在"));
     }
     super::log_console(
         &state.pool,
@@ -423,7 +423,7 @@ pub async fn assign_user_role(
         .execute(&state.pool)
         .await?;
     if res.rows_affected() == 0 {
-        return Err(ApiError::not_found("用户不存在"));
+        return Err(ApiError::not_found("使用者不存在"));
     }
     super::log_console(
         &state.pool,
@@ -461,7 +461,7 @@ pub async fn set_ip_whitelist(
         .execute(&state.pool)
         .await?;
     if res.rows_affected() == 0 {
-        return Err(ApiError::not_found("用户不存在"));
+        return Err(ApiError::not_found("使用者不存在"));
     }
     super::log_console(
         &state.pool,

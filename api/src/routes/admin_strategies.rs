@@ -62,7 +62,7 @@ pub async fn create_strategy(
     )
     .await?;
     if body.name.trim().is_empty() {
-        return Err(ApiError::bad_request("name 不能为空"));
+        return Err(ApiError::bad_request("name 不能為空"));
     }
     // 驗證 settings 是合法 JSON
     let settings = if body.settings.trim().is_empty() {
