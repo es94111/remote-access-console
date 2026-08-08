@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { api, AdminRole, User, UserGroup } from '../api';
+import { api, AdminRole, ControlRole, User, UserGroup } from '../api';
 import Icon from '../components/Icon';
 import Modal from '../components/Modal';
 import ActionMenu, { type MenuAction } from '../components/ActionMenu';
@@ -12,6 +12,9 @@ export default function Users() {
   const [users, setUsers] = useState<User[]>([]);
   const [userGroups, setUserGroups] = useState<UserGroup[]>([]);
   const [roles, setRoles] = useState<AdminRole[]>([]);
+  const [controlRoles, setControlRoles] = useState<ControlRole[]>([]);
+  // 每位使用者的控制角色 guid（userGuid → controlRoleGuid）
+  const [userControlRoles, setUserControlRoles] = useState<Record<string, string>>({});
   const [error, setError] = useState('');
   const [actionError, setActionError] = useState('');
   const [loading, setLoading] = useState(true);
@@ -33,12 +36,26 @@ export default function Users() {
     setLoading(true);
     setError('');
     try {
-      const [resp, groups, roleList] = await Promise.all([
-        api.listUsers(), api.listUserGroups(), api.listRoles(),
+      const [resp, groups, roleList, crList] = await Promise.all([
+        api.listUsers(), api.listUserGroups(), api.listRoles(), api.listControlRoles(),
       ]);
       setUsers(resp.users);
       setUserGroups(groups);
       setRoles(roleList);
+      setControlRoles(crList);
+      // 取每位使用者的控制角色（非管理員才有意義）
+      const crMap: Record<string, string> = {};
+      await Promise.all(
+        resp.users
+          .filter((u) => !u.is_admin)
+          .map(async (u) => {
+            try {
+              const r = await api.getUserControlRole(u.guid);
+              if (r.control_role_guid) crMap[u.guid] = r.control_role_guid;
+            } catch { /* ignore */ }
+          }),
+      );
+      setUserControlRoles(crMap);
     } catch (err) {
       setError(err instanceof Error ? err.message : '無法取得使用者清單');
     } finally {
@@ -195,6 +212,7 @@ export default function Users() {
                   <th scope="col">顯示名稱</th>
                   <th scope="col">Email</th>
                   <th scope="col">管理角色</th>
+                  <th scope="col">控制角色</th>
                   <th scope="col">群組</th>
                   <th scope="col">IP 白名單</th>
                   <th scope="col">狀態</th>
@@ -226,6 +244,18 @@ export default function Users() {
                       >
                         <option value="">無角色</option>
                         {roles.map((r) => <option key={r.guid} value={r.guid}>{r.name}</option>)}
+                      </SelectField>
+                    </td>
+                    <td>
+                      <SelectField
+                        label={`${u.name} 的控制角色`}
+                        compact
+                        value={userControlRoles[u.guid] ?? ''}
+                        disabled={u.is_admin}
+                        onChange={(e) => run(() => api.assignUserControlRole(u.guid, e.target.value), '指派控制角色失敗')}
+                      >
+                        <option value="">Default</option>
+                        {controlRoles.map((r) => <option key={r.guid} value={r.guid}>{r.name}</option>)}
                       </SelectField>
                     </td>
                     <td>

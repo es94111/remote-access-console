@@ -160,11 +160,14 @@ kubectl -n rustdesk create configmap rustdesk-config \
   --from-literal=ADMIN_USER=admin \
   --from-literal=RELAY_SERVER="${PUBLIC_DOMAIN}:21117" \
   --from-literal=CORS_ORIGIN="https://${PUBLIC_DOMAIN}" \
+  --from-literal=OIDC_REDIRECT_URI="https://${PUBLIC_DOMAIN}/api/oauth/callback" \
   --from-literal=TZ=Asia/Taipei \
   --dry-run=client -o yaml | kubectl apply -f -
 
 printf '請安全保存管理員帳密：\nADMIN_USER=admin\nADMIN_PASS=%s\n' "$ADMIN_PASS"
 ```
+
+如需以環境變數提供 LDAP fallback，可另外把 `LDAP_URL`、`LDAP_BIND_DN`、`LDAP_USER_BASE`、`LDAP_USER_FILTER`、`LDAP_DISPLAY_NAME_ATTR` 加入 `rustdesk-config`，並將 `LDAP_BIND_PASSWORD` 加入 `rustdesk-secrets`；若改由管理後台設定則可省略。
 
 若日後忘記管理員初始密碼，可讀取 Secret：
 

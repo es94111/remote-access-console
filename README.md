@@ -42,7 +42,7 @@
 | POST | `/api/ab` | 儲存通訊錄 |
 | POST | `/api/heartbeat` | 設備心跳 |
 | POST | `/api/sysinfo` | 設備系統資訊 |
-| POST | `/api/audit/conn` `/file` | 審計上傳 |
+| POST | `/api/audit/conn` `/file` `/alarm` `/console` | 審計上傳 |
 
 ## 快速開始（Docker）
 
@@ -128,6 +128,13 @@ npm run build # 產出 dist/
 | `ADMIN_PASS` | admin123 | 首次啟動建立的管理員密碼 |
 | `LISTEN_ADDR` | 0.0.0.0:21114 | API 監聽位址 |
 | `CORS_ORIGIN` | * | 允許的 CORS 來源 |
+| `OIDC_REDIRECT_URI` | /api/oauth/callback | OIDC 回呼位址；生產環境請設定為 IdP 已登記的完整 HTTPS URL |
+| `LDAP_URL` | - | LDAP/Active Directory 連線位址（後台未設定時作為 fallback） |
+| `LDAP_BIND_DN` | - | LDAP 搜尋服務帳號 DN（後台未設定時作為 fallback） |
+| `LDAP_BIND_PASSWORD` | - | LDAP 搜尋服務帳號密碼（後台未設定時作為 fallback） |
+| `LDAP_USER_BASE` | - | LDAP 使用者搜尋基準（後台未設定時作為 fallback） |
+| `LDAP_USER_FILTER` | (uid={}) | LDAP 使用者篩選器（後台未設定時作為 fallback） |
+| `LDAP_DISPLAY_NAME_ATTR` | cn | LDAP 顯示名稱屬性（後台未設定時作為 fallback） |
 | `RELAY_HOST` | - | 中繼主機（給 hbbs 用） |
 
 ## 測試
@@ -152,11 +159,11 @@ npm run build # 產出 dist/
 
 非管理員可被指派「管理角色」，依角色權限看到對應的後台頁面與端點。管理員一律全權限。
 
-- 在「管理角色」頁建立角色，權限鍵以逗號分隔（如 `users:list,devices:list`）。
+- 在「管理角色」頁以分類勾選方式建立或編輯角色權限。
 - 在「使用者」頁指派角色給使用者。
 - 非管理員登入後台後，側欄只顯示其有權限的頁面；無權限的 API 呼叫回 `403`。
 
-常用權限鍵：`dashboard:view`、`users:list`、`users:create`、`users:delete`、`users:enable_disable`、`users:update_group`、`users:update_role`、`users:force_logout`、`users:manage_2fa`、`users:edit`、`users:invite`、`devices:list`、`devices:delete`、`devices:enable_disable`、`devices:update_group`、`logs:view`、`ab:list`、`ab:share`、`groups:list`、`groups:create`、`groups:delete`、`groups:update`、`roles:list`、`roles:create`、`roles:update`、`roles:delete`、`settings:view`、`settings:update`。
+常用權限鍵：`dashboard:view`、`users:list`、`users:create`、`users:delete`、`users:enable_disable`、`users:update_group`、`users:update_role`、`users:force_logout`、`users:manage_2fa`、`users:edit`、`users:invite`、`users:assign_control_role`、`devices:list`、`devices:delete`、`devices:enable_disable`、`devices:update_group`、`logs:view`、`audits:export`、`api-tokens:manage`、`ab:list`、`ab:share`、`groups:list`、`groups:create`、`groups:delete`、`groups:update`、`roles:list`、`roles:create`、`roles:update`、`roles:delete`、`strategies:list`、`strategies:create`、`strategies:update`、`strategies:delete`、`control-roles:list`、`control-roles:edit`、`oidc:view`、`oidc:update`、`ldap:view`、`ldap:update`、`settings:view`、`settings:update`。
 
 ### 強制登出
 
@@ -186,6 +193,26 @@ npm run build # 產出 dist/
 
 設定 SMTP 後，用戶端可用 Email 驗證碼登入（不需密碼）。驗證碼 5 分鐘內有效、單次使用。
 
+### OIDC / SSO 與 LDAP / Active Directory
+
+「設定」頁可設定 OIDC 身分供應商與 LDAP/Active Directory。OIDC 提供瀏覽器 SSO 登入；LDAP 會在本機密碼驗證失敗後嘗試企業目錄驗證，首次登入可自動建立使用者。兩者的密鑰與服務帳號密碼都不會回傳到後台介面。
+
+### 策略與控制角色
+
+「策略」頁可建立用戶端設定組合並指派給使用者、設備或設備群組；「控制角色」頁可設定鍵盤、剪貼簿、檔案傳輸等 12 類遠端控制權限並指派給使用者。資料管理與權限介面已完整實作，但實際同步和強制執行需要 Pro 版 hbbs，使用 OSS hbbs 時僅保存管理資料。
+
+### 審計匯出、連線備註與 API Token
+
+審計日誌可依類型匯出 CSV，連線紀錄可直接編輯備註。管理員也可建立一次顯示明文的 API Token，提供外部系統以唯讀方式查詢審計資料；Token 在資料庫中只保存雜湊，可隨時撤銷。
+
+### 通訊錄回收站與部署預設
+
+從管理後台刪除的通訊錄聯絡人會先移到回收站，可還原或永久刪除。部署預設可指定通訊錄名稱、標籤、裝置別名、連線密碼與備註，透過部署端點註冊的新裝置會自動套用。
+
+### 其他安全開關
+
+「設定」頁可限制只有管理員能檢視日誌、停用用戶端取得可存取裝置清單，並控制非管理員是否能跨群組共享通訊錄。
+
 ### 登入策略
 
 「設定」頁可設定密碼最小長度、是否需特殊字元、以及 5 分鐘內最大失敗登入次數（超過則暫時鎖定）。
@@ -200,5 +227,7 @@ npm run build # 產出 dist/
 
 - **連線中斷**：官方需 Pro 版 hbbs 接受主控台的斷線指令，OSS hbbs 無此通道。
 - **rendezvous 層存取控制**：官方在 hbbs 層查庫強制存取控制；本專案只能在 API 登入層做，實際打洞/中繼仍由 OSS hbbs 放行。
+- **策略與控制角色執行**：後台 CRUD、指派與資料儲存已完成，但用戶端同步及真正的遠端權限強制需要 Pro 版 hbbs。
+- **多 Relay 與自訂用戶端建置**：需要額外的 hbbs/hbbr 排程、建置服務或官方 Pro 元件，本專案目前未提供。
 
-其餘未實作的功能（Strategy、Control Role、LDAP/OIDC、Relay 多伺服器、自訂用戶端建置）為後續可補齊項目。
+OIDC、LDAP、審計 CSV/API Token、連線備註、通訊錄回收站與部署預設由 API 層處理，可在本專案架構內完整生效。

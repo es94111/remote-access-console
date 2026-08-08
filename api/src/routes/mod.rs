@@ -1,11 +1,16 @@
 pub mod admin_ab;
+pub mod admin_apitokens;
 pub mod admin_audits;
+pub mod admin_control_roles;
 pub mod admin_dashboard;
 pub mod admin_devices;
 pub mod admin_groups;
 pub mod admin_invites;
+pub mod admin_ldap;
+pub mod admin_oidc;
 pub mod admin_roles;
 pub mod admin_settings;
+pub mod admin_strategies;
 pub mod admin_tfa;
 pub mod admin_users;
 pub mod client;
@@ -87,7 +92,7 @@ impl AppState {
 /// 組裝完整路由（含管理員登入）。
 /// 注意：全部路徑集中在單一 Router 註冊，避免 merge 多個含 wildcard 參數的 router 造成遮蔽。
 pub fn build_router(state: AppState) -> axum::Router {
-    use axum::routing::{delete, get, post};
+    use axum::routing::{delete, get, post, put};
     axum::Router::new()
         // 管理員登入
         .route("/api/admin/login", post(admin_login))
@@ -95,6 +100,9 @@ pub fn build_router(state: AppState) -> axum::Router {
         .route("/api/login-options", get(client::login_options))
         .route("/api/login", post(client::login))
         .route("/api/login/email-code", post(client::send_email_code))
+        // OIDC 登入流程
+        .route("/api/oauth/redirect", get(client::oauth_redirect))
+        .route("/api/oauth/callback", get(client::oauth_callback))
         .route("/api/logout", post(client::logout))
         .route("/api/currentUser", post(client::current_user))
         .route("/api/ab/get", post(client::ab_get))
@@ -115,6 +123,7 @@ pub fn build_router(state: AppState) -> axum::Router {
         .route("/api/audit/conn", post(client::audit_conn))
         .route("/api/audit/file", post(client::audit_file))
         .route("/api/audit/alarm", post(client::audit_alarm))
+        .route("/api/audit/console", post(client::audit_console))
         // 管理端點
         .route(
             "/api/users",
@@ -154,6 +163,21 @@ pub fn build_router(state: AppState) -> axum::Router {
         .route("/api/audits/file", get(admin_audits::list_file))
         .route("/api/audits/alarm", get(admin_audits::list_alarm))
         .route("/api/audits/console", get(admin_audits::list_console))
+        // 稽核 CSV 匯出
+        .route("/api/audits/export/:kind", get(admin_audits::export_csv))
+        // 連線備註編輯
+        .route("/api/audits/:id/note", post(admin_audits::set_note))
+        // API Token 管理
+        .route(
+            "/api/admin/api-tokens",
+            get(admin_apitokens::list_tokens).post(admin_apitokens::create_token),
+        )
+        .route(
+            "/api/admin/api-tokens/:guid",
+            delete(admin_apitokens::delete_token),
+        )
+        // 以 API token 程式化查詢稽核日誌（不需 Bearer）
+        .route("/api/audits/query", get(admin_apitokens::query_by_token))
         .route("/api/ab/settings", post(admin_ab::settings))
         .route(
             "/api/ab/personal",
@@ -196,6 +220,9 @@ pub fn build_router(state: AppState) -> axum::Router {
             post(admin_ab::update_peer).put(admin_ab::update_peer),
         )
         .route("/api/ab/peer/:guid", delete(admin_ab::delete_peer))
+        .route("/api/ab/:guid/trash", get(admin_ab::list_trash))
+        .route("/api/ab/:guid/restore", post(admin_ab::restore_peer))
+        .route("/api/ab/:guid/trash/:peer_id", delete(admin_ab::purge_peer))
         // 儀表板統計
         .route("/api/admin/dashboard/stats", get(admin_dashboard::stats))
         // 使用者邀請
@@ -215,6 +242,11 @@ pub fn build_router(state: AppState) -> axum::Router {
         )
         .route("/api/admin/roles/:guid", delete(admin_roles::delete_role))
         .route("/api/admin/roles/:guid", post(admin_roles::update_role))
+        // 可用權限鍵目錄（供前端勾選 UI）
+        .route(
+            "/api/admin/permissions/catalog",
+            get(admin_roles::permissions_catalog),
+        )
         // 群組與跨群組存取
         .route(
             "/api/admin/groups/users",
@@ -238,10 +270,64 @@ pub fn build_router(state: AppState) -> axum::Router {
                 .post(admin_groups::add_access)
                 .delete(admin_groups::remove_access),
         )
+        // 策略
+        .route(
+            "/api/admin/strategies",
+            get(admin_strategies::list_strategies).post(admin_strategies::create_strategy),
+        )
+        .route(
+            "/api/admin/strategies/catalog",
+            get(admin_strategies::catalog),
+        )
+        .route(
+            "/api/admin/strategies/:guid",
+            put(admin_strategies::update_strategy),
+        )
+        .route(
+            "/api/admin/strategies/:guid",
+            delete(admin_strategies::delete_strategy),
+        )
+        .route(
+            "/api/admin/strategies/:guid/assign",
+            post(admin_strategies::assign_strategy).delete(admin_strategies::unassign_strategy),
+        )
+        .route(
+            "/api/admin/strategies/:guid/assignments",
+            get(admin_strategies::list_assignments),
+        )
+        // 控制角色
+        .route(
+            "/api/admin/control-roles",
+            get(admin_control_roles::list_control_roles)
+                .post(admin_control_roles::create_control_role),
+        )
+        .route(
+            "/api/admin/control-roles/catalog",
+            get(admin_control_roles::catalog),
+        )
+        .route(
+            "/api/admin/control-roles/:guid",
+            put(admin_control_roles::update_control_role)
+                .delete(admin_control_roles::delete_control_role),
+        )
+        .route(
+            "/api/admin/users/:guid/control-role",
+            get(admin_control_roles::get_user_control_role)
+                .post(admin_control_roles::assign_user_control_role),
+        )
         // 全域設定（審計輪替）
         .route(
             "/api/admin/settings/audit-retention",
             get(admin_settings::get_audit_retention).post(admin_settings::set_audit_retention),
+        )
+        // 其他開關
+        .route(
+            "/api/admin/settings/other",
+            get(admin_settings::get_other_switches).post(admin_settings::set_other_switches),
+        )
+        .route(
+            "/api/admin/settings/deployment-preset",
+            get(admin_settings::get_deployment_preset).post(admin_settings::set_deployment_preset),
         )
         // 2FA 管理
         .route("/api/admin/users/:guid/tfa", get(admin_tfa::status))
@@ -277,6 +363,18 @@ pub fn build_router(state: AppState) -> axum::Router {
             "/api/admin/settings/smtp/test",
             post(admin_settings::test_smtp),
         )
+        // OIDC 設定
+        .route(
+            "/api/admin/settings/oidc",
+            get(admin_oidc::get_oidc_config).post(admin_oidc::set_oidc_config),
+        )
+        .route("/api/admin/settings/oidc/test", post(admin_oidc::test_oidc))
+        // LDAP 設定
+        .route(
+            "/api/admin/settings/ldap",
+            get(admin_ldap::get_ldap_config).post(admin_ldap::set_ldap_config),
+        )
+        .route("/api/admin/settings/ldap/test", post(admin_ldap::test_ldap))
         .with_state(state)
 }
 

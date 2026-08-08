@@ -14,6 +14,8 @@ import AuditsPage from './pages/Audits';
 import AddressBooksPage from './pages/AddressBooks';
 import RolesPage from './pages/Roles';
 import GroupsPage from './pages/Groups';
+import StrategiesPage from './pages/Strategies';
+import ControlRolesPage from './pages/ControlRoles';
 import SettingsPage from './pages/Settings';
 import InvitesPage from './pages/Invites';
 
@@ -27,6 +29,8 @@ const NAV: NavItem[] = [
   { to: '/addressbooks', label: '通訊錄', icon: 'book', perm: 'ab:list' },
   { to: '/groups', label: '群組', icon: 'layers', perm: 'groups:list' },
   { to: '/roles', label: '管理角色', icon: 'shield', perm: 'roles:list' },
+  { to: '/strategies', label: '策略', icon: 'layers', perm: 'strategies:list' },
+  { to: '/control-roles', label: '控制角色', icon: 'shield', perm: 'control-roles:list' },
   { to: '/invites', label: '邀請', icon: 'mail', perm: 'users:invite' },
   { to: '/settings', label: '設定', icon: 'settings', perm: 'settings:view' },
 ];
@@ -124,6 +128,8 @@ function Layout() {
             <Route path="/addressbooks" element={<AddressBooksPage />} />
             <Route path="/groups" element={<GroupsPage />} />
             <Route path="/roles" element={<RolesPage />} />
+            <Route path="/strategies" element={<StrategiesPage />} />
+            <Route path="/control-roles" element={<ControlRolesPage />} />
             <Route path="/invites" element={<InvitesPage />} />
             <Route path="/settings" element={<SettingsPage />} />
           </Routes>

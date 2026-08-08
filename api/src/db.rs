@@ -246,6 +246,27 @@ async fn run_migrations(pool: &MySqlPool) -> anyhow::Result<()> {
     )
     .await?;
 
+    // 連線備註欄（主控端可加備註，有權限者可編輯）
+    ensure_column(pool, "audit_logs", "note", "ADD COLUMN note TEXT").await?;
+
+    // API token：程式化查詢稽核日誌用
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS api_tokens (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            guid VARCHAR(36) NOT NULL UNIQUE,
+            name VARCHAR(128) NOT NULL,
+            token_hash VARCHAR(255) NOT NULL,
+            created_by INT,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            last_used_at DATETIME,
+            INDEX idx_api_tokens (guid)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
     // 全域設定表（key/value）：審計輪替天數等
     sqlx::query(
         r#"
@@ -314,6 +335,114 @@ async fn run_migrations(pool: &MySqlPool) -> anyhow::Result<()> {
     )
     .execute(pool)
     .await?;
+
+    // 策略：批次同步用戶端設定到使用者/設備/群組
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS strategies (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            guid VARCHAR(36) NOT NULL UNIQUE,
+            name VARCHAR(128) NOT NULL,
+            enabled BOOLEAN NOT NULL DEFAULT TRUE,
+            settings TEXT NOT NULL COMMENT 'JSON：用戶端設定鍵值',
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    // 策略指派關係：每台設備/使用者/群組同時只受一個策略管理（UNIQUE）
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS user_strategies (
+            user_id INT PRIMARY KEY,
+            strategy_id INT NOT NULL,
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+            FOREIGN KEY (strategy_id) REFERENCES strategies(id) ON DELETE CASCADE
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS device_strategies (
+            device_guid VARCHAR(64) PRIMARY KEY,
+            strategy_id INT NOT NULL,
+            FOREIGN KEY (device_guid) REFERENCES devices(guid) ON DELETE CASCADE,
+            FOREIGN KEY (strategy_id) REFERENCES strategies(id) ON DELETE CASCADE
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS device_group_strategies (
+            device_group_id INT PRIMARY KEY,
+            strategy_id INT NOT NULL,
+            FOREIGN KEY (device_group_id) REFERENCES device_groups(id) ON DELETE CASCADE,
+            FOREIGN KEY (strategy_id) REFERENCES strategies(id) ON DELETE CASCADE
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    // 控制角色：決定連線階段權限（鍵盤/剪貼簿/檔案…）× 3 態
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS control_roles (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            guid VARCHAR(36) NOT NULL UNIQUE,
+            name VARCHAR(128) NOT NULL UNIQUE,
+            perms TEXT NOT NULL COMMENT 'JSON：12 權限 × 3 態',
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    // 每人一個控制角色
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS user_control_roles (
+            user_id INT PRIMARY KEY,
+            control_role_id INT NOT NULL,
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+            FOREIGN KEY (control_role_id) REFERENCES control_roles(id) ON DELETE CASCADE
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    // 內建「Default」控制角色（所有權限 = 用戶端設定）
+    let default_exists: (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM control_roles WHERE name = 'Default'")
+            .fetch_one(pool)
+            .await?;
+    if default_exists.0 == 0 {
+        let guid = uuid::Uuid::new_v4().to_string();
+        // 預設：每個權限都是 "default"（用戶端設定）
+        let default_perms = serde_json::json!({
+            "keyboard": "default", "mouse": "default", "printer": "default",
+            "clipboard": "default", "file_transfer": "default", "audio": "default",
+            "camera": "default", "terminal": "default", "tcp_tunnel": "default",
+            "remote_restart": "default", "record_session": "default",
+            "block_user_input": "default", "remote_config_modification": "default"
+        })
+        .to_string();
+        sqlx::query("INSERT INTO control_roles (guid, name, perms) VALUES (?, 'Default', ?)")
+            .bind(&guid)
+            .bind(&default_perms)
+            .execute(pool)
+            .await?;
+    }
 
     Ok(())
 }

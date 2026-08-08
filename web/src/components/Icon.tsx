@@ -8,7 +8,7 @@ export type IconName =
   | 'mail' | 'settings' | 'logout' | 'menu' | 'close' | 'sun' | 'moon'
   | 'system' | 'alert' | 'check' | 'info' | 'copy' | 'more' | 'inbox'
   | 'plus' | 'trash' | 'key' | 'power' | 'refresh' | 'link' | 'activity'
-  | 'wifi' | 'send' | 'lock';
+  | 'wifi' | 'send' | 'lock' | 'download';
 
 const PATHS: Record<IconName, string> = {
   gauge: 'M12 14l4-4M3.34 19a10 10 0 1 1 17.32 0',
@@ -42,6 +42,7 @@ const PATHS: Record<IconName, string> = {
   wifi: 'M5 13a10 10 0 0 1 14 0M8.5 16.5a5 5 0 0 1 7 0M2 8.82a15 15 0 0 1 20 0M12 20h.01',
   send: 'M22 2 11 13M22 2l-7 20-4-9-9-4z',
   lock: 'M5 11h14a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2zM7 11V7a5 5 0 0 1 10 0v4',
+  download: 'M12 3v12M7 10l5 5 5-5M5 21h14',
 };
 
 interface IconProps {

@@ -1,6 +1,6 @@
 [package]
 name = "rustdesk-api"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 
 [[bin]]
@@ -27,6 +27,12 @@ totp-rs = { version = "5", features = ["otpauth", "gen_secret"] }
 data-encoding = "2"
 ipnet = "2"
 lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "builder", "tokio1", "rustls-tls", "tokio1-rustls-tls", "pool"] }
+# OIDC：用 reqwest 向 IdP 換 token / 取 userinfo
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "rustls-tls-native-roots"] }
+# LDAP / Active Directory 驗證（ldap3 預設即 async，無需 async feature）
+ldap3 = { version = "0.11", default-features = false, features = ["tls-rustls"] }
+# base64url（OIDC state/PKCE 用）
+base64 = "0.22"
 
 [dev-dependencies]
 tower = { version = "0.4", features = ["util"] }

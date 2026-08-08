@@ -256,6 +256,16 @@ pub async fn share(
     if !matches!(perm.as_str(), "read" | "write" | "control") {
         return Err(ApiError::bad_request("perm 必须是 read/write/control"));
     }
+    // 非管理員把通訊錄共享到「使用者群組」時，需檢查全域開關。
+    if !user.0.is_admin && share_type == "group" {
+        let allow = super::admin_settings::get_setting(&state.pool, "allow_share_ab_cross_group")
+            .await
+            .and_then(|s| s.parse::<bool>().ok())
+            .unwrap_or(true);
+        if !allow {
+            return Err(ApiError::forbidden("管理員未允許將通訊錄共享給其他群組"));
+        }
+    }
     let (ab_id,): (i64,) = sqlx::query_as("SELECT id FROM address_books WHERE guid = ?")
         .bind(&guid)
         .fetch_optional(&state.pool)
@@ -387,6 +397,9 @@ fn parse_ab_data(data: &str) -> Value {
     }
     if !blob["peers"].is_array() {
         blob["peers"] = json!([]);
+    }
+    if !blob["trash"].is_array() {
+        blob["trash"] = json!([]);
     }
 
     let mut colors = match &blob["tag_colors"] {
@@ -814,15 +827,104 @@ pub async fn delete_peer(
         return Err(ApiError::bad_request("id 不能为空"));
     }
     let (ab_id, mut blob) = load_authorized_blob(&state, &guid, &auth, true).await?;
+    let mut deleted = Vec::new();
     if let Some(peers) = blob["peers"].as_array_mut() {
-        peers.retain(|peer| {
-            !peer["id"]
+        let mut kept = Vec::with_capacity(peers.len());
+        for peer in std::mem::take(peers) {
+            if peer["id"]
                 .as_str()
                 .is_some_and(|id| ids.iter().any(|value| value == id))
-        });
+            {
+                deleted.push(peer);
+            } else {
+                kept.push(peer);
+            }
+        }
+        *peers = kept;
     }
+    if deleted.is_empty() {
+        return Err(ApiError::not_found("联系人不存在"));
+    }
+    blob["trash"]
+        .as_array_mut()
+        .expect("normalized trash")
+        .extend(deleted);
     save_ab_blob(&state, ab_id, &blob).await?;
     Ok(StatusCode::OK)
+}
+
+#[derive(Deserialize)]
+pub struct RestorePeerReq {
+    pub peer_id: String,
+}
+
+/// 列出通訊錄回收站；僅有寫入權限者可存取。
+pub async fn list_trash(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(guid): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let (_, blob) = load_authorized_blob(&state, &guid, &auth, true).await?;
+    let peers: Vec<Value> = blob["trash"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|mut peer| {
+            peer["peer_id"] = peer["id"].clone();
+            peer
+        })
+        .collect();
+    Ok(Json(json!({ "peers": peers })))
+}
+
+/// 將回收站中的聯絡人還原至通訊錄。
+pub async fn restore_peer(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(guid): Path<String>,
+    Json(body): Json<RestorePeerReq>,
+) -> Result<StatusCode, ApiError> {
+    let peer_id = body.peer_id.trim();
+    if peer_id.is_empty() {
+        return Err(ApiError::bad_request("id 不能为空"));
+    }
+    let (ab_id, mut blob) = load_authorized_blob(&state, &guid, &auth, true).await?;
+    if blob["peers"]
+        .as_array()
+        .is_some_and(|peers| peers.iter().any(|peer| peer["id"] == peer_id))
+    {
+        return Err(ApiError::bad_request("联系人已存在"));
+    }
+    let trash = blob["trash"].as_array_mut().expect("normalized trash");
+    let index = trash
+        .iter()
+        .position(|peer| peer["id"] == peer_id)
+        .ok_or_else(|| ApiError::not_found("回收站联系人不存在"))?;
+    let peer = trash.remove(index);
+    blob["peers"]
+        .as_array_mut()
+        .expect("normalized peers")
+        .push(peer);
+    save_ab_blob(&state, ab_id, &blob).await?;
+    Ok(StatusCode::OK)
+}
+
+/// 永久刪除回收站中的聯絡人。
+pub async fn purge_peer(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((guid, peer_id)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    let (ab_id, mut blob) = load_authorized_blob(&state, &guid, &auth, true).await?;
+    let trash = blob["trash"].as_array_mut().expect("normalized trash");
+    let before = trash.len();
+    trash.retain(|peer| peer["id"] != peer_id);
+    if trash.len() == before {
+        return Err(ApiError::not_found("回收站联系人不存在"));
+    }
+    save_ab_blob(&state, ab_id, &blob).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 fn set_if_some(peer: &mut Value, key: &str, value: Option<String>) {

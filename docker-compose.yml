@@ -62,6 +62,13 @@ services:
       SMTP_USER: ${SMTP_USER:-}
       SMTP_PASS: ${SMTP_PASS:-}
       SMTP_FROM: ${SMTP_FROM:-}
+      OIDC_REDIRECT_URI: ${OIDC_REDIRECT_URI:-/api/oauth/callback}
+      LDAP_URL: ${LDAP_URL:-}
+      LDAP_BIND_DN: ${LDAP_BIND_DN:-}
+      LDAP_BIND_PASSWORD: ${LDAP_BIND_PASSWORD:-}
+      LDAP_USER_BASE: ${LDAP_USER_BASE:-}
+      LDAP_USER_FILTER: ${LDAP_USER_FILTER:-(uid={})}
+      LDAP_DISPLAY_NAME_ATTR: ${LDAP_DISPLAY_NAME_ATTR:-cn}
     ports:
       - "21114:21114"
     networks:

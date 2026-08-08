@@ -1,5 +1,6 @@
 //! 管理端點 — 管理角色（Admin Roles）權限委派。
 //! 讓非管理員也能獲得部分主控台權限。權限鍵以逗號分隔存於 perms 欄位。
+//! `perm_catalog()` 提供前端勾選 UI 用的可用權限清單。
 
 use axum::extract::{Path, State};
 use axum::Json;
@@ -9,6 +10,277 @@ use serde_json::{json, Value};
 use super::{require_perm, AppState, ConsoleUser};
 use crate::error::ApiError;
 use crate::models::AdminRole;
+
+/// 可用權限鍵的常數目錄，供前端勾選 UI 渲染。
+/// 新增頁面時在此加群組；後端 `require_perm` 仍以字串比對，不依賴此清單。
+fn perm_catalog() -> Vec<PermGroup> {
+    vec![
+        PermGroup {
+            key: "dashboard",
+            label: "總覽",
+            perms: vec![Perm {
+                key: "dashboard:view",
+                label: "檢視儀表板",
+            }],
+        },
+        PermGroup {
+            key: "users",
+            label: "使用者",
+            perms: vec![
+                Perm {
+                    key: "users:list",
+                    label: "列表",
+                },
+                Perm {
+                    key: "users:create",
+                    label: "新增",
+                },
+                Perm {
+                    key: "users:delete",
+                    label: "刪除",
+                },
+                Perm {
+                    key: "users:enable_disable",
+                    label: "啟用/停用",
+                },
+                Perm {
+                    key: "users:edit",
+                    label: "編輯基本資料",
+                },
+                Perm {
+                    key: "users:update_group",
+                    label: "指派群組",
+                },
+                Perm {
+                    key: "users:update_role",
+                    label: "指派管理角色",
+                },
+                Perm {
+                    key: "users:force_logout",
+                    label: "強制登出",
+                },
+                Perm {
+                    key: "users:manage_2fa",
+                    label: "管理 2FA",
+                },
+                Perm {
+                    key: "users:invite",
+                    label: "邀請",
+                },
+                Perm {
+                    key: "users:assign_control_role",
+                    label: "指派控制角色",
+                },
+            ],
+        },
+        PermGroup {
+            key: "devices",
+            label: "設備",
+            perms: vec![
+                Perm {
+                    key: "devices:list",
+                    label: "列表",
+                },
+                Perm {
+                    key: "devices:delete",
+                    label: "刪除",
+                },
+                Perm {
+                    key: "devices:enable_disable",
+                    label: "啟用/停用",
+                },
+                Perm {
+                    key: "devices:update_group",
+                    label: "指派群組",
+                },
+                Perm {
+                    key: "devices:update_strategy",
+                    label: "指派策略",
+                },
+            ],
+        },
+        PermGroup {
+            key: "groups",
+            label: "群組",
+            perms: vec![
+                Perm {
+                    key: "groups:list",
+                    label: "列表",
+                },
+                Perm {
+                    key: "groups:create",
+                    label: "新增",
+                },
+                Perm {
+                    key: "groups:delete",
+                    label: "刪除",
+                },
+                Perm {
+                    key: "groups:update",
+                    label: "編輯/跨群組存取",
+                },
+            ],
+        },
+        PermGroup {
+            key: "roles",
+            label: "管理角色",
+            perms: vec![
+                Perm {
+                    key: "roles:list",
+                    label: "列表",
+                },
+                Perm {
+                    key: "roles:create",
+                    label: "新增",
+                },
+                Perm {
+                    key: "roles:update",
+                    label: "編輯",
+                },
+                Perm {
+                    key: "roles:delete",
+                    label: "刪除",
+                },
+            ],
+        },
+        PermGroup {
+            key: "strategies",
+            label: "策略",
+            perms: vec![
+                Perm {
+                    key: "strategies:list",
+                    label: "列表",
+                },
+                Perm {
+                    key: "strategies:create",
+                    label: "新增",
+                },
+                Perm {
+                    key: "strategies:update",
+                    label: "編輯/指派",
+                },
+                Perm {
+                    key: "strategies:delete",
+                    label: "刪除",
+                },
+            ],
+        },
+        PermGroup {
+            key: "control-roles",
+            label: "控制角色",
+            perms: vec![
+                Perm {
+                    key: "control-roles:list",
+                    label: "列表",
+                },
+                Perm {
+                    key: "control-roles:edit",
+                    label: "新增/編輯/指派",
+                },
+            ],
+        },
+        PermGroup {
+            key: "ab",
+            label: "通訊錄",
+            perms: vec![
+                Perm {
+                    key: "ab:list",
+                    label: "列表",
+                },
+                Perm {
+                    key: "ab:share",
+                    label: "共享/權限",
+                },
+            ],
+        },
+        PermGroup {
+            key: "logs",
+            label: "稽核日誌",
+            perms: vec![
+                Perm {
+                    key: "logs:view",
+                    label: "檢視",
+                },
+                Perm {
+                    key: "audits:export",
+                    label: "匯出 CSV",
+                },
+            ],
+        },
+        PermGroup {
+            key: "api-tokens",
+            label: "API Token",
+            perms: vec![Perm {
+                key: "api-tokens:manage",
+                label: "管理 API Token",
+            }],
+        },
+        PermGroup {
+            key: "oidc",
+            label: "OIDC",
+            perms: vec![
+                Perm {
+                    key: "oidc:view",
+                    label: "檢視設定",
+                },
+                Perm {
+                    key: "oidc:update",
+                    label: "修改設定",
+                },
+            ],
+        },
+        PermGroup {
+            key: "ldap",
+            label: "LDAP",
+            perms: vec![
+                Perm {
+                    key: "ldap:view",
+                    label: "檢視設定",
+                },
+                Perm {
+                    key: "ldap:update",
+                    label: "修改設定",
+                },
+            ],
+        },
+        PermGroup {
+            key: "settings",
+            label: "設定",
+            perms: vec![
+                Perm {
+                    key: "settings:view",
+                    label: "檢視",
+                },
+                Perm {
+                    key: "settings:update",
+                    label: "修改",
+                },
+            ],
+        },
+    ]
+}
+
+#[derive(Serialize)]
+struct Perm {
+    key: &'static str,
+    label: &'static str,
+}
+
+#[derive(Serialize)]
+struct PermGroup {
+    key: &'static str,
+    label: &'static str,
+    perms: Vec<Perm>,
+}
+
+/// 回傳可用權限鍵的目錄，供前端勾選 UI 渲染。
+pub async fn permissions_catalog(
+    State(state): State<AppState>,
+    user: ConsoleUser,
+) -> Result<Json<Value>, ApiError> {
+    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "roles:list").await?;
+    Ok(Json(json!({ "groups": perm_catalog() })))
+}
 
 #[derive(Deserialize)]
 pub struct CreateRoleReq {

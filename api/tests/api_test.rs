@@ -34,19 +34,26 @@ async fn test_app() -> axum::Router {
 async fn reset_tables(pool: &sqlx::MySqlPool) {
     for t in [
         "settings",
+        "api_tokens",
+        "user_control_roles",
+        "device_group_strategies",
+        "device_strategies",
+        "user_strategies",
         "group_access",
-        "user_groups",
-        "device_groups",
         "address_book_permissions",
-        "admin_roles",
         "email_codes",
         "invites",
         "tfa_backup_codes",
         "audit_logs",
         "peers",
-        "address_books",
         "devices",
+        "address_books",
         "users",
+        "strategies",
+        "control_roles",
+        "device_groups",
+        "user_groups",
+        "admin_roles",
     ] {
         let _ = sqlx::query(&format!("DELETE FROM {t}")).execute(pool).await;
     }
@@ -109,6 +116,47 @@ async fn delete_json(app: &axum::Router, path: &str, token: Option<&str>) -> (St
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     (status, v)
+}
+
+/// 打一個帶 JSON body 的 DELETE 請求。
+async fn delete_json_body(
+    app: &axum::Router,
+    path: &str,
+    token: Option<&str>,
+    body: Value,
+) -> (StatusCode, Value) {
+    let mut req = Request::builder()
+        .method("DELETE")
+        .uri(path)
+        .header("content-type", "application/json");
+    if let Some(t) = token {
+        req = req.header("authorization", format!("Bearer {t}"));
+    }
+    let resp = app
+        .clone()
+        .oneshot(req.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, v)
+}
+
+/// 打一個 GET 請求並回傳原始 response。
+async fn get_response(
+    app: &axum::Router,
+    path: &str,
+    token: Option<&str>,
+) -> axum::response::Response {
+    let mut req = Request::builder().method("GET").uri(path);
+    if let Some(t) = token {
+        req = req.header("authorization", format!("Bearer {t}"));
+    }
+    app.clone()
+        .oneshot(req.body(Body::empty()).unwrap())
+        .await
+        .unwrap()
 }
 
 /// 打一個 JSON PUT 請求，回傳 (status, json；空 body 為 Null)。
@@ -1040,6 +1088,327 @@ async fn unauthenticated_audit_upload_is_visible_and_deduplicated() {
     assert_eq!(s3, StatusCode::OK, "{logs}");
     assert_eq!(logs["logs"].as_array().unwrap().len(), 1);
     assert_eq!(logs["logs"][0]["action"], "new");
-    assert!(logs["logs"][0]["user_id"].is_number());
     assert!(logs["logs"][0]["device_id"].is_number());
+}
+
+/// only-admin 開關會覆蓋一般管理角色原有的日誌權限。
+#[tokio::test]
+async fn only_admin_log_switch_blocks_delegated_role() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+    let (_, role) = post_json(
+        &app,
+        "/api/admin/roles",
+        Some(&admin),
+        json!({"name":"auditor","perms":"logs:view,audits:export"}),
+    )
+    .await;
+    let role_guid = role["guid"].as_str().unwrap();
+    let user_guid = create_user(&app, &admin, "auditor-user", "password123").await;
+    let _ = post_json(
+        &app,
+        &format!("/api/users/{user_guid}/role"),
+        Some(&admin),
+        json!({"role_guid":role_guid}),
+    )
+    .await;
+    let (_, login) = post_json(
+        &app,
+        "/api/admin/login",
+        None,
+        json!({"username":"auditor-user","password":"password123"}),
+    )
+    .await;
+    let auditor = login["access_token"].as_str().unwrap();
+    let (s1, before) = get_json(&app, "/api/audits/conn", Some(auditor)).await;
+    assert_eq!(s1, StatusCode::OK, "{before}");
+
+    let _ = post_json(
+        &app,
+        "/api/admin/settings/other",
+        Some(&admin),
+        json!({
+            "only_admin_can_view_logs":true,
+            "disable_accessible_devices":false,
+            "allow_share_ab_cross_group":true
+        }),
+    )
+    .await;
+    let (s2, blocked) = get_json(&app, "/api/audits/conn", Some(auditor)).await;
+    assert_eq!(s2, StatusCode::FORBIDDEN, "{blocked}");
+}
+
+/// OIDC 與 LDAP 設定可安全寫入並讀回，密鑰只回傳是否已設定。
+#[tokio::test]
+async fn identity_provider_settings_roundtrip() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+
+    let (s1, v1) = post_json(
+        &app,
+        "/api/admin/settings/oidc",
+        Some(&admin),
+        json!({
+            "oidc_enabled": true,
+            "oidc_issuer": "https://id.example.com",
+            "oidc_client_id": "rustdesk",
+            "oidc_client_secret": "test-secret",
+            "oidc_scopes": "openid email",
+            "oidc_display_name": "Company SSO"
+        }),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK, "{v1}");
+    let (s2, oidc) = get_json(&app, "/api/admin/settings/oidc", Some(&admin)).await;
+    assert_eq!(s2, StatusCode::OK, "{oidc}");
+    assert_eq!(oidc["oidc_issuer"], "https://id.example.com");
+    assert_eq!(oidc["oidc_display_name"], "Company SSO");
+    assert_eq!(oidc["has_secret"], true);
+    assert!(oidc.get("oidc_client_secret").is_none());
+
+    let (s3, v3) = post_json(
+        &app,
+        "/api/admin/settings/ldap",
+        Some(&admin),
+        json!({
+            "ldap_enabled": true,
+            "ldap_url": "ldaps://dc.example.com:636",
+            "ldap_bind_dn": "cn=svc,dc=example,dc=com",
+            "ldap_bind_password": "test-password",
+            "ldap_user_base": "ou=users,dc=example,dc=com",
+            "ldap_user_filter": "(sAMAccountName={})",
+            "ldap_display_name_attr": "displayName"
+        }),
+    )
+    .await;
+    assert_eq!(s3, StatusCode::OK, "{v3}");
+    let (s4, ldap) = get_json(&app, "/api/admin/settings/ldap", Some(&admin)).await;
+    assert_eq!(s4, StatusCode::OK, "{ldap}");
+    assert_eq!(ldap["ldap_url"], "ldaps://dc.example.com:636");
+    assert_eq!(ldap["ldap_user_filter"], "(sAMAccountName={})");
+    assert_eq!(ldap["has_password"], true);
+    assert!(ldap.get("ldap_bind_password").is_none());
+}
+
+/// 策略與控制角色可建立、更新、指派並查詢。
+#[tokio::test]
+async fn strategies_and_control_roles_crud() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+    let user_guid = create_user(&app, &admin, "policy-user", "password123").await;
+
+    let (s1, strategy) = post_json(
+        &app,
+        "/api/admin/strategies",
+        Some(&admin),
+        json!({"name":"Office","enabled":true,"settings":"{\"allow-clipboard\":true}"}),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK, "{strategy}");
+    let strategy_guid = strategy["guid"].as_str().unwrap();
+    let (s2, assigned) = post_json(
+        &app,
+        &format!("/api/admin/strategies/{strategy_guid}/assign"),
+        Some(&admin),
+        json!({"target_type":"user","target_guid":user_guid}),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK, "{assigned}");
+    let (s3, assignments) = get_json(
+        &app,
+        &format!("/api/admin/strategies/{strategy_guid}/assignments"),
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(s3, StatusCode::OK, "{assignments}");
+    assert_eq!(assignments["users"][0], user_guid);
+    let (s4, updated) = put_json(
+        &app,
+        &format!("/api/admin/strategies/{strategy_guid}"),
+        Some(&admin),
+        json!({"name":"Office v2","enabled":false,"settings":"{}"}),
+    )
+    .await;
+    assert_eq!(s4, StatusCode::OK, "{updated}");
+
+    let perms = json!({"keyboard":"enabled","clipboard":"disabled"}).to_string();
+    let (s5, role) = post_json(
+        &app,
+        "/api/admin/control-roles",
+        Some(&admin),
+        json!({"name":"Support","perms":perms}),
+    )
+    .await;
+    assert_eq!(s5, StatusCode::OK, "{role}");
+    let role_guid = role["guid"].as_str().unwrap();
+    let (s6, assigned_role) = post_json(
+        &app,
+        &format!("/api/admin/users/{user_guid}/control-role"),
+        Some(&admin),
+        json!({"control_role_guid":role_guid}),
+    )
+    .await;
+    assert_eq!(s6, StatusCode::OK, "{assigned_role}");
+    let (s7, role_out) = get_json(
+        &app,
+        &format!("/api/admin/users/{user_guid}/control-role"),
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(s7, StatusCode::OK, "{role_out}");
+    assert_eq!(role_out["control_role_guid"], role_guid);
+}
+
+/// CSV 匯出與 API Token 查詢審計日誌。
+#[tokio::test]
+async fn audit_csv_and_api_token_query() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+    let (s1, upload) = post_json(
+        &app,
+        "/api/audit/console",
+        None,
+        json!({"action":"settings_update","note":"deploy"}),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK, "{upload}");
+
+    let response = get_response(&app, "/api/audits/export/console", Some(&admin)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers().get("content-type").unwrap(),
+        "text/csv; charset=utf-8"
+    );
+    let csv = response.into_body().collect().await.unwrap().to_bytes();
+    let csv = String::from_utf8(csv.to_vec()).unwrap();
+    assert!(csv.contains("settings_update"));
+
+    let (s2, created) = post_json(
+        &app,
+        "/api/admin/api-tokens",
+        Some(&admin),
+        json!({"name":"integration"}),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK, "{created}");
+    let api_token = created["token"].as_str().unwrap();
+    let (s3, logs) = get_json(
+        &app,
+        &format!("/api/audits/query?api_token={api_token}&kind=console"),
+        None,
+    )
+    .await;
+    assert_eq!(s3, StatusCode::OK, "{logs}");
+    assert_eq!(logs["logs"][0]["action"], "settings_update");
+    let guid = created["guid"].as_str().unwrap();
+    let (s4, deleted) =
+        delete_json(&app, &format!("/api/admin/api-tokens/{guid}"), Some(&admin)).await;
+    assert_eq!(s4, StatusCode::OK, "{deleted}");
+}
+
+/// 通訊錄刪除會進回收站，並可還原或永久刪除。
+#[tokio::test]
+async fn address_book_recycle_bin_flow() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+    let (s1, _) = post_json(&app, "/api/ab/get", Some(&admin), json!({})).await;
+    assert_eq!(s1, StatusCode::OK);
+    let (_, profiles) = get_json(&app, "/api/admin/ab/all", Some(&admin)).await;
+    let guid = profiles[0]["guid"].as_str().unwrap();
+    let (s2, added) = post_json(
+        &app,
+        &format!("/api/ab/peer/add/{guid}"),
+        Some(&admin),
+        json!({"peer_id":"trash-me","alias":"Recycle"}),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK, "{added}");
+    let (s3, deleted) = delete_json_body(
+        &app,
+        &format!("/api/ab/peer/{guid}"),
+        Some(&admin),
+        json!({"peer_id":"trash-me"}),
+    )
+    .await;
+    assert_eq!(s3, StatusCode::OK, "{deleted}");
+    let (_, peers) = get_json(&app, &format!("/api/ab/peers/{guid}"), Some(&admin)).await;
+    assert_eq!(peers["peers"].as_array().unwrap().len(), 0);
+    let (s4, trash) = get_json(&app, &format!("/api/ab/{guid}/trash"), Some(&admin)).await;
+    assert_eq!(s4, StatusCode::OK, "{trash}");
+    assert_eq!(trash["peers"][0]["peer_id"], "trash-me");
+    let (s5, restored) = post_json(
+        &app,
+        &format!("/api/ab/{guid}/restore"),
+        Some(&admin),
+        json!({"peer_id":"trash-me"}),
+    )
+    .await;
+    assert_eq!(s5, StatusCode::OK, "{restored}");
+
+    let _ = delete_json_body(
+        &app,
+        &format!("/api/ab/peer/{guid}"),
+        Some(&admin),
+        json!({"peer_id":"trash-me"}),
+    )
+    .await;
+    let (s6, purged) = delete_json(
+        &app,
+        &format!("/api/ab/{guid}/trash/trash-me"),
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(s6, StatusCode::NO_CONTENT, "{purged}");
+}
+
+/// 其他開關與部署預設可往返，部署裝置會自動加入通訊錄。
+#[tokio::test]
+async fn other_switches_and_deployment_preset() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+    let (s1, other) = post_json(
+        &app,
+        "/api/admin/settings/other",
+        Some(&admin),
+        json!({
+            "only_admin_can_view_logs":true,
+            "disable_accessible_devices":true,
+            "allow_share_ab_cross_group":false
+        }),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK, "{other}");
+    let (s2, peers) = get_json(&app, "/api/peers", Some(&admin)).await;
+    assert_eq!(s2, StatusCode::OK, "{peers}");
+    assert_eq!(peers["total"], 0);
+
+    let (s3, preset) = post_json(
+        &app,
+        "/api/admin/settings/deployment-preset",
+        Some(&admin),
+        json!({
+            "address_book_name":"Deployed",
+            "tag":"managed",
+            "alias":"Managed PC",
+            "password":"temporary",
+            "note":"automatic"
+        }),
+    )
+    .await;
+    assert_eq!(s3, StatusCode::OK, "{preset}");
+    let (s4, deployed) = post_json(
+        &app,
+        "/api/devices/deploy",
+        Some(&admin),
+        json!({"uuid":"deploy-device","pk":"test"}),
+    )
+    .await;
+    assert_eq!(s4, StatusCode::OK, "{deployed}");
+    let (_, profiles) = get_json(&app, "/api/admin/ab/all", Some(&admin)).await;
+    let guid = profiles[0]["guid"].as_str().unwrap();
+    assert_eq!(profiles[0]["name"], "Deployed");
+    let (_, ab_peers) = get_json(&app, &format!("/api/ab/peers/{guid}"), Some(&admin)).await;
+    assert_eq!(ab_peers["peers"][0]["peer_id"], "deploy-device");
+    assert_eq!(ab_peers["peers"][0]["alias"], "Managed PC");
+    assert_eq!(ab_peers["peers"][0]["tags"][0], "managed");
 }

@@ -252,3 +252,113 @@ pub async fn set_audit_retention(
     set_setting(&state.pool, AUDIT_RETENTION_KEY, &days.to_string()).await?;
     Ok(Json(json!({ "audit_retention_days": days })))
 }
+
+/// 「其他」開關設定：只有管理員可存取日誌 / 停用取得可存取裝置 / 允許非管理員共享通訊錄到其他群組。
+#[derive(Serialize, Deserialize)]
+pub struct OtherSwitches {
+    pub only_admin_can_view_logs: bool,
+    pub disable_accessible_devices: bool,
+    /// 預設 true（與官方一致）
+    pub allow_share_ab_cross_group: bool,
+}
+
+pub async fn get_other_switches(
+    State(state): State<AppState>,
+    user: ConsoleUser,
+) -> Result<Json<OtherSwitches>, ApiError> {
+    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "settings:view").await?;
+    Ok(Json(OtherSwitches {
+        only_admin_can_view_logs: get_setting(&state.pool, "only_admin_can_view_logs")
+            .await
+            .and_then(|s| s.parse::<bool>().ok())
+            .unwrap_or(false),
+        disable_accessible_devices: get_setting(&state.pool, "disable_accessible_devices")
+            .await
+            .and_then(|s| s.parse::<bool>().ok())
+            .unwrap_or(false),
+        allow_share_ab_cross_group: get_setting(&state.pool, "allow_share_ab_cross_group")
+            .await
+            .and_then(|s| s.parse::<bool>().ok())
+            .unwrap_or(true),
+    }))
+}
+
+pub async fn set_other_switches(
+    State(state): State<AppState>,
+    user: ConsoleUser,
+    Json(body): Json<OtherSwitches>,
+) -> Result<Json<OtherSwitches>, ApiError> {
+    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "settings:update").await?;
+    set_setting(
+        &state.pool,
+        "only_admin_can_view_logs",
+        &body.only_admin_can_view_logs.to_string(),
+    )
+    .await?;
+    set_setting(
+        &state.pool,
+        "disable_accessible_devices",
+        &body.disable_accessible_devices.to_string(),
+    )
+    .await?;
+    set_setting(
+        &state.pool,
+        "allow_share_ab_cross_group",
+        &body.allow_share_ab_cross_group.to_string(),
+    )
+    .await?;
+    Ok(Json(body))
+}
+
+/// 部署時自動加入通訊錄的預設值。
+#[derive(Serialize, Deserialize)]
+pub struct DeploymentPreset {
+    pub address_book_name: String,
+    pub tag: String,
+    pub alias: String,
+    pub password: String,
+    pub note: String,
+}
+
+pub async fn get_deployment_preset(
+    State(state): State<AppState>,
+    user: ConsoleUser,
+) -> Result<Json<DeploymentPreset>, ApiError> {
+    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "settings:view").await?;
+    Ok(Json(DeploymentPreset {
+        address_book_name: get_setting(&state.pool, "preset_address_book_name")
+            .await
+            .unwrap_or_default(),
+        tag: get_setting(&state.pool, "preset_tag")
+            .await
+            .unwrap_or_default(),
+        alias: get_setting(&state.pool, "preset_alias")
+            .await
+            .unwrap_or_default(),
+        password: get_setting(&state.pool, "preset_password")
+            .await
+            .unwrap_or_default(),
+        note: get_setting(&state.pool, "preset_note")
+            .await
+            .unwrap_or_default(),
+    }))
+}
+
+pub async fn set_deployment_preset(
+    State(state): State<AppState>,
+    user: ConsoleUser,
+    Json(body): Json<DeploymentPreset>,
+) -> Result<Json<DeploymentPreset>, ApiError> {
+    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "settings:update").await?;
+    set_setting(
+        &state.pool,
+        "preset_address_book_name",
+        body.address_book_name.trim(),
+    )
+    .await?;
+    set_setting(&state.pool, "preset_tag", body.tag.trim()).await?;
+    set_setting(&state.pool, "preset_alias", body.alias.trim()).await?;
+    set_setting(&state.pool, "preset_password", &body.password).await?;
+    set_setting(&state.pool, "preset_note", body.note.trim()).await?;
+    Ok(Json(body))
+}

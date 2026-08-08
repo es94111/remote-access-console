@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { api, setSession, setToken } from '../api';
 import Icon from '../components/Icon';
@@ -9,9 +9,27 @@ export default function Login() {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+  const [oauth, setOauth] = useState(false);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
   const nav = useNavigate();
+
+  useEffect(() => {
+    const raw = sessionStorage.getItem('rustdesk_sso_result');
+    if (raw) {
+      sessionStorage.removeItem('rustdesk_sso_result');
+      try {
+        const result = JSON.parse(raw);
+        setToken(result.access_token);
+        setSession(result.user);
+        nav('/');
+        return;
+      } catch {
+        setError('SSO 登入結果無法解析，請重新登入');
+      }
+    }
+    api.loginOptions().then((options) => setOauth(options.oauth)).catch(() => setOauth(false));
+  }, [nav]);
 
   async function onSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -29,6 +47,10 @@ export default function Login() {
     }
   }
 
+  function startSso() {
+    window.location.href = '/api/oauth/redirect';
+  }
+
   return (
     <div className="auth">
       <div className="auth__card">
@@ -42,13 +64,19 @@ export default function Login() {
 
         {error && <Alert tone="error">{error}</Alert>}
 
+        {oauth && (
+          <button type="button" className="btn btn--primary btn--block" onClick={startSso}>
+            <Icon name="link" size={16} />使用 SSO 登入
+          </button>
+        )}
+
         <form className="auth__form" onSubmit={onSubmit}>
           <Field
             label="帳號"
             value={username}
             onChange={(e) => setUsername(e.target.value)}
             autoComplete="username"
-            autoFocus
+            autoFocus={!oauth}
             required
           />
           <div className="field">

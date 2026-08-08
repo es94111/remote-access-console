@@ -108,6 +108,7 @@ pub struct AuditLog {
     pub kind: String,
     pub action: String,
     pub detail: Option<String>,
+    pub note: Option<String>,
 }
 
 /// 共享通訊錄權限列。
