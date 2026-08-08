@@ -1,6 +1,6 @@
 [package]
 name = "rustdesk-api"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 
 [[bin]]
@@ -30,7 +30,7 @@ lettre = { version = "0.11", default-features = false, features = ["smtp-transpo
 # OIDC：用 reqwest 向 IdP 換 token / 取 userinfo
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "rustls-tls-native-roots"] }
 # LDAP / Active Directory 驗證（ldap3 預設即 async，無需 async feature）
-ldap3 = { version = "0.11", default-features = false, features = ["tls-rustls"] }
+ldap3 = { version = "0.12", default-features = false, features = ["tls-rustls-ring"] }
 # base64url（OIDC state/PKCE 用）
 base64 = "0.22"
 # 地理位置 relay 自動選擇：讀取 MaxMind/DB-IP mmdb 做國家查詢
