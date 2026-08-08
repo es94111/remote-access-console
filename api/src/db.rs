@@ -255,6 +255,24 @@ async fn run_migrations(pool: &MySqlPool) -> anyhow::Result<()> {
     )
     .await?;
 
+    // 地理位置 relay 自動選擇：記錄設備最近一次心跳來源 IP，供 config.json 產生時做 GeoIP 判定。
+    ensure_column(
+        pool,
+        "devices",
+        "last_ip",
+        "ADD COLUMN last_ip VARCHAR(45) NOT NULL DEFAULT ''",
+    )
+    .await?;
+
+    // 設備群組可綁定中繼區域標籤（ISO 國碼或自訂標籤）；空字串 = 未指派，走自動 IP 判定。
+    ensure_column(
+        pool,
+        "device_groups",
+        "relay_region",
+        "ADD COLUMN relay_region VARCHAR(16) NOT NULL DEFAULT ''",
+    )
+    .await?;
+
     // 新版客戶端會在審計事件附 nonce，重試時以此去重。
     ensure_column(pool, "audit_logs", "nonce", "ADD COLUMN nonce VARCHAR(36)").await?;
     ensure_index(

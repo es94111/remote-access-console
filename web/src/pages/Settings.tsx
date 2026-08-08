@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
-  api, ApiToken, DeploymentPreset, EmailLog, LdapConfig, LoginPolicy, OidcConfig, OtherSwitches, RelayServer, SmtpConfig,
+  api, ApiToken, DeploymentPreset, EmailLog, LdapConfig, LoginPolicy, OidcConfig, OtherSwitches, RelayGeoipStatus, RelayServer, SmtpConfig,
 } from '../api';
 import Icon from '../components/Icon';
 import { Alert, ErrorState } from '../components/Feedback';
@@ -8,7 +8,7 @@ import { CheckField, Field, SelectField, SubmitButton } from '../components/Form
 import { Card, PageHeader, StatusBadge } from '../components/Page';
 
 type SectionKey =
-  | 'audit' | 'tfa' | 'policy' | 'smtp' | 'smtpTest' | 'emails' | 'relay' | 'oidc' | 'oidcTest'
+  | 'audit' | 'tfa' | 'policy' | 'smtp' | 'smtpTest' | 'emails' | 'relay' | 'relayGeoip' | 'oidc' | 'oidcTest'
   | 'ldap' | 'ldapTest' | 'other' | 'preset' | 'apiToken';
 
 const EMPTY_OTHER: OtherSwitches = {
@@ -35,6 +35,7 @@ export default function Settings() {
   const [emailLogs, setEmailLogs] = useState<EmailLog[]>([]);
   const [relayServers, setRelayServers] = useState<RelayServer[]>([]);
   const [relayHbbsCommand, setRelayHbbsCommand] = useState('');
+  const [relayGeoip, setRelayGeoip] = useState<RelayGeoipStatus | null>(null);
   const [oidc, setOidc] = useState<OidcConfig>({
     oidc_enabled: false, oidc_issuer: '', oidc_client_id: '', oidc_scopes: 'openid profile email', oidc_display_name: 'SSO', has_secret: false,
   });
@@ -60,11 +61,12 @@ export default function Settings() {
     setLoading(true);
     setLoadError('');
     try {
-      const [ret, tf, pol, sm, oi, ld, ot, pr, tk, el, rl] = await Promise.all([
+      const [ret, tf, pol, sm, oi, ld, ot, pr, tk, el, rl, rg] = await Promise.all([
         api.getAuditRetention(), api.getTfaEnforced(), api.getLoginPolicy(), api.getSmtpConfig(),
         api.getOidcConfig(), api.getLdapConfig(), api.getOtherSwitches(),
         api.getDeploymentPreset(), api.listApiTokens(), api.listEmailLogs().catch(() => ({ logs: [] })),
         api.getRelayConfig().catch(() => ({ servers: [], hbbs_command: '' })),
+        api.getRelayGeoipStatus().catch(() => null),
       ]);
       setDays(ret.audit_retention_days);
       setTfaEnforced(tf.tfa_enforced);
@@ -78,6 +80,7 @@ export default function Settings() {
       setEmailLogs(el.logs);
       setRelayServers(rl.servers);
       setRelayHbbsCommand(rl.hbbs_command);
+      setRelayGeoip(rg);
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : '無法讀取伺服器設定');
     } finally {
@@ -140,6 +143,11 @@ export default function Settings() {
     setRelayServers(resp.servers);
     setRelayHbbsCommand(resp.hbbs_command);
     return '中繼伺服器設定已更新';
+  });
+  const refreshGeoip = submitter('relayGeoip', async () => {
+    const resp = await api.refreshRelayGeoip();
+    setRelayGeoip(await api.getRelayGeoipStatus());
+    return `GeoIP 庫已更新（來源：${resp.source}）`;
   });
   const saveOidc = submitter('oidc', async () => {
     await api.setOidcConfig({ ...oidc, oidc_client_secret: oidcSecret });
@@ -275,12 +283,13 @@ export default function Settings() {
               <div className="row" key={i} style={{ alignItems: 'flex-end' }}>
                 <Field label="主機" value={s.host} onChange={(e) => { const next = [...relayServers]; next[i] = { ...s, host: e.target.value }; setRelayServers(next); }} placeholder="relay.example.com" mono />
                 <Field label="連接埠" type="number" min={1} max={65535} value={s.port} onChange={(e) => { const next = [...relayServers]; next[i] = { ...s, port: Number(e.target.value) }; setRelayServers(next); }} hint="預設 21117。" />
+                <Field label="區域" value={s.region || ''} onChange={(e) => { const next = [...relayServers]; next[i] = { ...s, region: e.target.value }; setRelayServers(next); }} placeholder="TW / JP / US" hint="ISO 國碼或標籤，供 GeoIP 自動選擇比對。" mono />
                 <Field label="備註" value={s.note} onChange={(e) => { const next = [...relayServers]; next[i] = { ...s, note: e.target.value }; setRelayServers(next); }} placeholder="例如：東京機房" />
                 <button type="button" className="btn btn--danger" onClick={() => setRelayServers(relayServers.filter((_, j) => j !== i))}><Icon name="trash" size={14} />移除</button>
               </div>
             ))}
             <div className="form-actions">
-              <button type="button" className="btn" onClick={() => setRelayServers([...relayServers, { host: '', port: 21117, note: '' }])}><Icon name="plus" size={16} />新增中繼伺服器</button>
+              <button type="button" className="btn" onClick={() => setRelayServers([...relayServers, { host: '', port: 21117, note: '', region: '' }])}><Icon name="plus" size={16} />新增中繼伺服器</button>
               <SubmitButton loading={busy === 'relay'} loadingText="儲存中…">儲存</SubmitButton>
               {saved === 'relay' && <span className="badge badge--success"><Icon name="check" size={13} />{savedText}</span>}
             </div>
@@ -288,9 +297,27 @@ export default function Settings() {
               <div className="field">
                 <span className="field__label">hbbs 啟動參數</span>
                 <div className="secret-block">hbbs -r {relayHbbsCommand}</div>
-                <p className="field__hint">將此參數套用到 hbbs 的啟動指令，用戶端即可使用這些中繼伺服器。多台中繼的地理位置自動選擇需 Pro 版 hbbs。</p>
+                <p className="field__hint">將此參數套用到 hbbs 的啟動指令，用戶端即可使用這些中繼伺服器。OSS hbbs 對多台中繼採輪詢；地理位置自動選擇由本系統在 config.json 下載時依設備群組／來源 IP 選定，不需 Pro 版 hbbs。</p>
               </div>
             )}
+            <div className="field" style={{ borderTop: '1px solid var(--color-border)', paddingTop: 'var(--space-3)' }}>
+              <span className="field__label">GeoIP 庫狀態</span>
+              {relayGeoip ? (
+                <div className="stack">
+                  <p className="text-muted text-sm">
+                    來源：<strong>{relayGeoip.source === 'maxmind' ? 'MaxMind GeoLite2' : relayGeoip.source === 'dbip' ? 'DB-IP lite' : '未啟用'}</strong>
+                    ；{relayGeoip.available
+                      ? `已就緒${relayGeoip.db_age_days !== null ? `，資料庫 ${relayGeoip.db_age_days} 天前更新` : ''}`
+                      : '尚未就緒（下載中或未設定）'}
+                    ；{relayGeoip.has_maxmind_key ? '已設定 MaxMind license key' : '未設定 key（使用 DB-IP 免費庫）'}
+                  </p>
+                  <div className="form-actions">
+                    <button type="button" className="btn" onClick={refreshGeoip} disabled={busy === 'relayGeoip'}><Icon name="refresh" size={16} />立即更新</button>
+                    {saved === 'relayGeoip' && <span className="badge badge--success"><Icon name="check" size={13} />{savedText}</span>}
+                  </div>
+                </div>
+              ) : <p className="text-muted text-sm">無法讀取 GeoIP 庫狀態。</p>}
+            </div>
           </div></form>
         </Card>
 

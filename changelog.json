@@ -1,6 +1,30 @@
 {
-  "currentVersion": "0.7.0",
+  "currentVersion": "0.8.0",
   "releases": [
+    {
+      "version": "0.8.0",
+      "date": "2026-08-08",
+      "title": "多台中繼地理位置自動選擇（OSS 相容）",
+      "type": "new",
+      "changes": [
+        {
+          "tag": "new",
+          "text": "自訂用戶端設定下載可依設備群組綁定的區域、或設備公網 IP 的 GeoIP 國碼，自動挑選最近的中繼伺服器寫入 config.json——用免費 OSS hbbs 即可達到付費版地理位置選擇。"
+        },
+        {
+          "tag": "new",
+          "text": "中繼伺服器設定新增「區域」欄位（ISO 國碼如 TW/JP/US）；設備群組可綁定中繼區域，未綁定時依 IP 自動判定。"
+        },
+        {
+          "tag": "new",
+          "text": "內建 GeoIP 支援：有 MaxMind license key 時用 GeoLite2，否則自動 fallback 到 DB-IP 免費庫；啟動時自動下載、每週更新，後台可手動更新與查看狀態。"
+        },
+        {
+          "tag": "improved",
+          "text": "設備群組新增中繼區域欄位與編輯功能；後台顯示 GeoIP 庫來源與天齡。"
+        }
+      ]
+    },
     {
       "version": "0.7.0",
       "date": "2026-08-08",

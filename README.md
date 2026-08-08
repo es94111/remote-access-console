@@ -137,6 +137,9 @@ npm run build # 產出 dist/
 | `LDAP_DISPLAY_NAME_ATTR` | cn | LDAP 顯示名稱屬性（後台未設定時作為 fallback） |
 | `RELAY_HOST` | - | 中繼主機（給 hbbs 用） |
 | `RELAY_SERVERS` | - | 中繼伺服器清單（JSON 陣列，後台未設定時作為 fallback） |
+| `MAXMIND_LICENSE_KEY` | - | MaxMind 免費 license key；未設則用 DB-IP 免費庫（地理位置 relay 用） |
+| `GEOIP_DB_PATH` | /data/geoip/GeoLite2-Country.mmdb | GeoIP mmdb 路徑（容器內） |
+| `GEOIP_SOURCE` | auto | GeoIP 來源：auto / maxmind / dbip |
 | `SMTP_PROVIDER` | smtp | 寄信提供者（smtp/zeabur） |
 | `ZEABUR_API_KEY` | - | Zeabur Email API 金鑰（後台未設定時作為 fallback） |
 | `ZEABUR_FROM` | - | Zeabur 寄件人（已驗證網域，後台未設定時作為 fallback） |
@@ -251,9 +254,25 @@ Web 主控台的管理操作（使用者/設備/群組/角色/策略/2FA/通訊�
 
 ### 中繼伺服器設定
 
-「設定」頁可管理一台或多台**中繼伺服器**（主機、連接埠與備註），並自動產生給 hbbs 使用的 `-r` 啟動參數（如 `hbbs -r relay1.example.com,relay2.example.com:21118`）。「自訂用戶端設定」下載會優先使用此清單的第一台。
+「設定」頁可管理一台或多台**中繼伺服器**（主機、連接埠、備註與區域），並自動產生給 hbbs 使用的 `-r` 啟動參數（如 `hbbs -r relay1.example.com,relay2.example.com:21118`）。
 
-> 多台中繼的地理位置自動選擇（依使用者位置選最近的中繼）需要 Pro 版 hbbs；使用 OSS hbbs 時，此設定主要用於用戶端設定下載與後台管理。
+#### 地理位置 relay 自動選擇（OSS 相容，達到付費功能）
+
+OSS hbbs 對多台中繼只做**輪詢**，且只推單一 relay-server 給用戶端，沒有依客戶端位置選擇的邏輯（這是 Pro hbbs 獨有）。本系統繞過 hbbs 的選擇，在「自訂用戶端設定」下載時依下列優先序挑選中繼，寫入 config.json：
+
+1. **設備群組綁定的區域**：設備群組可設定「中繼區域」標籤（ISO 國碼如 `TW`/`JP`/`US`），該群組設備下載設定時固定用同區域的中繼。
+2. **設備公網 IP 的 GeoIP 國碼**：群組未綁定區域時，以設備心跳記錄的來源 IP 經 GeoIP 查國碼，比對中繼區域挑出最近的一台。
+3. **fallback**：以上都無命中時沿用第一台中繼（與舊行為一致）。
+
+GeoIP 庫由 API 容器啟動時自動下載、每週更新：
+
+- 有設定 `MAXMIND_LICENSE_KEY` → 使用 **MaxMind GeoLite2-Country**（準確度最高，免費註冊）。
+- 未設定 key → 自動 fallback 到 **DB-IP lite**（CC-BY 授權、免註冊）。
+- 庫未就緒時降級為「僅用群組手動指派」，功能不會中斷。
+
+「設定 → 中繼伺服器」卡片可查看 GeoIP 庫來源、天齡並手動更新；「設備群組」頁可設定各群組的中繼區域。
+
+> 已安裝的用戶端需重新套用 config.json 才會改用選定的新中繼。
 
 ## 架構限制（與官方 Server Pro 的差異）
 
@@ -262,6 +281,5 @@ Web 主控台的管理操作（使用者/設備/群組/角色/策略/2FA/通訊�
 - **連線中斷**：官方需 Pro 版 hbbs 接受主控台的斷線指令，OSS hbbs 無此通道。
 - **rendezvous 層存取控制**：官方在 hbbs 層查庫強制存取控制；本專案只能在 API 登入層做，實際打洞/中繼仍由 OSS hbbs 放行。
 - **策略與控制角色執行**：後台 CRUD、指派與資料儲存已完成，但用戶端同步及真正的遠端權限強制需要 Pro 版 hbbs。
-- **多 Relay 的地理位置自動選擇**：後台可管理多台中繼伺服器清單並產生 hbbs 啟動參數，但依使用者位置自動選最近中繼需要 Pro 版 hbbs；OSS hbbs 僅使用清單中的中繼。
 
-OIDC、LDAP、審計 CSV/API Token、連線備註、通訊錄回收站與部署預設由 API 層處理，可在本專案架構內完整生效。
+OIDC、LDAP、審計 CSV/API Token、連線備註、通訊錄回收站、部署預設，以及**多中繼地理位置自動選擇**（經 config.json 下載路徑實作，不依賴 hbbs）由 API 層處理，可在本專案架構內完整生效。

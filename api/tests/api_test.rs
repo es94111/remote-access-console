@@ -23,6 +23,9 @@ async fn test_app() -> axum::Router {
         admin_pass: "adminpass".into(),
         cors_origin: "*".into(),
         relay_host: "".into(),
+        geoip_db_path: "/tmp/test-geolite.mmdb".into(),
+        maxmind_license_key: "".into(),
+        geoip_source: "auto".into(),
     };
     let pool = db::init_pool(&cfg).await.expect("初始化測試資料庫失敗");
     reset_tables(&pool).await;
@@ -239,6 +242,50 @@ async fn admin_login_wrong_password() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(v["error"].is_string());
+}
+
+/// 回歸測試：管理員在 Web 主控台「新增使用者」後，該使用者（非管理員、無角色、
+/// 2FA 未啟用）應能分別以 Web 後台（/api/admin/login）與 RustDesk 用戶端
+/// （/api/login）登入。曾因誤解為「新增使用者登入必失敗」而懷疑流程有問題，
+/// 本測試確認兩條登入路徑皆正常。
+#[tokio::test]
+async fn newly_created_user_can_login_web_and_client() {
+    let app = test_app().await;
+    let token = get_admin_token(&app).await;
+    create_user(&app, &token, "newbie", "password123").await;
+
+    // Web 後台登入
+    let (s_web, v_web) = post_json(
+        &app,
+        "/api/admin/login",
+        None,
+        json!({"username":"newbie","password":"password123"}),
+    )
+    .await;
+    assert_eq!(s_web, StatusCode::OK, "Web 後台登入應成功: {v_web}");
+    assert!(v_web["access_token"].is_string());
+
+    // RustDesk 用戶端登入
+    let (s_client, v_client) = post_json(
+        &app,
+        "/api/login",
+        None,
+        json!({"username":"newbie","password":"password123","id":"c","uuid":"u","type":"account"}),
+    )
+    .await;
+    assert_eq!(s_client, StatusCode::OK, "用戶端登入應成功: {v_client}");
+    assert_eq!(v_client["type"], "access_token");
+
+    // 密碼錯誤時兩條路徑都應回「使用者名稱或密碼錯誤」
+    let (s_bad, v_bad) = post_json(
+        &app,
+        "/api/admin/login",
+        None,
+        json!({"username":"newbie","password":"wrong-password"}),
+    )
+    .await;
+    assert_eq!(s_bad, StatusCode::BAD_REQUEST);
+    assert_eq!(v_bad["error"], "使用者名稱或密碼錯誤");
 }
 
 #[tokio::test]
@@ -1708,6 +1755,191 @@ async fn relay_config_roundtrip() {
     )
     .await;
     assert_eq!(s3, StatusCode::BAD_REQUEST, "{bad}");
+}
+
+/// 中繼伺服器 region 欄位可隨設定存讀，向後相容舊 payload（不含 region）。
+#[tokio::test]
+async fn relay_region_roundtrip() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+
+    // 帶 region 的設定
+    let (s1, saved) = post_json(
+        &app,
+        "/api/admin/settings/relay",
+        Some(&admin),
+        json!({
+            "servers": [
+                { "host": "relay-tw.example.com", "port": 21117, "note": "東京", "region": "tw" },
+                { "host": "relay-jp.example.com", "port": 21117, "note": "大阪", "region": "JP" }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK, "{saved}");
+    assert_eq!(saved["servers"][0]["region"], "TW");
+    assert_eq!(saved["servers"][1]["region"], "JP");
+
+    // 舊 payload 不含 region 仍可儲存（region 預設空字串）
+    let (s2, saved2) = post_json(
+        &app,
+        "/api/admin/settings/relay",
+        Some(&admin),
+        json!({ "servers": [{ "host": "relay-no-region.example.com", "port": 21117 }] }),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK, "{saved2}");
+    assert_eq!(saved2["servers"][0]["region"], "");
+}
+
+/// 設備群組可設定 relay_region，並透過 PUT 更新。
+#[tokio::test]
+async fn device_group_relay_region_update() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+
+    // 建立設備群組（帶 relay_region）
+    let (s1, dg) = post_json(
+        &app,
+        "/api/admin/groups/devices",
+        Some(&admin),
+        json!({ "name": "Tokyo-group", "relay_region": "jp" }),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK, "{dg}");
+    let dg_guid = dg["guid"].as_str().unwrap().to_string();
+
+    // 列表應含 relay_region（大寫）
+    let (s2, list) = get_json(&app, "/api/admin/groups/devices", Some(&admin)).await;
+    assert_eq!(s2, StatusCode::OK, "{list}");
+    let row = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["guid"] == dg_guid)
+        .unwrap();
+    assert_eq!(row["relay_region"], "JP");
+
+    // PUT 更新 relay_region 為 TW
+    let (s3, _) = put_json(
+        &app,
+        &format!("/api/admin/groups/devices/{dg_guid}"),
+        Some(&admin),
+        json!({ "name": "Tokyo-group", "relay_region": "tw" }),
+    )
+    .await;
+    assert_eq!(s3, StatusCode::OK);
+
+    let (s4, list2) = get_json(&app, "/api/admin/groups/devices", Some(&admin)).await;
+    assert_eq!(s4, StatusCode::OK, "{list2}");
+    let row2 = list2
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["guid"] == dg_guid)
+        .unwrap();
+    assert_eq!(row2["relay_region"], "TW");
+}
+
+/// client_config?device= 依設備群組綁定的區域挑中繼。
+#[tokio::test]
+async fn relay_geoip_pick_by_group() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+
+    // 兩台中繼，分別標 TW / JP
+    let (s1, _) = post_json(
+        &app,
+        "/api/admin/settings/relay",
+        Some(&admin),
+        json!({
+            "servers": [
+                { "host": "relay-tw.example.com", "port": 21117, "region": "TW" },
+                { "host": "relay-jp.example.com", "port": 21117, "region": "JP" }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK);
+
+    // 建立設備群組綁 JP
+    let (s2, dg) = post_json(
+        &app,
+        "/api/admin/groups/devices",
+        Some(&admin),
+        json!({ "name": "Japan", "relay_region": "JP" }),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK, "{dg}");
+    let dg_guid = dg["guid"].as_str().unwrap().to_string();
+
+    // 建立設備並指派到該群組
+    let dev_uuid = "geoip-test-device";
+    let (s3, _) = post_json(
+        &app,
+        "/api/devices/deploy",
+        Some(&admin),
+        json!({ "uuid": dev_uuid, "pk": "x" }),
+    )
+    .await;
+    assert_eq!(s3, StatusCode::OK);
+    let (s4, _) = post_json(
+        &app,
+        &format!("/api/devices/{dev_uuid}/group"),
+        Some(&admin),
+        json!({ "group_guid": dg_guid }),
+    )
+    .await;
+    assert_eq!(s4, StatusCode::OK);
+
+    // 下載該設備的 config.json，relay-server 應為 JP 那台
+    let (s5, cfg) = get_json(
+        &app,
+        &format!("/api/client-config?device={dev_uuid}"),
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(s5, StatusCode::OK, "{cfg}");
+    assert_eq!(cfg["relay-server"], "relay-jp.example.com");
+}
+
+/// client_config 不帶參數時沿用既有行為（第一台中繼），保持向後相容。
+#[tokio::test]
+async fn relay_geoip_config_no_param_uses_first() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+
+    let (s1, _) = post_json(
+        &app,
+        "/api/admin/settings/relay",
+        Some(&admin),
+        json!({
+            "servers": [
+                { "host": "first.example.com", "port": 21117, "region": "TW" },
+                { "host": "second.example.com", "port": 21117, "region": "JP" }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK);
+
+    let (s2, cfg) = get_json(&app, "/api/client-config", Some(&admin)).await;
+    assert_eq!(s2, StatusCode::OK, "{cfg}");
+    assert_eq!(cfg["relay-server"], "first.example.com");
+}
+
+/// GeoIP 狀態端點回 200 且含 available 鍵（庫未就緒時 available=false）。
+#[tokio::test]
+async fn relay_geoip_status() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+
+    let (s, v) = get_json(&app, "/api/admin/settings/relay/geoip-status", Some(&admin)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    // 測試環境無 mmdb，available 應為 false；source 為 none 或 dbip（依是否曾嘗試載入）
+    assert!(v["available"].is_boolean());
+    assert!(v["has_maxmind_key"].is_boolean());
+    assert!(v["source"].is_string());
 }
 
 #[tokio::test]
