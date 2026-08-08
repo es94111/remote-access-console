@@ -81,6 +81,16 @@ export default function Strategies() {
     }
   }
 
+  async function duplicate(s: Strategy) {
+    setActionError('');
+    try {
+      await api.duplicateStrategy(s.guid);
+      await load();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : '複製策略失敗');
+    }
+  }
+
   return (
     <>
       <PageHeader
@@ -138,6 +148,9 @@ export default function Strategies() {
                     <td className="table__actions">
                       <button type="button" className="btn btn--sm" onClick={() => openEdit(s)}>
                         <Icon name="settings" size={14} />編輯
+                      </button>
+                      <button type="button" className="btn btn--sm" onClick={() => duplicate(s)}>
+                        <Icon name="copy" size={14} />複製
                       </button>
                       <button type="button" className="btn btn--sm btn--danger" onClick={() => remove(s)}>
                         <Icon name="trash" size={14} />刪除

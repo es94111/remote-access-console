@@ -59,16 +59,41 @@ async fn list_audits(
     check_logs_access(state, user_id, is_admin).await?;
     let limit = q.limit.unwrap_or(50).clamp(1, 500);
     let offset = q.offset.unwrap_or(0).max(0);
-    let logs: Vec<AuditLogOut> = sqlx::query_as(
-        "SELECT id, DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%s') AS created_at,
-                user_id, device_id, kind, action, detail, note
-         FROM audit_logs WHERE kind = ? ORDER BY id DESC LIMIT ? OFFSET ?",
-    )
-    .bind(kind)
-    .bind(limit)
-    .bind(offset)
-    .fetch_all(&state.pool)
-    .await?;
+    // 個人日誌範圍：非管理員只能看與自己相關的日誌。
+    // - conn/file：自己擁有的設備當被控或主控（device_id 屬於自己），或自己是主控使用者（user_id = 自己）
+    // - alarm：自己擁有的設備或自己登入帳號的警報
+    // - console：自己執行的操作（user_id = 自己）
+    let logs: Vec<AuditLogOut> = if is_admin {
+        sqlx::query_as(
+            "SELECT id, DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%s') AS created_at,
+                    user_id, device_id, kind, action, detail, note
+             FROM audit_logs WHERE kind = ? ORDER BY id DESC LIMIT ? OFFSET ?",
+        )
+        .bind(kind)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&state.pool)
+        .await?
+    } else {
+        sqlx::query_as(
+            "SELECT id, DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%s') AS created_at,
+                    user_id, device_id, kind, action, detail, note
+             FROM audit_logs
+             WHERE kind = ?
+               AND (
+                    user_id = ?
+                    OR device_id IN (SELECT id FROM devices WHERE owner_user_id = ?)
+               )
+             ORDER BY id DESC LIMIT ? OFFSET ?",
+        )
+        .bind(kind)
+        .bind(user_id)
+        .bind(user_id)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&state.pool)
+        .await?
+    };
     Ok(Json(AuditList { logs }))
 }
 
@@ -115,16 +140,38 @@ pub async fn export_csv(
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "audits:export").await?;
     let limit = q.limit.unwrap_or(1000).clamp(1, 1000);
     let offset = q.offset.unwrap_or(0).max(0);
-    let logs: Vec<AuditLogOut> = sqlx::query_as(
-        "SELECT id, DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%s') AS created_at,
-                user_id, device_id, kind, action, detail, note
-         FROM audit_logs WHERE kind = ? ORDER BY id DESC LIMIT ? OFFSET ?",
-    )
-    .bind(&kind)
-    .bind(limit)
-    .bind(offset)
-    .fetch_all(&state.pool)
-    .await?;
+    // 個人日誌範圍：與 list_audits 相同，非管理員只匯出與自己相關的日誌。
+    let logs: Vec<AuditLogOut> = if user.0.is_admin {
+        sqlx::query_as(
+            "SELECT id, DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%s') AS created_at,
+                    user_id, device_id, kind, action, detail, note
+             FROM audit_logs WHERE kind = ? ORDER BY id DESC LIMIT ? OFFSET ?",
+        )
+        .bind(&kind)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&state.pool)
+        .await?
+    } else {
+        sqlx::query_as(
+            "SELECT id, DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%s') AS created_at,
+                    user_id, device_id, kind, action, detail, note
+             FROM audit_logs
+             WHERE kind = ?
+               AND (
+                    user_id = ?
+                    OR device_id IN (SELECT id FROM devices WHERE owner_user_id = ?)
+               )
+             ORDER BY id DESC LIMIT ? OFFSET ?",
+        )
+        .bind(&kind)
+        .bind(user.0.sub)
+        .bind(user.0.sub)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&state.pool)
+        .await?
+    };
 
     let mut csv = String::from("id,created_at,user_id,device_id,kind,action,detail,note\n");
     for l in logs {

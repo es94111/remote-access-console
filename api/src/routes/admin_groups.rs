@@ -74,6 +74,13 @@ pub async fn create_user_group(
         })
         .execute(&state.pool)
         .await?;
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "group_create",
+        &format!("建立使用者群組 {}", body.name),
+    )
+    .await;
     Ok(Json(json!({ "guid": guid })))
 }
 
@@ -90,6 +97,13 @@ pub async fn delete_user_group(
     if res.rows_affected() == 0 {
         return Err(ApiError::not_found("用户群组不存在"));
     }
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "group_delete",
+        &format!("刪除使用者群組 {guid}"),
+    )
+    .await;
     Ok(Json(json!({})))
 }
 
@@ -150,6 +164,13 @@ pub async fn create_device_group(
         })
         .execute(&state.pool)
         .await?;
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "device_group_create",
+        &format!("建立設備群組 {}", body.name),
+    )
+    .await;
     Ok(Json(json!({ "guid": guid })))
 }
 
@@ -166,6 +187,13 @@ pub async fn delete_device_group(
     if res.rows_affected() == 0 {
         return Err(ApiError::not_found("设备群组不存在"));
     }
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "device_group_delete",
+        &format!("刪除設備群組 {guid}"),
+    )
+    .await;
     Ok(Json(json!({})))
 }
 
@@ -240,6 +268,16 @@ pub async fn add_access(
         .bind(to_id.0)
         .execute(&state.pool)
         .await?;
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "group_access_add",
+        &format!(
+            "新增跨群組存取規則 {} → {}",
+            body.from_group_guid, body.to_group_guid
+        ),
+    )
+    .await;
     Ok(Json(json!({})))
 }
 
@@ -266,5 +304,168 @@ pub async fn remove_access(
         .bind(to_id.0)
         .execute(&state.pool)
         .await?;
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "group_access_remove",
+        &format!(
+            "移除跨群組存取規則 {} → {}",
+            body.from_group_guid, body.to_group_guid
+        ),
+    )
+    .await;
+    Ok(Json(json!({})))
+}
+
+// ---------- 設備群組存取權限 ----------
+
+#[derive(Serialize)]
+pub struct DeviceGroupAccessOut {
+    pub id: i64,
+    pub device_group_guid: String,
+    pub device_group_name: String,
+    pub target_type: String, // user/group
+    pub target_guid: String,
+    pub target_name: String,
+}
+
+#[derive(Deserialize)]
+pub struct DeviceGroupAccessReq {
+    pub device_group_guid: String,
+    /// "user" | "group"
+    pub target_type: String,
+    pub target_guid: String,
+}
+
+/// 列出所有設備群組存取規則。
+pub async fn list_device_group_access(
+    State(state): State<AppState>,
+    user: ConsoleUser,
+) -> Result<Json<Vec<DeviceGroupAccessOut>>, ApiError> {
+    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "groups:list").await?;
+    let rows = sqlx::query_as::<_, (i64, String, String, String, String, String)>(
+        "SELECT dga.id, dg.guid, dg.name, dga.target_type,
+                COALESCE(u.guid, g.guid) AS target_guid,
+                COALESCE(u.name, g.name) AS target_name
+         FROM device_group_access dga
+         JOIN device_groups dg ON dg.id = dga.device_group_id
+         LEFT JOIN users u ON u.id = dga.target_id AND dga.target_type = 'user'
+         LEFT JOIN user_groups g ON g.id = dga.target_id AND dga.target_type = 'group'
+         ORDER BY dga.id",
+    )
+    .fetch_all(&state.pool)
+    .await?;
+    Ok(Json(
+        rows.into_iter()
+            .map(
+                |(id, dg_guid, dg_name, target_type, target_guid, target_name)| {
+                    DeviceGroupAccessOut {
+                        id,
+                        device_group_guid: dg_guid,
+                        device_group_name: dg_name,
+                        target_type,
+                        target_guid,
+                        target_name,
+                    }
+                },
+            )
+            .collect(),
+    ))
+}
+
+/// 新增設備群組存取規則。
+pub async fn add_device_group_access(
+    State(state): State<AppState>,
+    user: ConsoleUser,
+    Json(body): Json<DeviceGroupAccessReq>,
+) -> Result<Json<Value>, ApiError> {
+    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "groups:update").await?;
+    let dg_id: (i64,) = sqlx::query_as("SELECT id FROM device_groups WHERE guid = ?")
+        .bind(&body.device_group_guid)
+        .fetch_optional(&state.pool)
+        .await?
+        .ok_or_else(|| ApiError::not_found("设备群组不存在"))?;
+    let target_id: i64 = if body.target_type == "user" {
+        let row: Option<(i64,)> = sqlx::query_as("SELECT id FROM users WHERE guid = ?")
+            .bind(&body.target_guid)
+            .fetch_optional(&state.pool)
+            .await?;
+        row.ok_or_else(|| ApiError::not_found("目标用户不存在"))?.0
+    } else if body.target_type == "group" {
+        let row: Option<(i64,)> = sqlx::query_as("SELECT id FROM user_groups WHERE guid = ?")
+            .bind(&body.target_guid)
+            .fetch_optional(&state.pool)
+            .await?;
+        row.ok_or_else(|| ApiError::not_found("目标群组不存在"))?.0
+    } else {
+        return Err(ApiError::bad_request("target_type 須為 user/group"));
+    };
+    sqlx::query(
+        "INSERT IGNORE INTO device_group_access (device_group_id, target_type, target_id)
+         VALUES (?, ?, ?)",
+    )
+    .bind(dg_id.0)
+    .bind(&body.target_type)
+    .bind(target_id)
+    .execute(&state.pool)
+    .await?;
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "device_group_access_add",
+        &format!(
+            "新增設備群組 {} 的存取權限給 {} {}",
+            body.device_group_guid, body.target_type, body.target_guid
+        ),
+    )
+    .await;
+    Ok(Json(json!({})))
+}
+
+/// 移除設備群組存取規則。
+pub async fn remove_device_group_access(
+    State(state): State<AppState>,
+    user: ConsoleUser,
+    Json(body): Json<DeviceGroupAccessReq>,
+) -> Result<Json<Value>, ApiError> {
+    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "groups:update").await?;
+    let dg_id: (i64,) = sqlx::query_as("SELECT id FROM device_groups WHERE guid = ?")
+        .bind(&body.device_group_guid)
+        .fetch_optional(&state.pool)
+        .await?
+        .ok_or_else(|| ApiError::not_found("设备群组不存在"))?;
+    let target_id: i64 = if body.target_type == "user" {
+        let row: Option<(i64,)> = sqlx::query_as("SELECT id FROM users WHERE guid = ?")
+            .bind(&body.target_guid)
+            .fetch_optional(&state.pool)
+            .await?;
+        row.ok_or_else(|| ApiError::not_found("目标用户不存在"))?.0
+    } else if body.target_type == "group" {
+        let row: Option<(i64,)> = sqlx::query_as("SELECT id FROM user_groups WHERE guid = ?")
+            .bind(&body.target_guid)
+            .fetch_optional(&state.pool)
+            .await?;
+        row.ok_or_else(|| ApiError::not_found("目标群组不存在"))?.0
+    } else {
+        return Err(ApiError::bad_request("target_type 須為 user/group"));
+    };
+    sqlx::query(
+        "DELETE FROM device_group_access WHERE device_group_id = ? AND target_type = ? AND target_id = ?",
+    )
+    .bind(dg_id.0)
+    .bind(&body.target_type)
+    .bind(target_id)
+    .execute(&state.pool)
+    .await?;
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "device_group_access_remove",
+        &format!(
+            "移除設備群組 {} 對 {} {} 的存取權限",
+            body.device_group_guid, body.target_type, body.target_guid
+        ),
+    )
+    .await;
     Ok(Json(json!({})))
 }

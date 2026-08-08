@@ -78,6 +78,13 @@ pub async fn create_token(
         .bind(user.0.sub)
         .execute(&state.pool)
         .await?;
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "api_token_create",
+        &format!("建立 API Token {}", body.name.trim()),
+    )
+    .await;
     Ok(Json(
         json!({ "guid": guid, "name": body.name.trim(), "token": token }),
     ))
@@ -103,6 +110,13 @@ pub async fn delete_token(
     if res.rows_affected() == 0 {
         return Err(ApiError::not_found("token 不存在"));
     }
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "api_token_delete",
+        &format!("刪除 API Token {guid}"),
+    )
+    .await;
     Ok(Json(json!({})))
 }
 

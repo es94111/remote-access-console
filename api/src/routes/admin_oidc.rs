@@ -127,6 +127,7 @@ pub async fn set_oidc_config(
     )
     .await?;
     set_setting(&state.pool, K_DISPLAY_NAME, body.oidc_display_name.trim()).await?;
+    super::log_console(&state.pool, user.0.sub, "settings_oidc", "更新 OIDC 設定").await;
     Ok(Json(json!({})))
 }
 

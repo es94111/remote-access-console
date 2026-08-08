@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { AbPeer, AbTag } from '../api';
+import { AbPeer, AbTag, api } from '../api';
 import Icon from './Icon';
 import Modal from './Modal';
 import { EmptyState } from './Feedback';
@@ -34,6 +34,9 @@ export function ShareDialog({ profile, perms, onAdd, onRemove, onClose }: ShareD
   const [target, setTarget] = useState('');
   const [perm, setPerm] = useState('read');
   const [busy, setBusy] = useState(false);
+  const [abPassword, setAbPassword] = useState('');
+  const [pwBusy, setPwBusy] = useState(false);
+  const [pwMsg, setPwMsg] = useState('');
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
@@ -43,6 +46,21 @@ export function ShareDialog({ profile, perms, onAdd, onRemove, onClose }: ShareD
       setTarget('');
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function savePassword(e: React.FormEvent) {
+    e.preventDefault();
+    setPwBusy(true);
+    setPwMsg('');
+    try {
+      await api.setAbPassword(profile.guid, abPassword);
+      setPwMsg('通訊錄級密碼已儲存');
+      setAbPassword('');
+    } catch (err) {
+      setPwMsg(err instanceof Error ? err.message : '儲存密碼失敗');
+    } finally {
+      setPwBusy(false);
     }
   }
 
@@ -82,6 +100,29 @@ export function ShareDialog({ profile, perms, onAdd, onRemove, onClose }: ShareD
             {busy ? '新增中…' : '新增共享'}
           </button>
         </div>
+      </form>
+
+      <form className="stack" onSubmit={savePassword} style={{ marginBottom: 'var(--space-4)' }}>
+        <div className="section__header"><h3 className="section__title">通訊錄級密碼</h3></div>
+        <p className="text-muted text-sm">
+          設定後，使用者從這份共享通訊錄連線時會自動套用此密碼；個別聯絡人可另設設備級密碼優先使用。留空並儲存可清除。
+        </p>
+        <div className="row">
+          <Field
+            label="通訊錄級密碼"
+            type="password"
+            value={abPassword}
+            onChange={(e) => setAbPassword(e.target.value)}
+            autoComplete="new-password"
+            hint="選填。留空表示清除現有密碼。"
+          />
+          <div className="form-actions">
+            <button type="submit" className="btn btn--sm" disabled={pwBusy}>
+              {pwBusy ? '儲存中…' : '儲存密碼'}
+            </button>
+          </div>
+        </div>
+        {pwMsg && <p className="text-sm">{pwMsg}</p>}
       </form>
 
       {perms.length === 0 ? (
@@ -130,7 +171,7 @@ interface ContentDialogProps {
   onClose: () => void;
 }
 
-const EMPTY_PEER: AbPeer = { peer_id: '', alias: '', username: '', hostname: '', platform: '', tags: [] };
+const EMPTY_PEER: AbPeer = { peer_id: '', alias: '', username: '', hostname: '', platform: '', tags: [], password: '', note: '' };
 
 export function ContentDialog({
   profile, tags, peers, onAddTag, onRemoveTag, onAddPeer, onRemovePeer, onClose,
@@ -199,6 +240,8 @@ export function ContentDialog({
             <Field label="別名" value={newPeer.alias} onChange={(e) => setNewPeer({ ...newPeer, alias: e.target.value })} />
             <Field label="帳號" value={newPeer.username} onChange={(e) => setNewPeer({ ...newPeer, username: e.target.value })} />
             <Field label="主機名稱" value={newPeer.hostname} onChange={(e) => setNewPeer({ ...newPeer, hostname: e.target.value })} />
+            <Field label="設備級密碼" type="password" value={newPeer.password || ''} onChange={(e) => setNewPeer({ ...newPeer, password: e.target.value })} autoComplete="new-password" hint="選填。優先於通訊錄級密碼。" />
+            <Field label="備註" value={newPeer.note || ''} onChange={(e) => setNewPeer({ ...newPeer, note: e.target.value })} />
           </div>
           <div className="form-actions">
             <button type="submit" className="btn btn--primary btn--sm" disabled={!newPeer.peer_id.trim()}>

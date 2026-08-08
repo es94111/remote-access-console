@@ -66,6 +66,13 @@ pub async fn set_tfa_enforced(
 ) -> Result<Json<TfaEnforcedOut>, ApiError> {
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "settings:update").await?;
     set_setting(&state.pool, "tfa_enforced", &body.tfa_enforced.to_string()).await?;
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "settings_tfa_enforced",
+        &format!("設定 2FA 強制 = {}", body.tfa_enforced),
+    )
+    .await;
     Ok(Json(TfaEnforcedOut {
         tfa_enforced: body.tfa_enforced,
     }))
@@ -121,6 +128,13 @@ pub async fn set_login_policy(
     )
     .await?;
     set_setting(&state.pool, "login_max_attempts", &attempts.to_string()).await?;
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "settings_login_policy",
+        "更新登入策略",
+    )
+    .await;
     Ok(Json(LoginPolicyOut {
         password_min_length: min_len,
         password_require_special: body.password_require_special,
@@ -185,6 +199,7 @@ pub async fn set_smtp_config(
     if !body.smtp_pass.is_empty() {
         set_setting(&state.pool, "smtp_pass", &body.smtp_pass).await?;
     }
+    super::log_console(&state.pool, user.0.sub, "settings_smtp", "更新 SMTP 設定").await;
     Ok(Json(json!({})))
 }
 
@@ -250,6 +265,13 @@ pub async fn set_audit_retention(
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "settings:update").await?;
     let days = body.days.clamp(1, 3650);
     set_setting(&state.pool, AUDIT_RETENTION_KEY, &days.to_string()).await?;
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "settings_audit_retention",
+        &format!("設定審計日誌保留天數 = {days}"),
+    )
+    .await;
     Ok(Json(json!({ "audit_retention_days": days })))
 }
 
@@ -307,6 +329,13 @@ pub async fn set_other_switches(
         &body.allow_share_ab_cross_group.to_string(),
     )
     .await?;
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "settings_other",
+        "更新其他設定開關",
+    )
+    .await;
     Ok(Json(body))
 }
 
@@ -360,5 +389,12 @@ pub async fn set_deployment_preset(
     set_setting(&state.pool, "preset_alias", body.alias.trim()).await?;
     set_setting(&state.pool, "preset_password", &body.password).await?;
     set_setting(&state.pool, "preset_note", body.note.trim()).await?;
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "settings_deployment_preset",
+        "更新部署預設",
+    )
+    .await;
     Ok(Json(body))
 }

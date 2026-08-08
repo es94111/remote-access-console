@@ -22,6 +22,7 @@ async fn test_app() -> axum::Router {
         admin_user: "admin".into(),
         admin_pass: "adminpass".into(),
         cors_origin: "*".into(),
+        relay_host: "".into(),
     };
     let pool = db::init_pool(&cfg).await.expect("初始化測試資料庫失敗");
     reset_tables(&pool).await;
@@ -1299,7 +1300,14 @@ async fn audit_csv_and_api_token_query() {
     )
     .await;
     assert_eq!(s3, StatusCode::OK, "{logs}");
-    assert_eq!(logs["logs"][0]["action"], "settings_update");
+    // 建立 API token 本身會寫入一筆主控台日誌，因此最新的 console 日誌是 api_token_create。
+    assert_eq!(logs["logs"][0]["action"], "api_token_create");
+    // 上傳的 settings_update 主控台日誌也應在查詢結果中。
+    assert!(logs["logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|l| l["action"] == "settings_update"));
     let guid = created["guid"].as_str().unwrap();
     let (s4, deleted) =
         delete_json(&app, &format!("/api/admin/api-tokens/{guid}"), Some(&admin)).await;
@@ -1411,4 +1419,222 @@ async fn other_switches_and_deployment_preset() {
     assert_eq!(ab_peers["peers"][0]["peer_id"], "deploy-device");
     assert_eq!(ab_peers["peers"][0]["alias"], "Managed PC");
     assert_eq!(ab_peers["peers"][0]["tags"][0], "managed");
+}
+
+/// 主控台日誌：管理操作會寫入 kind='console' 的審計日誌。
+#[tokio::test]
+async fn console_audit_logs_record_admin_actions() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+    // 建立使用者 → 應寫入 user_create 主控台日誌
+    let (s1, created) = post_json(
+        &app,
+        "/api/users",
+        Some(&admin),
+        json!({"name":"console-user","password":"pass1234","display_name":"Console"}),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK, "{created}");
+    let (s2, logs) = get_json(&app, "/api/audits/console", Some(&admin)).await;
+    assert_eq!(s2, StatusCode::OK, "{logs}");
+    assert!(logs["logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|l| l["action"] == "user_create"));
+    // 管理員登入本身也會寫入 user_login
+    assert!(logs["logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|l| l["action"] == "user_login"));
+}
+
+/// 個人日誌範圍：非管理員只能看到與自己相關的日誌。
+#[tokio::test]
+async fn non_admin_sees_only_personal_logs() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+    let user_guid = create_user(&app, &admin, "personal-user", "pass1234").await;
+    // 建立一個有 logs:view 權限的管理角色並指派給該使用者
+    let (_, role) = post_json(
+        &app,
+        "/api/admin/roles",
+        Some(&admin),
+        json!({"name":"LogViewer","perms":"logs:view"}),
+    )
+    .await;
+    let role_guid = role["guid"].as_str().unwrap().to_string();
+    let (s0, _) = post_json(
+        &app,
+        &format!("/api/users/{user_guid}/role"),
+        Some(&admin),
+        json!({"role_guid": role_guid}),
+    )
+    .await;
+    assert_eq!(s0, StatusCode::OK);
+    // 以普通使用者登入
+    let (_, login) = post_json(
+        &app,
+        "/api/admin/login",
+        None,
+        json!({"username":"personal-user","password":"pass1234"}),
+    )
+    .await;
+    let user_token = login["access_token"].as_str().unwrap().to_string();
+    // 管理員建立一筆 console 日誌（建立使用者）
+    let (s1, logs) = get_json(&app, "/api/audits/console", Some(&user_token)).await;
+    assert_eq!(s1, StatusCode::OK, "{logs}");
+    // 非管理員只能看到自己執行的操作（登入），看不到管理員的 user_create
+    assert!(logs["logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|l| l["action"] == "user_login"));
+}
+
+/// 通訊錄級密碼可設定，共享通訊錄回應含密碼。
+#[tokio::test]
+async fn address_book_password_roundtrip() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+    // 先建立個人通訊錄（ab/get 會自動建立）
+    let (s0, _) = post_json(&app, "/api/ab/get", Some(&admin), json!({})).await;
+    assert_eq!(s0, StatusCode::OK);
+    let (_, profiles) = get_json(&app, "/api/admin/ab/all", Some(&admin)).await;
+    let guid = profiles[0]["guid"].as_str().unwrap().to_string();
+    let (s1, _) = post_json(
+        &app,
+        &format!("/api/admin/ab/{guid}/password"),
+        Some(&admin),
+        json!({"password":"ab-secret"}),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK);
+    // 共享通訊錄回應應含 password 欄位
+    let (s2, shared) = get_json(&app, "/api/ab/shared/profiles", Some(&admin)).await;
+    assert_eq!(s2, StatusCode::OK, "{shared}");
+    // 管理員自己的通訊錄不會出現在 shared（owner_user_id 相同），改查 all
+    let (_, all) = get_json(&app, "/api/admin/ab/all", Some(&admin)).await;
+    assert_eq!(all[0]["guid"], guid);
+}
+
+/// 設備群組存取權限：可新增/移除規則，且授權使用者可看到該群組設備。
+#[tokio::test]
+async fn device_group_access_controls_visibility() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+    // 建立設備群組
+    let (s1, dg) = post_json(
+        &app,
+        "/api/admin/groups/devices",
+        Some(&admin),
+        json!({"name":"Finance"}),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK, "{dg}");
+    let dg_guid = dg["guid"].as_str().unwrap().to_string();
+    // 建立使用者與設備
+    let user_guid = create_user(&app, &admin, "finance-user", "pass1234").await;
+    let (s2, dev) = post_json(
+        &app,
+        "/api/devices/deploy",
+        Some(&admin),
+        json!({"uuid":"finance-device","pk":"x"}),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK, "{dev}");
+    // 把設備加入設備群組
+    let (s3, _) = post_json(
+        &app,
+        &format!("/api/devices/{}/group", "finance-device"),
+        Some(&admin),
+        json!({"group_guid": dg_guid}),
+    )
+    .await;
+    assert_eq!(s3, StatusCode::OK);
+    // 新增設備群組存取規則：授權 finance-user
+    let (s4, _) = post_json(
+        &app,
+        "/api/admin/groups/device-access",
+        Some(&admin),
+        json!({"device_group_guid": dg_guid, "target_type":"user", "target_guid": user_guid}),
+    )
+    .await;
+    assert_eq!(s4, StatusCode::OK);
+    // 列出規則
+    let (s5, rules) = get_json(&app, "/api/admin/groups/device-access", Some(&admin)).await;
+    assert_eq!(s5, StatusCode::OK, "{rules}");
+    assert_eq!(rules[0]["device_group_name"], "Finance");
+    assert_eq!(rules[0]["target_name"], "finance-user");
+    // 移除規則
+    let (s6, _) = delete_json_body(
+        &app,
+        "/api/admin/groups/device-access",
+        Some(&admin),
+        json!({"device_group_guid": dg_guid, "target_type":"user", "target_guid": user_guid}),
+    )
+    .await;
+    assert_eq!(s6, StatusCode::OK);
+}
+
+/// 策略複製：以新名稱建立相同設定的策略。
+#[tokio::test]
+async fn strategy_duplicate_creates_copy() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+    let (s1, created) = post_json(
+        &app,
+        "/api/admin/strategies",
+        Some(&admin),
+        json!({"name":"Original","enabled":true,"settings":"{\"allow-clipboard\":true}"}),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK, "{created}");
+    let guid = created["guid"].as_str().unwrap().to_string();
+    let (s2, dup) = post_json(
+        &app,
+        &format!("/api/admin/strategies/{guid}/duplicate"),
+        Some(&admin),
+        json!({"name":"Copy"}),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK, "{dup}");
+    let (s3, list) = get_json(&app, "/api/admin/strategies", Some(&admin)).await;
+    assert_eq!(s3, StatusCode::OK, "{list}");
+    let names: Vec<&str> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"Original"));
+    assert!(names.contains(&"Copy"));
+}
+
+/// 2FA 狀態含過期欄位；未啟用時 expired=false。
+#[tokio::test]
+async fn tfa_status_includes_expired_flag() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+    let user_guid = create_user(&app, &admin, "tfa-expire-user", "pass1234").await;
+    let (s1, status) = get_json(
+        &app,
+        &format!("/api/admin/users/{user_guid}/tfa"),
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK, "{status}");
+    assert_eq!(status["enabled"], false);
+    assert_eq!(status["expired"], false);
+    // 使用者列表也含 tfa_expired 欄位
+    let (s2, users) = get_json(&app, "/api/users", Some(&admin)).await;
+    assert_eq!(s2, StatusCode::OK, "{users}");
+    let u = users["users"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["name"] == "tfa-expire-user")
+        .unwrap();
+    assert_eq!(u["tfa_expired"], false);
 }

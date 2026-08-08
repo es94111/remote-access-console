@@ -680,10 +680,15 @@ pub async fn accessible_peers(
              LEFT JOIN group_access ga
                ON ga.from_group_id = me.group_id AND ga.to_group_id = owner.group_id
              LEFT JOIN device_groups dg ON dg.id = d.device_group_id
+             LEFT JOIN device_group_access dga
+               ON dga.device_group_id = d.device_group_id
+              AND (dga.target_type = 'user' AND dga.target_id = me.id
+                   OR dga.target_type = 'group' AND dga.target_id = me.group_id)
              WHERE d.status = ?
                AND (owner.id = me.id
                     OR (me.group_id IS NOT NULL AND owner.group_id = me.group_id)
-                    OR ga.id IS NOT NULL)
+                    OR ga.id IS NOT NULL
+                    OR dga.id IS NOT NULL)
              ORDER BY d.guid",
         )
         .bind(auth.0.sub)
@@ -747,9 +752,14 @@ pub async fn accessible_device_groups(
              JOIN users me ON me.id = ?
              LEFT JOIN group_access ga
                ON ga.from_group_id = me.group_id AND ga.to_group_id = owner.group_id
+             LEFT JOIN device_group_access dga
+               ON dga.device_group_id = dg.id
+              AND (dga.target_type = 'user' AND dga.target_id = me.id
+                   OR dga.target_type = 'group' AND dga.target_id = me.group_id)
              WHERE owner.id = me.id
                 OR (me.group_id IS NOT NULL AND owner.group_id = me.group_id)
                 OR ga.id IS NOT NULL
+                OR dga.id IS NOT NULL
              ORDER BY dg.name",
         )
         .bind(auth.0.sub)
@@ -892,6 +902,47 @@ pub async fn audit_console(
 ) -> Result<StatusCode, ApiError> {
     insert_audit(&state, "console", &body).await?;
     Ok(StatusCode::OK)
+}
+
+/// 產生用戶端設定（config.json 內容）。
+/// 提供給後台「自訂用戶端」一鍵下載，替代手動填寫 ID 伺服器 / Relay / Key。
+/// 管理員需要 settings:view 權限。
+pub async fn client_config(
+    State(state): State<AppState>,
+    user: super::ConsoleUser,
+) -> Result<axum::response::Response, ApiError> {
+    let _ = super::require_perm(&state.pool, user.0.sub, user.0.is_admin, "settings:view").await?;
+    let relay_host = state.cfg.relay_host.clone();
+    if relay_host.is_empty() {
+        return Err(ApiError::bad_request(
+            "RELAY_HOST 尚未設定，無法產生用戶端設定",
+        ));
+    }
+    // RustDesk 用戶端設定格式（對應官方 custom client generator 的 config）
+    let config = json!({
+        "host": relay_host,
+        "key": "", // 由管理員自行填寫 hbbs 公鑰，或留空
+        "api": format!("http://{}:21114", relay_host),
+        "custom-rendezvous-server": relay_host,
+        "relay-server": relay_host,
+        "no-pin": false,
+    });
+    let body = config.to_string();
+    use axum::response::IntoResponse;
+    Ok((
+        [
+            (
+                axum::http::header::CONTENT_TYPE,
+                "application/json".to_string(),
+            ),
+            (
+                axum::http::header::CONTENT_DISPOSITION,
+                "attachment; filename=\"config.json\"".to_string(),
+            ),
+        ],
+        body,
+    )
+        .into_response())
 }
 
 // ---------- 內部輔助 ----------
@@ -1488,4 +1539,73 @@ async fn detect_brute_force(state: &AppState, username: &str) {
         .execute(&state.pool)
         .await;
     }
+
+    // 警報擴充：
+    // 1) 連續 30 次以上嘗試登入（同帳號，不限時間窗，累計最近 24 小時）
+    // 2) 1 小時內多次嘗試登入（≥ 10 次）
+    let detail_30 = format!("连续30次以上尝试登录: {}", username);
+    let count_30: (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM audit_logs
+         WHERE kind = 'alarm' AND action = 'brute_force_30'
+           AND detail = ? AND created_at > NOW() - INTERVAL 1 DAY",
+    )
+    .bind(&detail_30)
+    .fetch_one(&state.pool)
+    .await
+    .unwrap_or((0,));
+    if failed_24h(state, username).await >= 30 && count_30.0 == 0 {
+        let _ = sqlx::query(
+            "INSERT INTO audit_logs (kind, action, detail) VALUES ('alarm', 'brute_force_30', ?)",
+        )
+        .bind(&detail_30)
+        .execute(&state.pool)
+        .await;
+    }
+
+    let detail_1h = format!("1小时内多次尝试登录: {}", username);
+    let count_1h: (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM audit_logs
+         WHERE kind = 'alarm' AND action = 'brute_force_1h'
+           AND detail = ? AND created_at > NOW() - INTERVAL 1 DAY",
+    )
+    .bind(&detail_1h)
+    .fetch_one(&state.pool)
+    .await
+    .unwrap_or((0,));
+    if failed_1h(state, username).await >= 10 && count_1h.0 == 0 {
+        let _ = sqlx::query(
+            "INSERT INTO audit_logs (kind, action, detail) VALUES ('alarm', 'brute_force_1h', ?)",
+        )
+        .bind(&detail_1h)
+        .execute(&state.pool)
+        .await;
+    }
+}
+
+/// 統計該帳號最近 24 小時失敗登入次數。
+async fn failed_24h(state: &AppState, username: &str) -> i64 {
+    let count: (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM audit_logs
+         WHERE kind = 'conn' AND action = 'login_failed'
+           AND detail = ? AND created_at > NOW() - INTERVAL 24 HOUR",
+    )
+    .bind(format!("username={}", username))
+    .fetch_one(&state.pool)
+    .await
+    .unwrap_or((0,));
+    count.0
+}
+
+/// 統計該帳號最近 1 小時失敗登入次數。
+async fn failed_1h(state: &AppState, username: &str) -> i64 {
+    let count: (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM audit_logs
+         WHERE kind = 'conn' AND action = 'login_failed'
+           AND detail = ? AND created_at > NOW() - INTERVAL 1 HOUR",
+    )
+    .bind(format!("username={}", username))
+    .fetch_one(&state.pool)
+    .await
+    .unwrap_or((0,));
+    count.0
 }

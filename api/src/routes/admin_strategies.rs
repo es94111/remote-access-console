@@ -80,6 +80,13 @@ pub async fn create_strategy(
         .bind(&settings)
         .execute(&state.pool)
         .await?;
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "strategy_create",
+        &format!("建立策略 {}", body.name.trim()),
+    )
+    .await;
     Ok(Json(json!({ "guid": guid })))
 }
 
@@ -115,6 +122,13 @@ pub async fn update_strategy(
     if res.rows_affected() == 0 {
         return Err(ApiError::not_found("策略不存在"));
     }
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "strategy_update",
+        &format!("更新策略 {}", body.name.trim()),
+    )
+    .await;
     Ok(Json(json!({})))
 }
 
@@ -138,7 +152,65 @@ pub async fn delete_strategy(
     if res.rows_affected() == 0 {
         return Err(ApiError::not_found("策略不存在"));
     }
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "strategy_delete",
+        &format!("刪除策略 {guid}"),
+    )
+    .await;
     Ok(Json(json!({})))
+}
+
+/// 複製策略：以新名稱建立相同設定的新策略（不複製指派關係）。
+pub async fn duplicate_strategy(
+    State(state): State<AppState>,
+    user: ConsoleUser,
+    Path(guid): Path<String>,
+    Json(body): Json<DuplicateStrategyReq>,
+) -> Result<Json<Value>, ApiError> {
+    let _ = require_perm(
+        &state.pool,
+        user.0.sub,
+        user.0.is_admin,
+        "strategies:create",
+    )
+    .await?;
+    let src: Option<(String, bool, String)> =
+        sqlx::query_as("SELECT name, enabled, settings FROM strategies WHERE guid = ?")
+            .bind(&guid)
+            .fetch_optional(&state.pool)
+            .await?;
+    let Some((src_name, enabled, settings)) = src else {
+        return Err(ApiError::not_found("策略不存在"));
+    };
+    let new_name = if body.name.trim().is_empty() {
+        format!("{} (複本)", src_name)
+    } else {
+        body.name.trim().to_string()
+    };
+    let new_guid = uuid::Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO strategies (guid, name, enabled, settings) VALUES (?, ?, ?, ?)")
+        .bind(&new_guid)
+        .bind(&new_name)
+        .bind(enabled)
+        .bind(&settings)
+        .execute(&state.pool)
+        .await?;
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "strategy_duplicate",
+        &format!("複製策略 {guid} 為 {new_name}"),
+    )
+    .await;
+    Ok(Json(json!({ "guid": new_guid })))
+}
+
+#[derive(Deserialize)]
+pub struct DuplicateStrategyReq {
+    #[serde(default)]
+    pub name: String,
 }
 
 /// 指派策略給使用者/設備/設備群組。每個目標同時只受一個策略管理。
@@ -208,6 +280,16 @@ pub async fn assign_strategy(
             ))
         }
     }
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "strategy_assign",
+        &format!(
+            "指派策略 {guid} 給 {} {}",
+            body.target_type, body.target_guid
+        ),
+    )
+    .await;
     Ok(Json(json!({})))
 }
 
@@ -215,7 +297,7 @@ pub async fn assign_strategy(
 pub async fn unassign_strategy(
     State(state): State<AppState>,
     user: ConsoleUser,
-    Path(_guid): Path<String>,
+    Path(guid): Path<String>,
     Json(body): Json<AssignReq>,
 ) -> Result<Json<Value>, ApiError> {
     let _ = require_perm(
@@ -260,6 +342,16 @@ pub async fn unassign_strategy(
             ))
         }
     }
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "strategy_unassign",
+        &format!(
+            "移除策略 {guid} 對 {} {} 的指派",
+            body.target_type, body.target_guid
+        ),
+    )
+    .await;
     Ok(Json(json!({})))
 }
 

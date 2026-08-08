@@ -116,6 +116,7 @@ pub async fn list_users(
             bool,
             i8,
             bool,
+            Option<chrono::NaiveDateTime>,
             bool,
             Option<i64>,
             Option<String>,
@@ -125,7 +126,7 @@ pub async fn list_users(
         ),
     >(
         "SELECT u.guid, u.name, u.display_name, u.avatar, u.email, u.note,
-                u.is_admin, u.status, u.tfa_enabled, u.email_verified, u.group_id,
+                u.is_admin, u.status, u.tfa_enabled, u.tfa_enabled_at, u.email_verified, u.group_id,
                 g.name AS group_name, u.role_id, u.token_version, u.ip_whitelist
          FROM users u
          LEFT JOIN user_groups g ON g.id = u.group_id
@@ -133,6 +134,7 @@ pub async fn list_users(
     )
     .fetch_all(&state.pool)
     .await?;
+    let now = chrono::Utc::now().naive_utc();
     let users: Vec<UserOut> = rows
         .into_iter()
         .map(
@@ -146,6 +148,7 @@ pub async fn list_users(
                 is_admin,
                 status,
                 tfa_enabled,
+                tfa_enabled_at,
                 email_verified,
                 group_id,
                 group_name,
@@ -162,6 +165,9 @@ pub async fn list_users(
                 is_admin,
                 status,
                 tfa_enabled,
+                // 已啟用且啟用時間超過 180 天視為已過期
+                tfa_expired: tfa_enabled
+                    && tfa_enabled_at.is_some_and(|t| (now - t).num_days() > 180),
                 email_verified,
                 group_id,
                 group_name,
@@ -210,6 +216,13 @@ pub async fn create_user(
     .execute(&state.pool)
     .await?;
 
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "user_create",
+        &format!("建立使用者 {}", body.name),
+    )
+    .await;
     Ok(Json(json!({ "guid": guid })))
 }
 
@@ -226,6 +239,13 @@ pub async fn delete_user(
     if res.rows_affected() == 0 {
         return Err(ApiError::not_found("用户不存在"));
     }
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "user_delete",
+        &format!("刪除使用者 {guid}"),
+    )
+    .await;
     Ok(Json(json!({})))
 }
 
@@ -254,6 +274,13 @@ pub async fn disable_user(
     )
     .await?;
     set_user_status(&state, &guid, 0).await?;
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "user_disable",
+        &format!("停用使用者 {guid}"),
+    )
+    .await;
     Ok(Json(json!({})))
 }
 
@@ -270,6 +297,13 @@ pub async fn enable_user(
     )
     .await?;
     set_user_status(&state, &guid, 1).await?;
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "user_enable",
+        &format!("啟用使用者 {guid}"),
+    )
+    .await;
     Ok(Json(json!({})))
 }
 
@@ -312,6 +346,13 @@ pub async fn assign_user_group(
     if res.rows_affected() == 0 {
         return Err(ApiError::not_found("用户不存在"));
     }
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "user_update_group",
+        &format!("變更使用者 {guid} 的群組"),
+    )
+    .await;
     Ok(Json(json!({})))
 }
 
@@ -335,6 +376,13 @@ pub async fn force_logout(
     if res.rows_affected() == 0 {
         return Err(ApiError::not_found("用户不存在"));
     }
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "user_force_logout",
+        &format!("強制登出使用者 {guid}"),
+    )
+    .await;
     Ok(Json(json!({})))
 }
 
@@ -377,6 +425,13 @@ pub async fn assign_user_role(
     if res.rows_affected() == 0 {
         return Err(ApiError::not_found("用户不存在"));
     }
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "user_update_role",
+        &format!("變更使用者 {guid} 的管理角色"),
+    )
+    .await;
     Ok(Json(json!({})))
 }
 
@@ -408,5 +463,12 @@ pub async fn set_ip_whitelist(
     if res.rows_affected() == 0 {
         return Err(ApiError::not_found("用户不存在"));
     }
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "user_update_ip_whitelist",
+        &format!("變更使用者 {guid} 的 IP 白名單"),
+    )
+    .await;
     Ok(Json(json!({})))
 }
