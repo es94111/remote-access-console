@@ -145,15 +145,21 @@ pub async fn set_login_policy(
 /// SMTP 設定（不回傳密碼明文，密碼僅供寫入）。
 #[derive(Serialize, Deserialize)]
 pub struct SmtpConfigOut {
+    /// 提供者：`smtp` 或 `zeabur`
+    pub provider: String,
     pub smtp_host: String,
     pub smtp_port: u16,
     pub smtp_user: String,
     pub smtp_from: String,
-    /// 是否已設定 from 位址（代表 SMTP 可用）
+    /// Zeabur 寄件人（已驗證網域位址）
+    pub zeabur_from: String,
+    /// 是否已設定 Zeabur API Key（不回傳明文）
+    pub has_zeabur_key: bool,
+    /// 是否已設定（代表寄信可用）
     pub configured: bool,
 }
 
-/// 讀取 SMTP 設定（不回傳 smtp_pass）。
+/// 讀取 SMTP 設定（不回傳 smtp_pass / zeabur_api_key）。
 pub async fn get_smtp_config(
     State(state): State<AppState>,
     user: ConsoleUser,
@@ -162,17 +168,22 @@ pub async fn get_smtp_config(
     let cfg = crate::smtp::SmtpConfig::load(&state.pool).await;
     let configured = cfg.is_configured();
     Ok(Json(SmtpConfigOut {
+        provider: cfg.provider,
         smtp_host: cfg.host,
         smtp_port: cfg.port,
         smtp_user: cfg.user,
         smtp_from: cfg.from,
+        zeabur_from: cfg.zeabur_from,
+        has_zeabur_key: !cfg.zeabur_api_key.is_empty(),
         configured,
     }))
 }
 
-/// 寫入 SMTP 設定。pass 可留空表示不變更。
+/// 寫入 SMTP 設定。pass / zeabur_api_key 可留空表示不變更。
 #[derive(Deserialize)]
 pub struct SmtpConfigSetReq {
+    #[serde(default)]
+    pub provider: String,
     #[serde(default)]
     pub smtp_host: String,
     pub smtp_port: u16,
@@ -182,6 +193,10 @@ pub struct SmtpConfigSetReq {
     pub smtp_pass: String,
     #[serde(default)]
     pub smtp_from: String,
+    #[serde(default)]
+    pub zeabur_api_key: String,
+    #[serde(default)]
+    pub zeabur_from: String,
 }
 
 /// 設定 SMTP。
@@ -191,15 +206,32 @@ pub async fn set_smtp_config(
     Json(body): Json<SmtpConfigSetReq>,
 ) -> Result<Json<Value>, ApiError> {
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "settings:update").await?;
+    let provider = if body.provider == "zeabur" {
+        "zeabur"
+    } else {
+        "smtp"
+    };
+    set_setting(&state.pool, "smtp_provider", provider).await?;
     set_setting(&state.pool, "smtp_host", &body.smtp_host).await?;
     set_setting(&state.pool, "smtp_port", &body.smtp_port.to_string()).await?;
     set_setting(&state.pool, "smtp_user", &body.smtp_user).await?;
     set_setting(&state.pool, "smtp_from", &body.smtp_from).await?;
+    set_setting(&state.pool, "zeabur_from", &body.zeabur_from).await?;
     // pass 留空則保留原值
     if !body.smtp_pass.is_empty() {
         set_setting(&state.pool, "smtp_pass", &body.smtp_pass).await?;
     }
-    super::log_console(&state.pool, user.0.sub, "settings_smtp", "更新 SMTP 設定").await;
+    // zeabur_api_key 留空則保留原值
+    if !body.zeabur_api_key.is_empty() {
+        set_setting(&state.pool, "zeabur_api_key", &body.zeabur_api_key).await?;
+    }
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "settings_smtp",
+        &format!("更新寄信設定（提供者：{provider}）"),
+    )
+    .await;
     Ok(Json(json!({})))
 }
 
@@ -209,7 +241,7 @@ pub struct SmtpTestReq {
     pub to: String,
 }
 
-/// 測試 SMTP 寄信。回寄到指定信箱（或自己）的測試郵件。
+/// 測試寄信。回寄到指定信箱（或自己）的測試郵件；Zeabur 提供者回傳 email_id。
 pub async fn test_smtp(
     State(state): State<AppState>,
     user: ConsoleUser,
@@ -218,22 +250,118 @@ pub async fn test_smtp(
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "settings:update").await?;
     let cfg = crate::smtp::SmtpConfig::load(&state.pool).await;
     if !cfg.is_configured() {
-        return Err(ApiError::bad_request("SMTP 尚未設定完成"));
+        return Err(ApiError::bad_request("寄信設定尚未完成"));
     }
     let to = if body.to.trim().is_empty() {
-        cfg.from.clone()
+        if cfg.provider == "zeabur" {
+            cfg.zeabur_from.clone()
+        } else {
+            cfg.from.clone()
+        }
     } else {
         body.to.trim().to_string()
     };
-    crate::smtp::send_email(
+    let email_id = crate::smtp::send_email(
         &cfg,
         &to,
-        "RustDesk SMTP 測試",
-        "這是一封測試郵件，若你收到代表 SMTP 設定正確。",
+        "RustDesk 寄信測試",
+        "這是一封測試郵件，若你收到代表寄信設定正確。",
     )
     .await
     .map_err(|e| ApiError::bad_request(e.to_string()))?;
-    Ok(Json(json!({ "sent": true, "to": to })))
+    // 寫入寄信紀錄
+    let _ = sqlx::query(
+        "INSERT INTO email_logs (email_id, provider, recipient, subject, status)
+         VALUES (?, ?, ?, 'RustDesk 寄信測試', 'sent')",
+    )
+    .bind(email_id.clone().unwrap_or_default())
+    .bind(&cfg.provider)
+    .bind(&to)
+    .execute(&state.pool)
+    .await;
+    Ok(Json(json!({
+        "sent": true,
+        "to": to,
+        "email_id": email_id.unwrap_or_default(),
+    })))
+}
+
+/// 寄信紀錄（含 Zeabur 即時狀態）。
+#[derive(Serialize)]
+pub struct EmailLogOut {
+    pub id: i64,
+    pub email_id: String,
+    pub provider: String,
+    pub recipient: String,
+    pub subject: String,
+    pub status: String,
+    pub created_at: String,
+}
+
+/// 列出最近寄信紀錄（最多 100 筆）。
+pub async fn list_email_logs(
+    State(state): State<AppState>,
+    user: ConsoleUser,
+) -> Result<Json<Value>, ApiError> {
+    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "settings:view").await?;
+    let rows: Vec<(
+        i64,
+        String,
+        String,
+        String,
+        String,
+        String,
+        chrono::NaiveDateTime,
+    )> = sqlx::query_as(
+        "SELECT id, email_id, provider, recipient, subject, status, created_at
+             FROM email_logs ORDER BY id DESC LIMIT 100",
+    )
+    .fetch_all(&state.pool)
+    .await?;
+    let logs: Vec<EmailLogOut> = rows
+        .into_iter()
+        .map(
+            |(id, email_id, provider, recipient, subject, status, created_at)| EmailLogOut {
+                id,
+                email_id,
+                provider,
+                recipient,
+                subject,
+                status,
+                created_at: created_at.to_string(),
+            },
+        )
+        .collect();
+    Ok(Json(json!({ "logs": logs })))
+}
+
+/// 查詢單筆寄信紀錄的 Zeabur 即時狀態。
+pub async fn email_log_status(
+    State(state): State<AppState>,
+    user: ConsoleUser,
+    axum::extract::Path(id): axum::extract::Path<i64>,
+) -> Result<Json<Value>, ApiError> {
+    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "settings:view").await?;
+    let row: Option<(String, String)> =
+        sqlx::query_as("SELECT email_id, provider FROM email_logs WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&state.pool)
+            .await?;
+    let Some((email_id, provider)) = row else {
+        return Err(ApiError::not_found("寄信紀錄不存在"));
+    };
+    if provider != "zeabur" || email_id.is_empty() {
+        return Ok(Json(
+            json!({ "id": id, "provider": provider, "status": "sent" }),
+        ));
+    }
+    let cfg = crate::smtp::SmtpConfig::load(&state.pool).await;
+    let detail = crate::smtp::zeabur_email_status(&cfg, &email_id)
+        .await
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    Ok(Json(
+        json!({ "id": id, "provider": provider, "email_id": email_id, "detail": detail }),
+    ))
 }
 
 #[derive(Deserialize)]

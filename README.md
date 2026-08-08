@@ -136,6 +136,10 @@ npm run build # 產出 dist/
 | `LDAP_USER_FILTER` | (uid={}) | LDAP 使用者篩選器（後台未設定時作為 fallback） |
 | `LDAP_DISPLAY_NAME_ATTR` | cn | LDAP 顯示名稱屬性（後台未設定時作為 fallback） |
 | `RELAY_HOST` | - | 中繼主機（給 hbbs 用） |
+| `RELAY_SERVERS` | - | 中繼伺服器清單（JSON 陣列，後台未設定時作為 fallback） |
+| `SMTP_PROVIDER` | smtp | 寄信提供者（smtp/zeabur） |
+| `ZEABUR_API_KEY` | - | Zeabur Email API 金鑰（後台未設定時作為 fallback） |
+| `ZEABUR_FROM` | - | Zeabur 寄件人（已驗證網域，後台未設定時作為 fallback） |
 
 ## 測試
 
@@ -237,9 +241,19 @@ Web 主控台的管理操作（使用者/設備/群組/角色/策略/2FA/通訊�
 
 「設定」頁可設定密碼最小長度、是否需特殊字元、以及 5 分鐘內最大失敗登入次數（超過則暫時鎖定）。
 
-### SMTP
+### 寄信（SMTP / Zeabur Email）
 
-「設定」頁可設定 SMTP（主機/埠/帳號/密碼/寄件人），供 Email 驗證碼登入使用，並可測試寄信。亦可用環境變數設定。
+「設定」頁可設定寄信方式：
+- **SMTP**：主機/埠/帳號/密碼/寄件人。
+- **Zeabur Email**：以 Zeabur 的 REST API 寄信（需在 Zeabur 建立 API 金鑰並驗證寄件網域），不需自行架設 SMTP。
+
+寄出的信件會留下紀錄（「寄信紀錄」卡片），Zeabur 提供者可查詢每封信的即時寄送狀態。Email 登入驗證碼與系統通知皆使用此設定，並可測試寄信。亦可用環境變數設定。
+
+### 中繼伺服器設定
+
+「設定」頁可管理一台或多台**中繼伺服器**（主機、連接埠與備註），並自動產生給 hbbs 使用的 `-r` 啟動參數（如 `hbbs -r relay1.example.com,relay2.example.com:21118`）。「自訂用戶端設定」下載會優先使用此清單的第一台。
+
+> 多台中繼的地理位置自動選擇（依使用者位置選最近的中繼）需要 Pro 版 hbbs；使用 OSS hbbs 時，此設定主要用於用戶端設定下載與後台管理。
 
 ## 架構限制（與官方 Server Pro 的差異）
 
@@ -248,6 +262,6 @@ Web 主控台的管理操作（使用者/設備/群組/角色/策略/2FA/通訊�
 - **連線中斷**：官方需 Pro 版 hbbs 接受主控台的斷線指令，OSS hbbs 無此通道。
 - **rendezvous 層存取控制**：官方在 hbbs 層查庫強制存取控制；本專案只能在 API 登入層做，實際打洞/中繼仍由 OSS hbbs 放行。
 - **策略與控制角色執行**：後台 CRUD、指派與資料儲存已完成，但用戶端同步及真正的遠端權限強制需要 Pro 版 hbbs。
-- **多 Relay 與自訂用戶端建置**：需要額外的 hbbs/hbbr 排程、建置服務或官方 Pro 元件，本專案目前未提供。
+- **多 Relay 的地理位置自動選擇**：後台可管理多台中繼伺服器清單並產生 hbbs 啟動參數，但依使用者位置自動選最近中繼需要 Pro 版 hbbs；OSS hbbs 僅使用清單中的中繼。
 
 OIDC、LDAP、審計 CSV/API Token、連線備註、通訊錄回收站與部署預設由 API 層處理，可在本專案架構內完整生效。

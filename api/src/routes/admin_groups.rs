@@ -61,7 +61,7 @@ pub async fn create_user_group(
 ) -> Result<Json<Value>, ApiError> {
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "groups:create").await?;
     if body.name.is_empty() {
-        return Err(ApiError::bad_request("name 不能为空"));
+        return Err(ApiError::bad_request("name 不能為空"));
     }
     let guid = uuid::Uuid::new_v4().to_string();
     sqlx::query("INSERT INTO user_groups (guid, name, note) VALUES (?, ?, ?)")
@@ -95,7 +95,7 @@ pub async fn delete_user_group(
         .execute(&state.pool)
         .await?;
     if res.rows_affected() == 0 {
-        return Err(ApiError::not_found("用户群组不存在"));
+        return Err(ApiError::not_found("使用者群組不存在"));
     }
     super::log_console(
         &state.pool,
@@ -151,7 +151,7 @@ pub async fn create_device_group(
 ) -> Result<Json<Value>, ApiError> {
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "groups:create").await?;
     if body.name.is_empty() {
-        return Err(ApiError::bad_request("name 不能为空"));
+        return Err(ApiError::bad_request("name 不能為空"));
     }
     let guid = uuid::Uuid::new_v4().to_string();
     sqlx::query("INSERT INTO device_groups (guid, name, note) VALUES (?, ?, ?)")
@@ -185,7 +185,7 @@ pub async fn delete_device_group(
         .execute(&state.pool)
         .await?;
     if res.rows_affected() == 0 {
-        return Err(ApiError::not_found("设备群组不存在"));
+        return Err(ApiError::not_found("設備群組不存在"));
     }
     super::log_console(
         &state.pool,
@@ -250,18 +250,18 @@ pub async fn add_access(
 ) -> Result<Json<Value>, ApiError> {
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "groups:update").await?;
     if body.from_group_guid == body.to_group_guid {
-        return Err(ApiError::bad_request("不能设置群组访问自身"));
+        return Err(ApiError::bad_request("不能設定群組存取自身"));
     }
     let from_id: (i64,) = sqlx::query_as("SELECT id FROM user_groups WHERE guid = ?")
         .bind(&body.from_group_guid)
         .fetch_optional(&state.pool)
         .await?
-        .ok_or_else(|| ApiError::not_found("来源群组不存在"))?;
+        .ok_or_else(|| ApiError::not_found("來源群組不存在"))?;
     let to_id: (i64,) = sqlx::query_as("SELECT id FROM user_groups WHERE guid = ?")
         .bind(&body.to_group_guid)
         .fetch_optional(&state.pool)
         .await?
-        .ok_or_else(|| ApiError::not_found("目标群组不存在"))?;
+        .ok_or_else(|| ApiError::not_found("目標群組不存在"))?;
 
     sqlx::query("INSERT IGNORE INTO group_access (from_group_id, to_group_id) VALUES (?, ?)")
         .bind(from_id.0)
@@ -292,12 +292,12 @@ pub async fn remove_access(
         .bind(&body.from_group_guid)
         .fetch_optional(&state.pool)
         .await?
-        .ok_or_else(|| ApiError::not_found("来源群组不存在"))?;
+        .ok_or_else(|| ApiError::not_found("來源群組不存在"))?;
     let to_id: (i64,) = sqlx::query_as("SELECT id FROM user_groups WHERE guid = ?")
         .bind(&body.to_group_guid)
         .fetch_optional(&state.pool)
         .await?
-        .ok_or_else(|| ApiError::not_found("目标群组不存在"))?;
+        .ok_or_else(|| ApiError::not_found("目標群組不存在"))?;
 
     sqlx::query("DELETE FROM group_access WHERE from_group_id = ? AND to_group_id = ?")
         .bind(from_id.0)
@@ -384,19 +384,20 @@ pub async fn add_device_group_access(
         .bind(&body.device_group_guid)
         .fetch_optional(&state.pool)
         .await?
-        .ok_or_else(|| ApiError::not_found("设备群组不存在"))?;
+        .ok_or_else(|| ApiError::not_found("設備群組不存在"))?;
     let target_id: i64 = if body.target_type == "user" {
         let row: Option<(i64,)> = sqlx::query_as("SELECT id FROM users WHERE guid = ?")
             .bind(&body.target_guid)
             .fetch_optional(&state.pool)
             .await?;
-        row.ok_or_else(|| ApiError::not_found("目标用户不存在"))?.0
+        row.ok_or_else(|| ApiError::not_found("目標使用者不存在"))?
+            .0
     } else if body.target_type == "group" {
         let row: Option<(i64,)> = sqlx::query_as("SELECT id FROM user_groups WHERE guid = ?")
             .bind(&body.target_guid)
             .fetch_optional(&state.pool)
             .await?;
-        row.ok_or_else(|| ApiError::not_found("目标群组不存在"))?.0
+        row.ok_or_else(|| ApiError::not_found("目標群組不存在"))?.0
     } else {
         return Err(ApiError::bad_request("target_type 須為 user/group"));
     };
@@ -433,19 +434,20 @@ pub async fn remove_device_group_access(
         .bind(&body.device_group_guid)
         .fetch_optional(&state.pool)
         .await?
-        .ok_or_else(|| ApiError::not_found("设备群组不存在"))?;
+        .ok_or_else(|| ApiError::not_found("設備群組不存在"))?;
     let target_id: i64 = if body.target_type == "user" {
         let row: Option<(i64,)> = sqlx::query_as("SELECT id FROM users WHERE guid = ?")
             .bind(&body.target_guid)
             .fetch_optional(&state.pool)
             .await?;
-        row.ok_or_else(|| ApiError::not_found("目标用户不存在"))?.0
+        row.ok_or_else(|| ApiError::not_found("目標使用者不存在"))?
+            .0
     } else if body.target_type == "group" {
         let row: Option<(i64,)> = sqlx::query_as("SELECT id FROM user_groups WHERE guid = ?")
             .bind(&body.target_guid)
             .fetch_optional(&state.pool)
             .await?;
-        row.ok_or_else(|| ApiError::not_found("目标群组不存在"))?.0
+        row.ok_or_else(|| ApiError::not_found("目標群組不存在"))?.0
     } else {
         return Err(ApiError::bad_request("target_type 須為 user/group"));
     };

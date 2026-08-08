@@ -59,7 +59,7 @@ pub async fn create_control_role(
     )
     .await?;
     if body.name.trim().is_empty() {
-        return Err(ApiError::bad_request("name 不能为空"));
+        return Err(ApiError::bad_request("name 不能為空"));
     }
     let perms = if body.perms.trim().is_empty() {
         default_perms_json()

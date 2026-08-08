@@ -24,7 +24,7 @@ pub async fn status(
         .bind(&guid)
         .fetch_optional(&state.pool)
         .await?
-        .ok_or_else(|| ApiError::not_found("用户不存在"))?;
+        .ok_or_else(|| ApiError::not_found("使用者不存在"))?;
     // 過期狀態：已啟用但 tfa_enabled_at 距今超過 180 天。
     let expired = if u.tfa_enabled {
         let row: Option<(Option<chrono::NaiveDateTime>,)> =
@@ -62,7 +62,7 @@ pub async fn generate(
         .bind(&guid)
         .fetch_optional(&state.pool)
         .await?
-        .ok_or_else(|| ApiError::not_found("用户不存在"))?;
+        .ok_or_else(|| ApiError::not_found("使用者不存在"))?;
 
     let account = if u.email.is_empty() { u.name } else { u.email };
     let (secret, uri) = crate::tfa::generate_secret(&account, "RustDesk")?;
@@ -94,13 +94,13 @@ pub async fn enable(
         .bind(&guid)
         .fetch_optional(&state.pool)
         .await?
-        .ok_or_else(|| ApiError::not_found("用户不存在"))?;
+        .ok_or_else(|| ApiError::not_found("使用者不存在"))?;
 
     if u.tfa_secret.is_empty() {
-        return Err(ApiError::bad_request("尚未生成密鑰，请先调用生成接口"));
+        return Err(ApiError::bad_request("尚未產生密鑰，請先呼叫產生介面"));
     }
     if !crate::tfa::verify_otp(&u.tfa_secret, &body.code) {
-        return Err(ApiError::bad_request("验证码错误"));
+        return Err(ApiError::bad_request("驗證碼錯誤"));
     }
 
     sqlx::query("UPDATE users SET tfa_enabled = TRUE, tfa_enabled_at = NOW() WHERE id = ?")
@@ -160,7 +160,7 @@ pub async fn generate_backup_codes(
         .bind(&guid)
         .fetch_optional(&state.pool)
         .await?
-        .ok_or_else(|| ApiError::not_found("用户不存在"))?;
+        .ok_or_else(|| ApiError::not_found("使用者不存在"))?;
 
     // 清掉舊備用碼，產生新的
     let _ = sqlx::query("DELETE FROM tfa_backup_codes WHERE user_id = ?")

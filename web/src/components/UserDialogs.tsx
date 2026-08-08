@@ -17,12 +17,16 @@ interface TfaDialogProps {
 export function TfaDialog({ user, data, onConfirm, onClose }: TfaDialogProps) {
   const [code, setCode] = useState('');
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     setBusy(true);
+    setError('');
     try {
       await onConfirm(code);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '驗證碼不正確，請確認裝置時間後重試');
     } finally {
       setBusy(false);
     }
@@ -44,6 +48,7 @@ export function TfaDialog({ user, data, onConfirm, onClose }: TfaDialogProps) {
         <p className="text-muted" role="status">正在產生密鑰…</p>
       ) : (
         <div className="stack">
+          {error && <Alert tone="error">{error}</Alert>}
           <div className="tfa-qr" role="img" aria-label="兩步驟驗證 QR Code，請以驗證器 App 掃描">
             <QRCodeSVG
               value={data.otpauth_uri}

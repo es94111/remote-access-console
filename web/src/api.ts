@@ -356,11 +356,25 @@ export const api = {
   getSmtpConfig() {
     return request<SmtpConfig>('/admin/settings/smtp');
   },
-  setSmtpConfig(body: { smtp_host: string; smtp_port: number; smtp_user: string; smtp_pass: string; smtp_from: string }) {
+  setSmtpConfig(body: SmtpConfigSet) {
     return request<unknown>('/admin/settings/smtp', { method: 'POST', body: JSON.stringify(body) });
   },
   testSmtp(to?: string) {
-    return request<{ sent: boolean; to: string }>('/admin/settings/smtp/test', { method: 'POST', body: JSON.stringify({ to: to || '' }) });
+    return request<{ sent: boolean; to: string; email_id?: string }>('/admin/settings/smtp/test', { method: 'POST', body: JSON.stringify({ to: to || '' }) });
+  },
+  listEmailLogs() {
+    return request<{ logs: EmailLog[] }>('/admin/settings/emails');
+  },
+  emailLogStatus(id: number) {
+    return request<{ id: number; provider: string; email_id?: string; status?: string; detail?: unknown }>(`/admin/settings/emails/${id}/status`);
+  },
+
+  // 中繼伺服器設定
+  getRelayConfig() {
+    return request<RelayConfig>('/admin/settings/relay');
+  },
+  setRelayConfig(servers: RelayServer[]) {
+    return request<RelayConfig>('/admin/settings/relay', { method: 'POST', body: JSON.stringify({ servers }) });
   },
 
   // OIDC
@@ -554,11 +568,44 @@ export interface LoginPolicy {
 }
 
 export interface SmtpConfig {
+  provider: string;
   smtp_host: string;
   smtp_port: number;
   smtp_user: string;
   smtp_from: string;
+  zeabur_from: string;
+  has_zeabur_key: boolean;
   configured: boolean;
+}
+export interface SmtpConfigSet {
+  provider: string;
+  smtp_host: string;
+  smtp_port: number;
+  smtp_user: string;
+  smtp_pass: string;
+  smtp_from: string;
+  zeabur_api_key: string;
+  zeabur_from: string;
+}
+
+export interface EmailLog {
+  id: number;
+  email_id: string;
+  provider: string;
+  recipient: string;
+  subject: string;
+  status: string;
+  created_at: string;
+}
+
+export interface RelayServer {
+  host: string;
+  port: number;
+  note: string;
+}
+export interface RelayConfig {
+  servers: RelayServer[];
+  hbbs_command: string;
 }
 
 export interface OidcConfig {

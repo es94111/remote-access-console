@@ -324,7 +324,7 @@ pub async fn create_role(
 ) -> Result<Json<Value>, ApiError> {
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "roles:create").await?;
     if body.name.is_empty() {
-        return Err(ApiError::bad_request("name 不能为空"));
+        return Err(ApiError::bad_request("name 不能為空"));
     }
     let guid = uuid::Uuid::new_v4().to_string();
     sqlx::query("INSERT INTO admin_roles (guid, name, perms) VALUES (?, ?, ?)")

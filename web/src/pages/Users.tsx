@@ -104,13 +104,10 @@ export default function Users() {
 
   async function confirmTfa(code: string) {
     if (!tfaUser) return;
-    try {
-      await api.tfaEnable(tfaUser.guid, code);
-      setTfaUser(null);
-      await load();
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : '驗證碼不正確，請確認裝置時間後重試');
-    }
+    // 錯誤由 TfaDialog 內部顯示，不在此攔截
+    await api.tfaEnable(tfaUser.guid, code);
+    setTfaUser(null);
+    await load();
   }
 
   async function openBackupCodes(u: User) {
