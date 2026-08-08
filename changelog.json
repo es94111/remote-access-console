@@ -1,6 +1,22 @@
 {
-  "currentVersion": "0.8.0",
+  "currentVersion": "0.8.1",
   "releases": [
+    {
+      "version": "0.8.1",
+      "date": "2026-08-08",
+      "title": "修補登入加密連線已知安全性漏洞",
+      "type": "fixed",
+      "changes": [
+        {
+          "tag": "fixed",
+          "text": "修補 GitHub Security 提出的加密連線相關已知漏洞，包括可能因特殊憑證導致服務中斷的風險，以及憑證名稱限制處理不夠嚴謹的問題。"
+        },
+        {
+          "tag": "improved",
+          "text": "升級 LDAP／Active Directory 登入與對外連線所用的加密元件至較新版本，全站加密連線改用更新的安全實作，降低被已知手法攻擊的風險。"
+        }
+      ]
+    },
     {
       "version": "0.8.0",
       "date": "2026-08-08",
