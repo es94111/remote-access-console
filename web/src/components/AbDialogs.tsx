@@ -182,12 +182,7 @@ export function ContentDialog({
             {tags.map((t) => (
               <span className="tag" key={t.name}>
                 {t.name}
-                <button
-                  type="button"
-                  className="tag__remove"
-                  aria-label={`刪除標籤 ${t.name}`}
-                  onClick={() => onRemoveTag(t)}
-                >
+                <button type="button" className="tag__remove" aria-label={`刪除標籤 ${t.name}`} onClick={() => onRemoveTag(t)}>
                   <Icon name="close" size={13} />
                 </button>
               </span>
@@ -200,28 +195,10 @@ export function ContentDialog({
         <div className="section__header"><h3 className="section__title">聯絡人</h3></div>
         <form className="stack" onSubmit={submitPeer} style={{ marginBottom: 'var(--space-4)' }}>
           <div className="form-grid">
-            <Field
-              label="設備 ID"
-              value={newPeer.peer_id}
-              onChange={(e) => setNewPeer({ ...newPeer, peer_id: e.target.value })}
-              mono
-              required
-            />
-            <Field
-              label="別名"
-              value={newPeer.alias}
-              onChange={(e) => setNewPeer({ ...newPeer, alias: e.target.value })}
-            />
-            <Field
-              label="帳號"
-              value={newPeer.username}
-              onChange={(e) => setNewPeer({ ...newPeer, username: e.target.value })}
-            />
-            <Field
-              label="主機名稱"
-              value={newPeer.hostname}
-              onChange={(e) => setNewPeer({ ...newPeer, hostname: e.target.value })}
-            />
+            <Field label="設備 ID" value={newPeer.peer_id} onChange={(e) => setNewPeer({ ...newPeer, peer_id: e.target.value })} mono required />
+            <Field label="別名" value={newPeer.alias} onChange={(e) => setNewPeer({ ...newPeer, alias: e.target.value })} />
+            <Field label="帳號" value={newPeer.username} onChange={(e) => setNewPeer({ ...newPeer, username: e.target.value })} />
+            <Field label="主機名稱" value={newPeer.hostname} onChange={(e) => setNewPeer({ ...newPeer, hostname: e.target.value })} />
           </div>
           <div className="form-actions">
             <button type="submit" className="btn btn--primary btn--sm" disabled={!newPeer.peer_id.trim()}>
@@ -231,34 +208,24 @@ export function ContentDialog({
         </form>
 
         {peers.length === 0 ? (
-          <EmptyState
-            icon="book"
-            title="這份通訊錄還沒有聯絡人"
-            description="新增聯絡人後，擁有存取權限的使用者可在 RustDesk 用戶端看到它們。"
-          />
+          <EmptyState icon="book" title="這份通訊錄還沒有聯絡人" description="新增聯絡人後，擁有存取權限的使用者可在 RustDesk 用戶端看到它們。" />
         ) : (
           <div className="table-wrap">
             <table className="table">
               <caption className="sr-only">通訊錄聯絡人列表</caption>
               <thead>
                 <tr>
-                  <th scope="col">設備 ID</th>
-                  <th scope="col">別名</th>
-                  <th scope="col">帳號</th>
-                  <th scope="col">主機名稱</th>
+                  <th scope="col">設備 ID</th><th scope="col">別名</th><th scope="col">帳號</th><th scope="col">主機名稱</th>
                   <th scope="col" className="table__actions">操作</th>
                 </tr>
               </thead>
               <tbody>
                 {peers.map((p) => (
                   <tr key={p.peer_id}>
-                    <td className="table__id">{p.peer_id}</td>
-                    <td>{p.alias || '—'}</td>
-                    <td>{p.username || '—'}</td>
-                    <td>{p.hostname || '—'}</td>
+                    <td className="table__id">{p.peer_id}</td><td>{p.alias || '—'}</td><td>{p.username || '—'}</td><td>{p.hostname || '—'}</td>
                     <td className="table__actions">
                       <button type="button" className="btn btn--sm btn--danger" onClick={() => onRemovePeer(p)}>
-                        <Icon name="trash" size={14} />刪除
+                        <Icon name="trash" size={14} />移到回收站
                       </button>
                     </td>
                   </tr>
@@ -268,6 +235,56 @@ export function ContentDialog({
           </div>
         )}
       </section>
+    </Modal>
+  );
+}
+
+interface TrashDialogProps {
+  profile: AbProfile;
+  peers: AbPeer[];
+  onRestore: (p: AbPeer) => void;
+  onPurge: (p: AbPeer) => void;
+  onClose: () => void;
+}
+
+export function TrashDialog({ profile, peers, onRestore, onPurge, onClose }: TrashDialogProps) {
+  return (
+    <Modal
+      title={`回收站 — ${profile.name}`}
+      description="刪除的聯絡人會保留在這裡，直到還原或永久刪除。"
+      size="lg"
+      onClose={onClose}
+      footer={<button type="button" className="btn" onClick={onClose}>關閉</button>}
+    >
+      {peers.length === 0 ? (
+        <EmptyState icon="trash" title="回收站是空的" description="從通訊錄刪除的聯絡人會顯示在這裡。" />
+      ) : (
+        <div className="table-wrap">
+          <table className="table">
+            <caption className="sr-only">通訊錄回收站</caption>
+            <thead>
+              <tr><th scope="col">設備 ID</th><th scope="col">別名</th><th scope="col" className="table__actions">操作</th></tr>
+            </thead>
+            <tbody>
+              {peers.map((p) => (
+                <tr key={p.peer_id}>
+                  <td className="table__id">{p.peer_id}</td><td>{p.alias || '—'}</td>
+                  <td className="table__actions">
+                    <span className="btn-group">
+                      <button type="button" className="btn btn--sm" onClick={() => onRestore(p)}>
+                        <Icon name="refresh" size={14} />還原
+                      </button>
+                      <button type="button" className="btn btn--sm btn--danger" onClick={() => onPurge(p)}>
+                        <Icon name="trash" size={14} />永久刪除
+                      </button>
+                    </span>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
     </Modal>
   );
 }

@@ -1,12 +1,15 @@
-//! 管理端點 — 審計日誌查詢。
+//! 管理端點 — 審計日誌查詢、CSV 匯出、連線備註。
 
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
+use axum::http::header;
+use axum::response::IntoResponse;
 use axum::Json;
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
+use super::admin_settings::get_setting;
 use super::{require_perm, AppState, ConsoleUser};
 use crate::error::ApiError;
-use crate::models::AuditLog;
 
 #[derive(Deserialize)]
 pub struct QueryParams {
@@ -21,7 +24,7 @@ pub struct AuditList {
     pub logs: Vec<AuditLogOut>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, sqlx::FromRow)]
 pub struct AuditLogOut {
     pub id: i64,
     pub created_at: String,
@@ -30,20 +33,20 @@ pub struct AuditLogOut {
     pub kind: String,
     pub action: String,
     pub detail: Option<String>,
+    pub note: Option<String>,
 }
 
-impl From<AuditLog> for AuditLogOut {
-    fn from(a: AuditLog) -> Self {
-        Self {
-            id: a.id,
-            created_at: a.created_at.to_string(),
-            user_id: a.user_id,
-            device_id: a.device_id,
-            kind: a.kind,
-            action: a.action,
-            detail: a.detail,
-        }
+/// 若 `only_admin_can_view_logs` 開關啟用，非管理員即使有 logs:view 權限也不能查。
+async fn check_logs_access(state: &AppState, user_id: i64, is_admin: bool) -> Result<(), ApiError> {
+    let _ = require_perm(&state.pool, user_id, is_admin, "logs:view").await?;
+    let only_admin = get_setting(&state.pool, "only_admin_can_view_logs")
+        .await
+        .and_then(|s| s.parse::<bool>().ok())
+        .unwrap_or(false);
+    if only_admin && !is_admin {
+        return Err(ApiError::forbidden("只有管理員可以存取日誌"));
     }
+    Ok(())
 }
 
 async fn list_audits(
@@ -53,19 +56,20 @@ async fn list_audits(
     kind: &str,
     q: QueryParams,
 ) -> Result<Json<AuditList>, ApiError> {
-    let _ = require_perm(&state.pool, user_id, is_admin, "logs:view").await?;
+    check_logs_access(state, user_id, is_admin).await?;
     let limit = q.limit.unwrap_or(50).clamp(1, 500);
     let offset = q.offset.unwrap_or(0).max(0);
-    let logs: Vec<AuditLog> =
-        sqlx::query_as("SELECT * FROM audit_logs WHERE kind = ? ORDER BY id DESC LIMIT ? OFFSET ?")
-            .bind(kind)
-            .bind(limit)
-            .bind(offset)
-            .fetch_all(&state.pool)
-            .await?;
-    Ok(Json(AuditList {
-        logs: logs.into_iter().map(AuditLogOut::from).collect(),
-    }))
+    let logs: Vec<AuditLogOut> = sqlx::query_as(
+        "SELECT id, DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%s') AS created_at,
+                user_id, device_id, kind, action, detail, note
+         FROM audit_logs WHERE kind = ? ORDER BY id DESC LIMIT ? OFFSET ?",
+    )
+    .bind(kind)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(&state.pool)
+    .await?;
+    Ok(Json(AuditList { logs }))
 }
 
 pub async fn list_conn(
@@ -95,4 +99,88 @@ pub async fn list_console(
     q: Query<QueryParams>,
 ) -> Result<Json<AuditList>, ApiError> {
     list_audits(&state, user.0.sub, user.0.is_admin, "console", q.0).await
+}
+
+/// CSV 匯出。每批最多 1000 筆，遵循 limit/offset。
+pub async fn export_csv(
+    State(state): State<AppState>,
+    user: ConsoleUser,
+    Path(kind): Path<String>,
+    q: Query<QueryParams>,
+) -> Result<axum::response::Response, ApiError> {
+    check_logs_access(&state, user.0.sub, user.0.is_admin).await?;
+    if !["conn", "file", "alarm", "console"].contains(&kind.as_str()) {
+        return Err(ApiError::bad_request("未知的日誌類型"));
+    }
+    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "audits:export").await?;
+    let limit = q.limit.unwrap_or(1000).clamp(1, 1000);
+    let offset = q.offset.unwrap_or(0).max(0);
+    let logs: Vec<AuditLogOut> = sqlx::query_as(
+        "SELECT id, DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%s') AS created_at,
+                user_id, device_id, kind, action, detail, note
+         FROM audit_logs WHERE kind = ? ORDER BY id DESC LIMIT ? OFFSET ?",
+    )
+    .bind(&kind)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(&state.pool)
+    .await?;
+
+    let mut csv = String::from("id,created_at,user_id,device_id,kind,action,detail,note\n");
+    for l in logs {
+        csv.push_str(&format!(
+            "{},{},{},{},{},{},{},{}\n",
+            l.id,
+            csv_escape(&l.created_at),
+            l.user_id.map(|v| v.to_string()).unwrap_or_default(),
+            l.device_id.map(|v| v.to_string()).unwrap_or_default(),
+            csv_escape(&l.kind),
+            csv_escape(&l.action),
+            csv_escape(&l.detail.unwrap_or_default()),
+            csv_escape(&l.note.unwrap_or_default()),
+        ));
+    }
+    let filename = format!("audits_{kind}.csv");
+    Ok((
+        [(header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string())],
+        [(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{filename}\""),
+        )],
+        csv,
+    )
+        .into_response())
+}
+
+/// CSV 欄位轉義：含逗號/引號/換行則以雙引號包住，內部引號重複。
+fn csv_escape(s: &str) -> String {
+    if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+#[derive(Deserialize)]
+pub struct NoteReq {
+    pub note: String,
+}
+
+/// 編輯連線備註。官方「有檢視權限可編輯備註」。
+pub async fn set_note(
+    State(state): State<AppState>,
+    user: ConsoleUser,
+    Path(id): Path<i64>,
+    Json(body): Json<NoteReq>,
+) -> Result<Json<Value>, ApiError> {
+    check_logs_access(&state, user.0.sub, user.0.is_admin).await?;
+    let res = sqlx::query("UPDATE audit_logs SET note = ? WHERE id = ?")
+        .bind(&body.note)
+        .bind(id)
+        .execute(&state.pool)
+        .await?;
+    if res.rows_affected() == 0 {
+        return Err(ApiError::not_found("日誌不存在"));
+    }
+    Ok(Json(json!({ "id": id, "note": body.note })))
 }

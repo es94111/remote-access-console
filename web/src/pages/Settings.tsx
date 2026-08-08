@@ -1,11 +1,24 @@
 import { useCallback, useEffect, useState } from 'react';
-import { api, LoginPolicy, SmtpConfig } from '../api';
+import {
+  api, ApiToken, DeploymentPreset, LdapConfig, LoginPolicy, OidcConfig, OtherSwitches, SmtpConfig,
+} from '../api';
 import Icon from '../components/Icon';
 import { Alert, ErrorState } from '../components/Feedback';
 import { CheckField, Field, SubmitButton } from '../components/Form';
 import { Card, PageHeader, StatusBadge } from '../components/Page';
 
-type SectionKey = 'audit' | 'tfa' | 'policy' | 'smtp' | 'smtpTest';
+type SectionKey =
+  | 'audit' | 'tfa' | 'policy' | 'smtp' | 'smtpTest' | 'oidc' | 'oidcTest'
+  | 'ldap' | 'ldapTest' | 'other' | 'preset' | 'apiToken';
+
+const EMPTY_OTHER: OtherSwitches = {
+  only_admin_can_view_logs: false,
+  disable_accessible_devices: false,
+  allow_share_ab_cross_group: true,
+};
+const EMPTY_PRESET: DeploymentPreset = {
+  address_book_name: '', tag: '', alias: '', password: '', note: '',
+};
 
 export default function Settings() {
   const [days, setDays] = useState(90);
@@ -18,7 +31,20 @@ export default function Settings() {
   });
   const [smtpPass, setSmtpPass] = useState('');
   const [smtpTestTo, setSmtpTestTo] = useState('');
-
+  const [oidc, setOidc] = useState<OidcConfig>({
+    oidc_enabled: false, oidc_issuer: '', oidc_client_id: '', oidc_scopes: 'openid profile email', oidc_display_name: 'SSO', has_secret: false,
+  });
+  const [oidcSecret, setOidcSecret] = useState('');
+  const [ldap, setLdap] = useState<LdapConfig>({
+    ldap_enabled: false, ldap_url: '', ldap_bind_dn: '', ldap_user_base: '', ldap_user_filter: '(uid={})', ldap_display_name_attr: 'cn', has_password: false,
+  });
+  const [ldapPass, setLdapPass] = useState('');
+  const [other, setOther] = useState<OtherSwitches>(EMPTY_OTHER);
+  const [preset, setPreset] = useState<DeploymentPreset>(EMPTY_PRESET);
+  const [tokens, setTokens] = useState<ApiToken[]>([]);
+  const [tokenName, setTokenName] = useState('');
+  const [newToken, setNewToken] = useState('');
+  const [copied, setCopied] = useState(false);
   const [loadError, setLoadError] = useState('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -30,13 +56,20 @@ export default function Settings() {
     setLoading(true);
     setLoadError('');
     try {
-      const [ret, tf, pol, sm] = await Promise.all([
+      const [ret, tf, pol, sm, oi, ld, ot, pr, tk] = await Promise.all([
         api.getAuditRetention(), api.getTfaEnforced(), api.getLoginPolicy(), api.getSmtpConfig(),
+        api.getOidcConfig(), api.getLdapConfig(), api.getOtherSwitches(),
+        api.getDeploymentPreset(), api.listApiTokens(),
       ]);
       setDays(ret.audit_retention_days);
       setTfaEnforced(tf.tfa_enforced);
       setPolicy(pol);
       setSmtp(sm);
+      setOidc(oi);
+      setLdap(ld);
+      setOther(ot);
+      setPreset(pr);
+      setTokens(tk);
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : '無法讀取伺服器設定');
     } finally {
@@ -46,7 +79,6 @@ export default function Settings() {
 
   useEffect(() => { load(); }, [load]);
 
-  /** 送出、顯示成功訊息，並在數秒後自動收起，避免畫面殘留舊狀態。 */
   function submitter(key: SectionKey, fn: () => Promise<string>) {
     return async (e: React.FormEvent) => {
       e.preventDefault();
@@ -71,38 +103,78 @@ export default function Settings() {
     setDays(resp.audit_retention_days);
     return '審計日誌保留天數已更新';
   });
-
   const saveTfa = submitter('tfa', async () => {
     await api.setTfaEnforced(tfaEnforced);
     return '2FA 強制設定已更新';
   });
-
   const savePolicy = submitter('policy', async () => {
     await api.setLoginPolicy(policy);
     return '登入策略已更新';
   });
-
   const saveSmtp = submitter('smtp', async () => {
     await api.setSmtpConfig({ ...smtp, smtp_pass: smtpPass });
     setSmtpPass('');
     setSmtp(await api.getSmtpConfig());
     return 'SMTP 設定已更新';
   });
-
   const testSmtp = submitter('smtpTest', async () => {
     const resp = await api.testSmtp(smtpTestTo);
     return `測試信已寄出至 ${resp.to}`;
   });
+  const saveOidc = submitter('oidc', async () => {
+    await api.setOidcConfig({ ...oidc, oidc_client_secret: oidcSecret });
+    setOidcSecret('');
+    setOidc(await api.getOidcConfig());
+    return 'OIDC 設定已更新';
+  });
+  const testOidc = submitter('oidcTest', async () => {
+    const resp = await api.testOidc();
+    return `連線成功：${resp.issuer || oidc.oidc_issuer}`;
+  });
+  const saveLdap = submitter('ldap', async () => {
+    await api.setLdapConfig({ ...ldap, ldap_bind_password: ldapPass });
+    setLdapPass('');
+    setLdap(await api.getLdapConfig());
+    return 'LDAP 設定已更新';
+  });
+  const testLdap = submitter('ldapTest', async () => {
+    await api.testLdap();
+    return 'LDAP 連線/綁定成功';
+  });
+  const saveOther = submitter('other', async () => {
+    setOther(await api.setOtherSwitches(other));
+    return '其他設定已更新';
+  });
+  const savePreset = submitter('preset', async () => {
+    setPreset(await api.setDeploymentPreset(preset));
+    return '部署預設已更新';
+  });
+  const createToken = submitter('apiToken', async () => {
+    if (!tokenName.trim()) throw new Error('請輸入 Token 名稱');
+    const created = await api.createApiToken(tokenName.trim());
+    setTokenName('');
+    setNewToken(created.token);
+    setCopied(false);
+    setTokens(await api.listApiTokens());
+    return 'API Token 已建立，請立即複製並妥善保管';
+  });
+
+  async function deleteToken(token: ApiToken) {
+    if (!confirm(`確定刪除 API Token「${token.name}」？使用它的整合將立即失效。`)) return;
+    setError('');
+    try {
+      await api.deleteApiToken(token.guid);
+      setTokens(await api.listApiTokens());
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '刪除 API Token 失敗');
+    }
+  }
 
   function actions(key: SectionKey, label = '儲存') {
     return (
       <div className="form-actions">
         <SubmitButton loading={busy === key} loadingText="儲存中…">{label}</SubmitButton>
-        {saved === key && (
-          <span className="badge badge--success">
-            <Icon name="check" size={13} />{savedText}
-          </span>
-        )}
+        {saved === key && <span className="badge badge--success"><Icon name="check" size={13} />{savedText}</span>}
       </div>
     );
   }
@@ -111,174 +183,104 @@ export default function Settings() {
     return (
       <>
         <PageHeader title="設定" description="伺服器層級的安全性與通知設定。" />
-        <div className="card" aria-busy="true">
-          <span className="sr-only" role="status">載入設定中…</span>
-          <div className="skeleton-table">
-            {Array.from({ length: 4 }, (_, i) => (
-              <span className="skeleton skeleton--row" key={i} style={{ width: `${70 - i * 10}%` }} />
-            ))}
-          </div>
-        </div>
+        <div className="card" aria-busy="true"><span className="sr-only" role="status">載入設定中…</span><div className="skeleton-table">
+          {Array.from({ length: 4 }, (_, i) => <span className="skeleton skeleton--row" key={i} style={{ width: `${70 - i * 10}%` }} />)}
+        </div></div>
       </>
     );
   }
-
   if (loadError) {
-    return (
-      <>
-        <PageHeader title="設定" description="伺服器層級的安全性與通知設定。" />
-        <div className="card"><ErrorState message={loadError} onRetry={load} /></div>
-      </>
-    );
+    return <><PageHeader title="設定" description="伺服器層級的安全性與通知設定。" /><div className="card"><ErrorState message={loadError} onRetry={load} /></div></>;
   }
 
   return (
     <>
       <PageHeader title="設定" description="伺服器層級的安全性與通知設定，變更後立即生效。" />
-
       {error && <Alert tone="error">{error}</Alert>}
-
-      <div className="stack" style={{ maxWidth: 640 }}>
+      <div className="stack" style={{ maxWidth: 720 }}>
         <Card title="審計日誌輪替" description="超過指定天數的審計日誌會由背景任務自動刪除。">
-          <form onSubmit={saveAudit}>
-            <Field
-              label="保留天數"
-              type="number"
-              min={1}
-              max={3650}
-              value={days}
-              onChange={(e) => setDays(Number(e.target.value))}
-              hint="範圍 1–3650 天。設得越長，資料庫佔用越大。"
-              required
-            />
-            {actions('audit')}
-          </form>
+          <form onSubmit={saveAudit}><Field label="保留天數" type="number" min={1} max={3650} value={days} onChange={(e) => setDays(Number(e.target.value))} hint="範圍 1–3650 天。設得越長，資料庫佔用越大。" required />{actions('audit')}</form>
         </Card>
 
         <Card title="兩步驟驗證" description="提高帳號安全性的全域開關。">
-          <form onSubmit={saveTfa}>
-            <CheckField
-              label="強制所有使用者啟用 2FA"
-              hint="開啟後，尚未設定 2FA 的使用者將無法登入，直到完成綁定。"
-              checked={tfaEnforced}
-              onChange={(e) => setTfaEnforced(e.target.checked)}
-            />
-            {actions('tfa')}
-          </form>
+          <form onSubmit={saveTfa}><CheckField label="強制所有使用者啟用 2FA" hint="開啟後，尚未設定 2FA 的使用者將無法登入，直到完成綁定。" checked={tfaEnforced} onChange={(e) => setTfaEnforced(e.target.checked)} />{actions('tfa')}</form>
         </Card>
 
         <Card title="登入策略" description="密碼強度與登入失敗鎖定規則。">
-          <form onSubmit={savePolicy}>
-            <div className="stack">
-              <Field
-                label="密碼最小長度"
-                type="number"
-                min={4}
-                max={64}
-                value={policy.password_min_length}
-                onChange={(e) => setPolicy({ ...policy, password_min_length: Number(e.target.value) })}
-                required
-              />
-              <CheckField
-                label="密碼需包含特殊字元"
-                checked={policy.password_require_special}
-                onChange={(e) => setPolicy({ ...policy, password_require_special: e.target.checked })}
-              />
-              <Field
-                label="5 分鐘內最大失敗登入次數"
-                type="number"
-                min={1}
-                max={100}
-                value={policy.login_max_attempts}
-                onChange={(e) => setPolicy({ ...policy, login_max_attempts: Number(e.target.value) })}
-                hint="超過此次數後，該來源會被暫時封鎖。"
-                required
-              />
-            </div>
-            {actions('policy')}
-          </form>
+          <form onSubmit={savePolicy}><div className="stack">
+            <Field label="密碼最小長度" type="number" min={4} max={64} value={policy.password_min_length} onChange={(e) => setPolicy({ ...policy, password_min_length: Number(e.target.value) })} required />
+            <CheckField label="密碼需包含特殊字元" checked={policy.password_require_special} onChange={(e) => setPolicy({ ...policy, password_require_special: e.target.checked })} />
+            <Field label="5 分鐘內最大失敗登入次數" type="number" min={1} max={100} value={policy.login_max_attempts} onChange={(e) => setPolicy({ ...policy, login_max_attempts: Number(e.target.value) })} hint="超過此次數後，該來源會被暫時封鎖。" required />
+          </div>{actions('policy')}</form>
         </Card>
 
-        <Card
-          title="SMTP 寄信"
-          description="用於寄送 Email 登入驗證碼與系統通知。"
-          actions={
-            <StatusBadge tone={smtp.configured ? 'success' : 'warning'}>
-              {smtp.configured ? '已設定' : '未設定'}
-            </StatusBadge>
-          }
-        >
-          {!smtp.configured && (
-            <Alert tone="warning">尚未設定 SMTP，Email 登入驗證碼功能無法使用。</Alert>
-          )}
-          <form onSubmit={saveSmtp}>
-            <div className="stack">
-              <Field
-                label="主機"
-                value={smtp.smtp_host}
-                onChange={(e) => setSmtp({ ...smtp, smtp_host: e.target.value })}
-                placeholder="smtp.example.com"
-                autoComplete="off"
-                mono
-              />
-              <Field
-                label="連接埠"
-                type="number"
-                min={1}
-                max={65535}
-                value={smtp.smtp_port}
-                onChange={(e) => setSmtp({ ...smtp, smtp_port: Number(e.target.value) })}
-                hint="常見為 587（STARTTLS）或 465（SSL）。"
-              />
-              <Field
-                label="帳號"
-                value={smtp.smtp_user}
-                onChange={(e) => setSmtp({ ...smtp, smtp_user: e.target.value })}
-                autoComplete="off"
-              />
-              <Field
-                label="密碼"
-                type="password"
-                value={smtpPass}
-                onChange={(e) => setSmtpPass(e.target.value)}
-                autoComplete="new-password"
-                hint="留空表示不變更現有密碼。"
-              />
-              <Field
-                label="寄件人"
-                type="email"
-                value={smtp.smtp_from}
-                onChange={(e) => setSmtp({ ...smtp, smtp_from: e.target.value })}
-                placeholder="noreply@example.com"
-                mono
-              />
-            </div>
-            {actions('smtp')}
-          </form>
+        <Card title="SMTP 寄信" description="用於寄送 Email 登入驗證碼與系統通知。" actions={<StatusBadge tone={smtp.configured ? 'success' : 'warning'}>{smtp.configured ? '已設定' : '未設定'}</StatusBadge>}>
+          {!smtp.configured && <Alert tone="warning">尚未設定 SMTP，Email 登入驗證碼功能無法使用。</Alert>}
+          <form onSubmit={saveSmtp}><div className="stack">
+            <Field label="主機" value={smtp.smtp_host} onChange={(e) => setSmtp({ ...smtp, smtp_host: e.target.value })} placeholder="smtp.example.com" autoComplete="off" mono />
+            <Field label="連接埠" type="number" min={1} max={65535} value={smtp.smtp_port} onChange={(e) => setSmtp({ ...smtp, smtp_port: Number(e.target.value) })} hint="常見為 587（STARTTLS）或 465（SSL）。" />
+            <Field label="帳號" value={smtp.smtp_user} onChange={(e) => setSmtp({ ...smtp, smtp_user: e.target.value })} autoComplete="off" />
+            <Field label="密碼" type="password" value={smtpPass} onChange={(e) => setSmtpPass(e.target.value)} autoComplete="new-password" hint="留空表示不變更現有密碼。" />
+            <Field label="寄件人" type="email" value={smtp.smtp_from} onChange={(e) => setSmtp({ ...smtp, smtp_from: e.target.value })} placeholder="noreply@example.com" mono />
+          </div>{actions('smtp')}</form>
         </Card>
 
         <Card title="SMTP 測試" description="寄一封測試信，確認設定是否正確。">
-          <form onSubmit={testSmtp}>
-            <Field
-              label="收件人"
-              type="email"
-              inputMode="email"
-              value={smtpTestTo}
-              onChange={(e) => setSmtpTestTo(e.target.value)}
-              placeholder="test@example.com"
-              hint="留空則寄到上方設定的寄件人位址。"
-            />
-            <div className="form-actions">
-              <SubmitButton loading={busy === 'smtpTest'} loadingText="寄送中…">
-                <Icon name="send" size={16} />寄出測試信
-              </SubmitButton>
-              {saved === 'smtpTest' && (
-                <span className="badge badge--success">
-                  <Icon name="check" size={13} />{savedText}
-                </span>
-              )}
-            </div>
+          <form onSubmit={testSmtp}><Field label="收件人" type="email" inputMode="email" value={smtpTestTo} onChange={(e) => setSmtpTestTo(e.target.value)} placeholder="test@example.com" hint="留空則寄到上方設定的寄件人位址。" />{actions('smtpTest', '寄出測試信')}</form>
+        </Card>
+
+        <Card title="OIDC（SSO）" description="連接 OpenID Connect 身分供應商（Azure AD / Google / Keycloak 等）。" actions={<StatusBadge tone={oidc.oidc_enabled ? 'success' : 'warning'}>{oidc.oidc_enabled ? '已啟用' : '未啟用'}</StatusBadge>}>
+          <form onSubmit={saveOidc}><div className="stack">
+            <CheckField label="啟用 OIDC 登入" checked={oidc.oidc_enabled} onChange={(e) => setOidc({ ...oidc, oidc_enabled: e.target.checked })} />
+            <Field label="Issuer（簽發者）" value={oidc.oidc_issuer} onChange={(e) => setOidc({ ...oidc, oidc_issuer: e.target.value })} placeholder="https://login.microsoftonline.com/<tenant>/v2.0" mono />
+            <Field label="Client ID" value={oidc.oidc_client_id} onChange={(e) => setOidc({ ...oidc, oidc_client_id: e.target.value })} mono />
+            <Field label="Client Secret" type="password" value={oidcSecret} onChange={(e) => setOidcSecret(e.target.value)} placeholder={oidc.has_secret ? '（已設定，留空不變）' : ''} hint="留空表示不變更現有 secret。" autoComplete="new-password" />
+            <Field label="Scopes" value={oidc.oidc_scopes} onChange={(e) => setOidc({ ...oidc, oidc_scopes: e.target.value })} hint="通常為 openid profile email，以空白分隔。" mono />
+            <Field label="登入鈕顯示名稱" value={oidc.oidc_display_name} onChange={(e) => setOidc({ ...oidc, oidc_display_name: e.target.value })} placeholder="SSO" />
+          </div>{actions('oidc')}</form>
+          <div className="form-actions"><button type="button" className="btn" onClick={testOidc} disabled={busy === 'oidcTest'}><Icon name="wifi" size={16} />測試 discovery</button>{saved === 'oidcTest' && <span className="badge badge--success"><Icon name="check" size={13} />{savedText}</span>}</div>
+        </Card>
+
+        <Card title="LDAP / Active Directory" description="讓使用者以既有的 LDAP/AD 帳號登入；首次成功會自動建立使用者。" actions={<StatusBadge tone={ldap.ldap_enabled ? 'success' : 'warning'}>{ldap.ldap_enabled ? '已啟用' : '未啟用'}</StatusBadge>}>
+          <form onSubmit={saveLdap}><div className="stack">
+            <CheckField label="啟用 LDAP 登入" checked={ldap.ldap_enabled} onChange={(e) => setLdap({ ...ldap, ldap_enabled: e.target.checked })} />
+            <Field label="LDAP URL" value={ldap.ldap_url} onChange={(e) => setLdap({ ...ldap, ldap_url: e.target.value })} placeholder="ldap://dc.example.com:389 或 ldaps://..." mono />
+            <Field label="Bind DN（服務帳號）" value={ldap.ldap_bind_dn} onChange={(e) => setLdap({ ...ldap, ldap_bind_dn: e.target.value })} placeholder="cn=admin,dc=example,dc=com" hint="用來搜尋使用者 DN 的服務帳號；留空則匿名 bind。" mono />
+            <Field label="Bind 密碼" type="password" value={ldapPass} onChange={(e) => setLdapPass(e.target.value)} placeholder={ldap.has_password ? '（已設定，留空不變）' : ''} hint="留空表示不變更現有密碼。" autoComplete="new-password" />
+            <Field label="使用者搜尋基準" value={ldap.ldap_user_base} onChange={(e) => setLdap({ ...ldap, ldap_user_base: e.target.value })} placeholder="ou=users,dc=example,dc=com" mono />
+            <Field label="使用者篩選器" value={ldap.ldap_user_filter} onChange={(e) => setLdap({ ...ldap, ldap_user_filter: e.target.value })} hint="{ } 會被替換成使用者名稱。AD 常用 (sAMAccountName={})。" mono />
+            <Field label="顯示名稱屬性" value={ldap.ldap_display_name_attr} onChange={(e) => setLdap({ ...ldap, ldap_display_name_attr: e.target.value })} hint="如 cn 或 displayName；email 固定取 mail 屬性。" mono />
+          </div>{actions('ldap')}</form>
+          <div className="form-actions"><button type="button" className="btn" onClick={testLdap} disabled={busy === 'ldapTest'}><Icon name="wifi" size={16} />測試連線</button>{saved === 'ldapTest' && <span className="badge badge--success"><Icon name="check" size={13} />{savedText}</span>}</div>
+        </Card>
+
+        <Card title="其他" description="日誌可見性、裝置清單與跨群組通訊錄共享規則。">
+          <form onSubmit={saveOther}><div className="stack">
+            <CheckField label="只有管理員可檢視日誌" hint="開啟後，具備日誌權限的一般管理角色也無法檢視或匯出日誌。" checked={other.only_admin_can_view_logs} onChange={(e) => setOther({ ...other, only_admin_can_view_logs: e.target.checked })} />
+            <CheckField label="停用可存取裝置清單" hint="用戶端將無法取得帳號可存取的裝置與群組清單。" checked={other.disable_accessible_devices} onChange={(e) => setOther({ ...other, disable_accessible_devices: e.target.checked })} />
+            <CheckField label="允許跨群組共享通訊錄" hint="關閉後，非管理員不能將通訊錄共享給其他使用者群組。" checked={other.allow_share_ab_cross_group} onChange={(e) => setOther({ ...other, allow_share_ab_cross_group: e.target.checked })} />
+          </div>{actions('other')}</form>
+        </Card>
+
+        <Card title="部署預設" description="透過部署 Token 註冊的新裝置會自動套用這些通訊錄資料；通訊錄名稱留空可停用。">
+          <form onSubmit={savePreset}><div className="stack">
+            <Field label="通訊錄名稱" value={preset.address_book_name} onChange={(e) => setPreset({ ...preset, address_book_name: e.target.value })} placeholder="公司裝置" />
+            <Field label="標籤" value={preset.tag} onChange={(e) => setPreset({ ...preset, tag: e.target.value })} placeholder="已部署" />
+            <Field label="裝置別名" value={preset.alias} onChange={(e) => setPreset({ ...preset, alias: e.target.value })} hint="所有新部署裝置會使用此別名；留空則使用設備 ID。" />
+            <Field label="預設連線密碼" type="password" value={preset.password} onChange={(e) => setPreset({ ...preset, password: e.target.value })} autoComplete="new-password" />
+            <Field label="備註" value={preset.note} onChange={(e) => setPreset({ ...preset, note: e.target.value })} />
+          </div>{actions('preset')}</form>
+        </Card>
+
+        <Card title="API Token" description="提供外部系統以唯讀方式查詢審計日誌。明文只在建立後顯示一次。">
+          {newToken && <Alert tone="warning"><div className="stack"><strong>請立即複製 Token，關閉或重新整理後無法再次查看。</strong><div className="secret-block">{newToken}</div><button type="button" className="btn btn--sm" onClick={async () => { await navigator.clipboard.writeText(newToken); setCopied(true); }}><Icon name="copy" size={14} />{copied ? '已複製' : '複製 Token'}</button></div></Alert>}
+          <form onSubmit={createToken} className="row" style={{ marginBottom: 'var(--space-4)' }}>
+            <Field label="Token 名稱" value={tokenName} onChange={(e) => setTokenName(e.target.value)} placeholder="例如：SIEM 匯入" required />
+            <div className="form-actions"><SubmitButton loading={busy === 'apiToken'} loadingText="建立中…">建立 Token</SubmitButton></div>
           </form>
+          {tokens.length === 0 ? <p className="text-muted text-sm">尚未建立 API Token。</p> : <div className="table-wrap"><table className="table"><caption className="sr-only">API Token 清單</caption><thead><tr><th scope="col">名稱</th><th scope="col">建立時間</th><th scope="col">上次使用</th><th scope="col" className="table__actions">操作</th></tr></thead><tbody>
+            {tokens.map((token) => <tr key={token.guid}><td>{token.name}</td><td className="table__time">{new Date(token.created_at).toLocaleString('zh-TW')}</td><td className="table__time">{token.last_used_at ? new Date(token.last_used_at).toLocaleString('zh-TW') : '尚未使用'}</td><td className="table__actions"><button type="button" className="btn btn--sm btn--danger" onClick={() => deleteToken(token)}><Icon name="trash" size={14} />刪除</button></td></tr>)}
+          </tbody></table></div>}
         </Card>
       </div>
     </>

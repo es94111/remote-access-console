@@ -4,6 +4,7 @@
 
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
+use axum::response::Html;
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -91,19 +92,23 @@ pub struct PageQuery {
 
 /// 登入能力探測（官方用戶端在呼叫其他 API 前先打此端點做 TLS 探測）。
 /// 回傳支援的登入方式，供用戶端決定顯示哪種登入 UI。
-/// email_code 是否可用取決於 SMTP 是否已設定。
+/// email_code 是否可用取決於 SMTP 是否已設定；oauth 是否可用取決於 OIDC。
 pub async fn login_options(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     let smtp = crate::smtp::SmtpConfig::load(&state.pool).await;
     let email_code = smtp.is_configured();
-    let login = if email_code {
-        vec!["account", "email_code"]
-    } else {
-        vec!["account"]
-    };
+    let oidc = crate::routes::admin_oidc::OidcFull::load(&state.pool).await;
+    let oauth = oidc.is_configured();
+    let mut login = vec!["account"];
+    if email_code {
+        login.push("email_code");
+    }
+    if oauth {
+        login.push("oauth");
+    }
     Ok(Json(json!({
         "login": login,
         "email_code": email_code,
-        "oauth": false,
+        "oauth": oauth,
         "tfa": false,
     })))
 }
@@ -118,6 +123,14 @@ pub async fn login(
     // 用戶端帶 tfaCode 再 POST 一次完成登入。
     match body.r#type.as_str() {
         "oauth" => {
+            // 用戶端若要求 oauth 登入，應走 /api/oauth/redirect → IdP → /api/oauth/callback。
+            // 此端點僅在 OIDC 未設定時被誤觸。
+            let oidc = crate::routes::admin_oidc::OidcFull::load(&state.pool).await;
+            if oidc.is_configured() {
+                return Err(ApiError::bad_request(
+                    "请通过浏览器 SSO 登入流程（/api/oauth/redirect）",
+                ));
+            }
             return Err(ApiError::bad_request("OAuth 登录未启用"));
         }
         "email_code" => {
@@ -127,14 +140,111 @@ pub async fn login(
         _ => {}
     }
 
-    let user: User = sqlx::query_as("SELECT * FROM users WHERE name = ? OR email = ?")
+    let user: Option<User> = sqlx::query_as("SELECT * FROM users WHERE name = ? OR email = ?")
         .bind(&body.username)
         .bind(&body.username)
         .fetch_optional(&state.pool)
-        .await?
-        .ok_or_else(|| ApiError::bad_request("用户名或密码错误"))?;
+        .await?;
 
+    let mut user = match user {
+        Some(u) => u,
+        None => {
+            // 本機找不到使用者：若啟用 LDAP，嘗試 LDAP bind 驗證；成功則自動建立使用者。
+            let ldap = crate::routes::admin_ldap::LdapFull::load(&state.pool).await;
+            if ldap.is_configured() {
+                if let Some((display_name, email)) =
+                    crate::routes::admin_ldap::bind_verify(&ldap, &body.username, &body.password)
+                        .await
+                {
+                    let guid = uuid::Uuid::new_v4().to_string();
+                    let hash = crate::auth::hash_password(&body.password)
+                        .map_err(|e| ApiError::internal(e.to_string()))?;
+                    let _ = sqlx::query(
+                        "INSERT INTO users (guid, name, password_hash, email, display_name, is_admin, status, email_verified)
+                         VALUES (?, ?, ?, ?, ?, FALSE, 1, TRUE)",
+                    )
+                    .bind(&guid)
+                    .bind(&body.username)
+                    .bind(&hash)
+                    .bind(&email)
+                    .bind(if display_name.is_empty() {
+                        body.username.clone()
+                    } else {
+                        display_name
+                    })
+                    .execute(&state.pool)
+                    .await;
+                    let u: User = sqlx::query_as("SELECT * FROM users WHERE name = ?")
+                        .bind(&body.username)
+                        .fetch_one(&state.pool)
+                        .await?;
+                    let token = crate::auth::sign_token(
+                        &state.cfg.jwt_secret,
+                        u.id,
+                        u.is_admin,
+                        u.token_version,
+                        7 * 24 * 3600,
+                    )?;
+                    register_device(&state, &u, &body).await;
+                    return Ok(Json(json!({
+                        "access_token": token,
+                        "type": "access_token",
+                        "user": {
+                            "name": u.name,
+                            "display_name": u.display_name,
+                            "avatar": u.avatar,
+                            "status": u.status,
+                        }
+                    })));
+                }
+            }
+            // 暴力破解偵測
+            detect_brute_force(&state, &body.username).await;
+            return Err(ApiError::bad_request("用户名或密码错误"));
+        }
+    };
+
+    // 本機使用者密碼驗證失敗：再嘗試 LDAP（可能是 LDAP 建立後改了密碼）
     if !crate::auth::verify_password(&body.password, &user.password_hash) {
+        let ldap = crate::routes::admin_ldap::LdapFull::load(&state.pool).await;
+        if ldap.is_configured() {
+            if let Some((display_name, email)) =
+                crate::routes::admin_ldap::bind_verify(&ldap, &body.username, &body.password).await
+            {
+                // 更新本機使用者資料以同步 LDAP
+                let _ = sqlx::query(
+                    "UPDATE users SET email = IF(email = '', ?, email), display_name = IF(display_name = '', ?, display_name), email_verified = TRUE WHERE id = ?",
+                )
+                .bind(&email)
+                .bind(&display_name)
+                .bind(user.id)
+                .execute(&state.pool)
+                .await;
+                // 重新載入
+                user = sqlx::query_as("SELECT * FROM users WHERE id = ?")
+                    .bind(user.id)
+                    .fetch_one(&state.pool)
+                    .await?;
+                let token = crate::auth::sign_token(
+                    &state.cfg.jwt_secret,
+                    user.id,
+                    user.is_admin,
+                    user.token_version,
+                    7 * 24 * 3600,
+                )?;
+                register_device(&state, &user, &body).await;
+                return Ok(Json(json!({
+                    "access_token": token,
+                    "type": "access_token",
+                    "user": {
+                        "name": user.name,
+                        "display_name": user.display_name,
+                        "avatar": user.avatar,
+                        "status": user.status,
+                    }
+                })));
+            }
+        }
         // 暴力破解偵測：記錄失敗登入，若短時間內過多則寫入 alarm 日誌
         detect_brute_force(&state, &body.username).await;
         return Err(ApiError::bad_request("用户名或密码错误"));
@@ -497,6 +607,14 @@ pub async fn accessible_peers(
     auth: AuthUser,
     Query(query): Query<PageQuery>,
 ) -> Result<Json<Value>, ApiError> {
+    // 停用取得可存取裝置開關
+    let disabled = super::admin_settings::get_setting(&state.pool, "disable_accessible_devices")
+        .await
+        .and_then(|s| s.parse::<bool>().ok())
+        .unwrap_or(false);
+    if disabled {
+        return Ok(Json(json!({ "total": 0, "data": [] })));
+    }
     type PeerRow = (
         String,
         String,
@@ -580,6 +698,14 @@ pub async fn accessible_device_groups(
     auth: AuthUser,
     Query(query): Query<PageQuery>,
 ) -> Result<Json<Value>, ApiError> {
+    // 停用取得可存取裝置開關
+    let disabled = super::admin_settings::get_setting(&state.pool, "disable_accessible_devices")
+        .await
+        .and_then(|s| s.parse::<bool>().ok())
+        .unwrap_or(false);
+    if disabled {
+        return Ok(Json(json!({ "total": 0, "data": [] })));
+    }
     let rows: Vec<(String,)> = if auth.0.is_admin {
         sqlx::query_as("SELECT name FROM device_groups ORDER BY name")
             .fetch_all(&state.pool)
@@ -682,16 +808,26 @@ pub async fn devices_deploy(
 ) -> Result<Json<Value>, ApiError> {
     let guid = body["uuid"].as_str().unwrap_or("");
     if !guid.is_empty() {
+        let preset = load_deployment_preset(&state).await;
+        let name = if preset.alias.is_empty() {
+            guid.to_owned()
+        } else {
+            preset.alias.clone()
+        };
+        let note = (!preset.note.is_empty()).then_some(preset.note.as_str());
         let _ = sqlx::query(
-            "INSERT INTO devices (guid, name, owner_user_id, platform, last_online, status)
-             VALUES (?, ?, ?, 'deploy', NOW(), 1)
-             ON DUPLICATE KEY UPDATE owner_user_id = VALUES(owner_user_id), last_online = NOW()",
+            "INSERT INTO devices (guid, name, owner_user_id, platform, last_online, note, status)
+             VALUES (?, ?, ?, 'deploy', NOW(), ?, 1)
+             ON DUPLICATE KEY UPDATE name = VALUES(name), owner_user_id = VALUES(owner_user_id),
+                last_online = NOW(), note = COALESCE(VALUES(note), note)",
         )
         .bind(guid)
-        .bind(guid)
+        .bind(&name)
         .bind(auth.0.sub)
+        .bind(note)
         .execute(&state.pool)
         .await;
+        let _ = apply_deployment_preset(&state, auth.0.sub, guid, &preset).await;
     }
     Ok(Json(json!({})))
 }
@@ -719,6 +855,14 @@ pub async fn audit_alarm(
     Json(body): Json<Value>,
 ) -> Result<StatusCode, ApiError> {
     insert_audit(&state, "alarm", &body).await?;
+    Ok(StatusCode::OK)
+}
+
+pub async fn audit_console(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<StatusCode, ApiError> {
+    insert_audit(&state, "console", &body).await?;
     Ok(StatusCode::OK)
 }
 
@@ -808,6 +952,117 @@ async fn register_device(state: &AppState, user: &User, body: &LoginRequest) {
     .await;
 }
 
+#[derive(Default)]
+struct DeploymentPreset {
+    address_book_name: String,
+    tag: String,
+    alias: String,
+    password: String,
+    note: String,
+}
+
+async fn load_deployment_preset(state: &AppState) -> DeploymentPreset {
+    DeploymentPreset {
+        address_book_name: super::admin_settings::get_setting(
+            &state.pool,
+            "preset_address_book_name",
+        )
+        .await
+        .unwrap_or_default(),
+        tag: super::admin_settings::get_setting(&state.pool, "preset_tag")
+            .await
+            .unwrap_or_default(),
+        alias: super::admin_settings::get_setting(&state.pool, "preset_alias")
+            .await
+            .unwrap_or_default(),
+        password: super::admin_settings::get_setting(&state.pool, "preset_password")
+            .await
+            .unwrap_or_default(),
+        note: super::admin_settings::get_setting(&state.pool, "preset_note")
+            .await
+            .unwrap_or_default(),
+    }
+}
+
+async fn apply_deployment_preset(
+    state: &AppState,
+    user_id: i64,
+    guid: &str,
+    preset: &DeploymentPreset,
+) -> Result<(), ApiError> {
+    if preset.address_book_name.is_empty() {
+        return Ok(());
+    }
+    let ab = find_or_create_ab(state, user_id).await?;
+    let ab_id = ab.id;
+    sqlx::query("UPDATE address_books SET name = ? WHERE id = ?")
+        .bind(&preset.address_book_name)
+        .bind(ab_id)
+        .execute(&state.pool)
+        .await?;
+
+    let existing: Option<(String,)> =
+        sqlx::query_as("SELECT data FROM peers WHERE ab_id = ? ORDER BY updated_at DESC LIMIT 1")
+            .bind(ab_id)
+            .fetch_optional(&state.pool)
+            .await?;
+    let mut data: Value = existing
+        .as_ref()
+        .and_then(|(data,)| serde_json::from_str(data).ok())
+        .unwrap_or_else(|| json!({ "peers": [], "tags": [] }));
+    if !data["peers"].is_array() {
+        data["peers"] = json!([]);
+    }
+    if !data["tags"].is_array() {
+        data["tags"] = json!([]);
+    }
+    if !preset.tag.is_empty()
+        && !data["tags"]
+            .as_array()
+            .is_some_and(|tags| tags.iter().any(|tag| tag.as_str() == Some(&preset.tag)))
+    {
+        data["tags"]
+            .as_array_mut()
+            .expect("normalized tags")
+            .push(json!(preset.tag));
+    }
+    let peers = data["peers"].as_array_mut().expect("normalized peers");
+    if let Some(peer) = peers.iter_mut().find(|peer| peer["id"] == guid) {
+        if !preset.alias.is_empty() {
+            peer["alias"] = json!(preset.alias);
+        }
+        if !preset.password.is_empty() {
+            peer["password"] = json!(preset.password);
+        }
+        if !preset.note.is_empty() {
+            peer["note"] = json!(preset.note);
+        }
+        if !preset.tag.is_empty() {
+            peer["tags"] = json!([preset.tag]);
+        }
+    } else {
+        peers.push(json!({
+            "id": guid,
+            "alias": preset.alias,
+            "username": "",
+            "hostname": "",
+            "platform": "deploy",
+            "tags": if preset.tag.is_empty() { Vec::<String>::new() } else { vec![preset.tag.clone()] },
+            "password": preset.password,
+            "note": preset.note,
+        }));
+    }
+    sqlx::query(
+        "INSERT INTO peers (ab_id, data) VALUES (?, ?)
+         ON DUPLICATE KEY UPDATE data = VALUES(data)",
+    )
+    .bind(ab_id)
+    .bind(data.to_string())
+    .execute(&state.pool)
+    .await?;
+    Ok(())
+}
+
 /// 寫入審計日誌。
 async fn insert_audit(state: &AppState, kind: &str, body: &Value) -> Result<(), ApiError> {
     // RustDesk 在被控端背景服務上傳審計事件，這類請求不帶帳號 JWT。
@@ -849,10 +1104,11 @@ async fn insert_audit(state: &AppState, kind: &str, body: &Value) -> Result<(), 
         .get("nonce")
         .and_then(Value::as_str)
         .filter(|nonce| !nonce.is_empty());
+    let note = body.get("note").and_then(Value::as_str);
     sqlx::query(
-        "INSERT INTO audit_logs (user_id, device_id, kind, action, detail, nonce)
-         VALUES (?, ?, ?, ?, ?, ?)
-         ON DUPLICATE KEY UPDATE nonce = VALUES(nonce)",
+        "INSERT INTO audit_logs (user_id, device_id, kind, action, detail, nonce, note)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE nonce = VALUES(nonce), note = VALUES(note)",
     )
     .bind(user_id)
     .bind(device_id)
@@ -860,6 +1116,7 @@ async fn insert_audit(state: &AppState, kind: &str, body: &Value) -> Result<(), 
     .bind(&action)
     .bind(&detail)
     .bind(nonce)
+    .bind(note)
     .execute(&state.pool)
     .await?;
     Ok(())
@@ -909,6 +1166,236 @@ async fn verify_backup_code(state: &AppState, user_id: i64, code: &str) -> bool 
         }
     }
     false
+}
+
+// ---------- OIDC 登入流程（瀏覽器 SSO） ----------
+
+/// OIDC state（防 CSRF）的簡易記憶體表。
+/// 個人版單程序，state 存記憶體即可（重啟會清空，可接受）。
+fn oauth_states() -> &'static std::sync::Mutex<std::collections::HashMap<String, i64>> {
+    static STATES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, i64>>> =
+        std::sync::OnceLock::new();
+    STATES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 產生隨機 state（base64url）。
+fn random_state() -> String {
+    let mut bytes = [0u8; 24];
+    use rand::RngCore;
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// 重導向到 IdP 的 authorize 端點。
+/// ?redirect=<url> 為登入成功後要回到的前端位址（可選，存 state 對照）。
+pub async fn oauth_redirect(
+    State(state): State<AppState>,
+    axum::extract::Query(query): axum::extract::Query<OAuthRedirectQuery>,
+) -> Result<axum::response::Redirect, ApiError> {
+    let oidc = crate::routes::admin_oidc::OidcFull::load(&state.pool).await;
+    if !oidc.is_configured() {
+        return Err(ApiError::bad_request("OIDC 尚未設定"));
+    }
+    // 向 issuer 的 discovery 端點取 authorization_endpoint
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| ApiError::internal(format!("HTTP client 失敗: {e}")))?;
+    let disc_url = format!(
+        "{}/.well-known/openid-configuration",
+        oidc.issuer.trim().trim_end_matches('/')
+    );
+    let disc: Value = client
+        .get(&disc_url)
+        .send()
+        .await
+        .map_err(|e| ApiError::bad_request(format!("無法取得 OIDC discovery: {e}")))?
+        .json()
+        .await
+        .map_err(|e| ApiError::bad_request(format!("解析 discovery 失敗: {e}")))?;
+    let auth_ep = disc
+        .get("authorization_endpoint")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ApiError::bad_request("discovery 缺 authorization_endpoint"))?;
+
+    oauth_states()
+        .lock()
+        .unwrap()
+        .retain(|_, created| chrono::Utc::now().timestamp() - *created <= 600);
+    let state_val = random_state();
+    oauth_states()
+        .lock()
+        .unwrap()
+        .insert(state_val.clone(), chrono::Utc::now().timestamp());
+    // redirect_uri 期望為同主機的 /api/oauth/callback；由前端反向代理/host 決定，
+    // 個人版以環境變數 OIDC_REDIRECT_URI 覆寫，缺省用相對路徑（多數 IdP 需絕對位址）。
+    let redirect_uri =
+        std::env::var("OIDC_REDIRECT_URI").unwrap_or_else(|_| "/api/oauth/callback".into());
+    let auth_url = format!(
+        "{}?response_type=code&client_id={}&redirect_uri={}&scope={}&state={}",
+        auth_ep,
+        url_encode(&oidc.client_id),
+        url_encode(&redirect_uri),
+        url_encode(&oidc.scopes),
+        state_val,
+    );
+    let _ = query.redirect; // 個人版：登入後回到前端由前端自行處理，此處略
+    Ok(axum::response::Redirect::temporary(&auth_url))
+}
+
+/// OAuth 回呼：用 code 換 token、取 userinfo、找/建使用者、簽 JWT，
+/// 再將登入資訊交給管理後台完成本機 session 儲存。
+pub async fn oauth_callback(
+    State(state): State<AppState>,
+    axum::extract::Query(query): axum::extract::Query<OAuthCallbackQuery>,
+) -> Result<Html<String>, ApiError> {
+    let oidc = crate::routes::admin_oidc::OidcFull::load(&state.pool).await;
+    if !oidc.is_configured() {
+        return Err(ApiError::bad_request("OIDC 尚未設定"));
+    }
+    let code = query.code.as_deref().unwrap_or("");
+    let state_val = query.state.as_deref().unwrap_or("");
+    if code.is_empty() || state_val.is_empty() {
+        return Err(ApiError::bad_request("缺少 code 或 state"));
+    }
+    // 驗證 state
+    {
+        let mut states = oauth_states().lock().unwrap();
+        if !states.contains_key(state_val) {
+            return Err(ApiError::bad_request("state 不符（可能為 CSRF）"));
+        }
+        states.remove(state_val);
+    }
+
+    // 用 code 換 token
+    let token_url = format!("{}/token", oidc.issuer.trim().trim_end_matches('/'));
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| ApiError::internal(format!("HTTP client 失敗: {e}")))?;
+    let redirect_uri =
+        std::env::var("OIDC_REDIRECT_URI").unwrap_or_else(|_| "/api/oauth/callback".into());
+    let token_resp = client
+        .post(&token_url)
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("client_id", &oidc.client_id),
+            ("client_secret", &oidc.client_secret),
+            ("redirect_uri", &redirect_uri),
+        ])
+        .send()
+        .await
+        .map_err(|e| ApiError::bad_request(format!("換 token 失敗: {e}")))?;
+    let token_json: Value = token_resp
+        .json()
+        .await
+        .map_err(|e| ApiError::bad_request(format!("解析 token 回應失敗: {e}")))?;
+    let access_token = token_json
+        .get("access_token")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ApiError::bad_request("IdP 未回傳 access_token"))?;
+
+    // 取 userinfo
+    let userinfo_url = format!("{}/userinfo", oidc.issuer.trim().trim_end_matches('/'));
+    let userinfo: Value = client
+        .get(&userinfo_url)
+        .bearer_auth(access_token)
+        .send()
+        .await
+        .map_err(|e| ApiError::bad_request(format!("取 userinfo 失敗: {e}")))?
+        .json()
+        .await
+        .map_err(|e| ApiError::bad_request(format!("解析 userinfo 失敗: {e}")))?;
+    let email = userinfo.get("email").and_then(Value::as_str).unwrap_or("");
+    let name = userinfo
+        .get("preferred_username")
+        .or_else(|| userinfo.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or(email);
+    if email.is_empty() {
+        return Err(ApiError::bad_request("IdP 未回傳 email"));
+    }
+
+    // 依 email 找/建使用者
+    let user: User = match sqlx::query_as("SELECT * FROM users WHERE email = ?")
+        .bind(email)
+        .fetch_optional(&state.pool)
+        .await?
+    {
+        Some(u) => u,
+        None => {
+            let guid = uuid::Uuid::new_v4().to_string();
+            sqlx::query(
+                "INSERT INTO users (guid, name, password_hash, email, display_name, is_admin, status, email_verified)
+                 VALUES (?, ?, '', ?, ?, FALSE, 1, TRUE)",
+            )
+            .bind(&guid)
+            .bind(name)
+            .bind(email)
+            .bind(name)
+            .execute(&state.pool)
+            .await?;
+            sqlx::query_as("SELECT * FROM users WHERE email = ?")
+                .bind(email)
+                .fetch_one(&state.pool)
+                .await?
+        }
+    };
+    if user.status == 0 {
+        return Err(ApiError::forbidden("Account disabled"));
+    }
+    let token = crate::auth::sign_token(
+        &state.cfg.jwt_secret,
+        user.id,
+        user.is_admin,
+        user.token_version,
+        7 * 24 * 3600,
+    )?;
+    let permissions = crate::routes::load_perms(&state.pool, user.id, user.is_admin).await;
+    let payload = json!({
+        "access_token": token,
+        "user": {
+            "name": user.name,
+            "display_name": user.display_name,
+            "is_admin": user.is_admin,
+            "permissions": permissions,
+        }
+    })
+    .to_string()
+    .replace('<', "\\u003c");
+    Ok(Html(format!(
+        "<!doctype html><html lang=\"zh-Hant\"><head><meta charset=\"utf-8\"><title>SSO 登入完成</title></head><body><p>SSO 登入完成，正在返回管理主控台…</p><script>sessionStorage.setItem('rustdesk_sso_result', JSON.stringify({payload}));location.replace('/login?sso=1');</script></body></html>"
+    )))
+}
+
+#[derive(serde::Deserialize)]
+pub struct OAuthRedirectQuery {
+    #[serde(default)]
+    pub redirect: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+pub struct OAuthCallbackQuery {
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+}
+
+/// 簡易 URL 編碼（不引入 url crate）。
+fn url_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
 }
 
 /// 登入策略：檢查該帳號是否因短時間內失敗過多而被暫時鎖定。

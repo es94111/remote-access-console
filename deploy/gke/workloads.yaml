@@ -162,7 +162,7 @@ spec:
     spec:
       containers:
         - name: api
-          image: es94111/rustdesk-api@sha256:606445137d268929e5a35f6628eafef8abaf643657067a0a4bb1f8445f1563c1
+          image: es94111/rustdesk-api@sha256:a6cee6278a9f53dc8bed764aed5d90881545de06666c96e4bbe3eec59591e308
           imagePullPolicy: Always
           env:
             - name: DATABASE_URL
@@ -194,6 +194,48 @@ spec:
                   key: CORS_ORIGIN
             - name: RUST_LOG
               value: info
+            - name: OIDC_REDIRECT_URI
+              valueFrom:
+                configMapKeyRef:
+                  name: rustdesk-config
+                  key: OIDC_REDIRECT_URI
+                  optional: true
+            - name: LDAP_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: rustdesk-config
+                  key: LDAP_URL
+                  optional: true
+            - name: LDAP_BIND_DN
+              valueFrom:
+                configMapKeyRef:
+                  name: rustdesk-config
+                  key: LDAP_BIND_DN
+                  optional: true
+            - name: LDAP_BIND_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: rustdesk-secrets
+                  key: LDAP_BIND_PASSWORD
+                  optional: true
+            - name: LDAP_USER_BASE
+              valueFrom:
+                configMapKeyRef:
+                  name: rustdesk-config
+                  key: LDAP_USER_BASE
+                  optional: true
+            - name: LDAP_USER_FILTER
+              valueFrom:
+                configMapKeyRef:
+                  name: rustdesk-config
+                  key: LDAP_USER_FILTER
+                  optional: true
+            - name: LDAP_DISPLAY_NAME_ATTR
+              valueFrom:
+                configMapKeyRef:
+                  name: rustdesk-config
+                  key: LDAP_DISPLAY_NAME_ATTR
+                  optional: true
           ports:
             - name: http
               containerPort: 21114
@@ -255,7 +297,7 @@ spec:
     spec:
       containers:
         - name: web
-          image: es94111/rustdesk-web@sha256:1fe0498565165c7cdb2b0f5bf2652f2b5b06fada03bfea82cf4bde0122abb933
+          image: es94111/rustdesk-web@sha256:b104816e6448520373821cb8cd93529a5e60a0c09aed1c96af852bfd05ee8f4e
           imagePullPolicy: Always
           ports:
             - name: http

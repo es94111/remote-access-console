@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { api, AbPeer, AbTag } from '../api';
 import Icon from '../components/Icon';
 import {
-  ContentDialog, ShareDialog, type AbPermission, type AbProfile,
+  ContentDialog, ShareDialog, TrashDialog, type AbPermission, type AbProfile,
 } from '../components/AbDialogs';
 import { Alert, AsyncSection, EmptyState } from '../components/Feedback';
 import { Card, PageHeader, StatusBadge } from '../components/Page';
@@ -18,6 +18,8 @@ export default function AddressBooks() {
   const [contentAb, setContentAb] = useState<AbProfile | null>(null);
   const [tags, setTags] = useState<AbTag[]>([]);
   const [peers, setPeers] = useState<AbPeer[]>([]);
+  const [trashAb, setTrashAb] = useState<AbProfile | null>(null);
+  const [trash, setTrash] = useState<AbPeer[]>([]);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -107,6 +109,30 @@ export default function AddressBooks() {
     }, '刪除聯絡人失敗');
   };
 
+  async function openTrash(p: AbProfile) {
+    setTrashAb(p);
+    setTrash([]);
+    await guard(async () => setTrash((await api.listTrash(p.guid)).peers), '載入回收站失敗');
+  }
+
+  const restorePeer = (p: AbPeer) => {
+    if (!trashAb) return;
+    guard(async () => {
+      await api.restorePeer(trashAb.guid, p.peer_id);
+      setTrash((await api.listTrash(trashAb.guid)).peers);
+      if (contentAb?.guid === trashAb.guid) setPeers((await api.listPeers(trashAb.guid)).peers);
+    }, '還原聯絡人失敗');
+  };
+
+  const purgePeer = (p: AbPeer) => {
+    if (!trashAb) return;
+    if (!confirm(`確定永久刪除「${p.alias || p.peer_id}」？此操作無法復原。`)) return;
+    guard(async () => {
+      await api.purgePeer(trashAb.guid, p.peer_id);
+      setTrash((await api.listTrash(trashAb.guid)).peers);
+    }, '永久刪除聯絡人失敗');
+  };
+
   return (
     <>
       <PageHeader
@@ -163,6 +189,9 @@ export default function AddressBooks() {
                         <button type="button" className="btn btn--sm" onClick={() => openContent(p)}>
                           <Icon name="book" size={14} />內容
                         </button>
+                        <button type="button" className="btn btn--sm" onClick={() => openTrash(p)}>
+                          <Icon name="trash" size={14} />回收站
+                        </button>
                         <button type="button" className="btn btn--sm" onClick={() => openPerms(p)}>
                           <Icon name="users" size={14} />共享權限
                         </button>
@@ -183,6 +212,16 @@ export default function AddressBooks() {
           onAdd={addShare}
           onRemove={removeShare}
           onClose={() => setPermAb(null)}
+        />
+      )}
+
+      {trashAb && (
+        <TrashDialog
+          profile={trashAb}
+          peers={trash}
+          onRestore={restorePeer}
+          onPurge={purgePeer}
+          onClose={() => setTrashAb(null)}
         />
       )}
 

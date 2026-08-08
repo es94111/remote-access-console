@@ -144,6 +144,7 @@ export interface AuditLog {
   kind: string;
   action: string;
   detail: string | null;
+  note: string | null;
 }
 
 export interface AdminLoginResp {
@@ -154,6 +155,9 @@ export interface AdminLoginResp {
 // ---------- 管理端點 ----------
 
 export const api = {
+  loginOptions() {
+    return request<{ login: string[]; oauth: boolean; email_code: boolean }>('/login-options');
+  },
   adminLogin(username: string, password: string) {
     return request<AdminLoginResp>('/admin/login', {
       method: 'POST',
@@ -202,6 +206,37 @@ export const api = {
   listAudits(kind: 'conn' | 'file' | 'alarm' | 'console') {
     return request<{ logs: AuditLog[] }>(`/audits/${kind}`);
   },
+  setAuditNote(id: number, note: string) {
+    return request<{ id: number; note: string }>(`/audits/${id}/note`, { method: 'POST', body: JSON.stringify({ note }) });
+  },
+  /** 下載稽核 CSV（blob）。 */
+  async exportAuditsCsv(kind: 'conn' | 'file' | 'alarm' | 'console', limit = 1000, offset = 0) {
+    const token = getToken();
+    const res = await fetch(`/api/audits/export/${kind}?limit=${limit}&offset=${offset}`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.blob();
+  },
+
+  // 其他開關
+  getOtherSwitches() {
+    return request<OtherSwitches>('/admin/settings/other');
+  },
+  setOtherSwitches(body: OtherSwitches) {
+    return request<OtherSwitches>('/admin/settings/other', { method: 'POST', body: JSON.stringify(body) });
+  },
+
+  // API Token
+  listApiTokens() {
+    return request<ApiToken[]>('/admin/api-tokens');
+  },
+  createApiToken(name: string) {
+    return request<{ guid: string; name: string; token: string }>('/admin/api-tokens', { method: 'POST', body: JSON.stringify({ name }) });
+  },
+  deleteApiToken(guid: string) {
+    return request<unknown>(`/admin/api-tokens/${guid}`, { method: 'DELETE' });
+  },
 
   listAbProfiles() {
     return request<Array<{ guid: string; name: string; owner_user_id: number | null; is_shared: boolean }>>('/admin/ab/all');
@@ -219,8 +254,14 @@ export const api = {
   createRole(body: { name: string; perms: string }) {
     return request<{ guid: string }>('/admin/roles', { method: 'POST', body: JSON.stringify(body) });
   },
+  updateRole(guid: string, body: { name: string; perms: string }) {
+    return request<unknown>(`/admin/roles/${guid}`, { method: 'POST', body: JSON.stringify(body) });
+  },
   deleteRole(guid: string) {
     return request<unknown>(`/admin/roles/${guid}`, { method: 'DELETE' });
+  },
+  listPermCatalog() {
+    return request<PermCatalog>('/admin/permissions/catalog');
   },
 
   // 2FA 管理
@@ -312,6 +353,28 @@ export const api = {
     return request<{ sent: boolean; to: string }>('/admin/settings/smtp/test', { method: 'POST', body: JSON.stringify({ to: to || '' }) });
   },
 
+  // OIDC
+  getOidcConfig() {
+    return request<OidcConfig>('/admin/settings/oidc');
+  },
+  setOidcConfig(body: OidcConfigSet) {
+    return request<unknown>('/admin/settings/oidc', { method: 'POST', body: JSON.stringify(body) });
+  },
+  testOidc() {
+    return request<{ ok: boolean; issuer: string; authorization_endpoint: string; token_endpoint: string; userinfo_endpoint: string }>('/admin/settings/oidc/test', { method: 'POST', body: '{}' });
+  },
+
+  // LDAP
+  getLdapConfig() {
+    return request<LdapConfig>('/admin/settings/ldap');
+  },
+  setLdapConfig(body: LdapConfigSet) {
+    return request<unknown>('/admin/settings/ldap', { method: 'POST', body: JSON.stringify(body) });
+  },
+  testLdap() {
+    return request<{ ok: boolean }>('/admin/settings/ldap/test', { method: 'POST', body: '{}' });
+  },
+
   // 使用者邀請
   listInvites() {
     return request<Invite[]>('/admin/invites');
@@ -326,6 +389,55 @@ export const api = {
   // 2FA 備用碼
   generateBackupCodes(guid: string) {
     return request<{ codes: string[] }>(`/admin/users/${guid}/tfa/backup-codes`, { method: 'POST', body: '{}' });
+  },
+
+  // 策略
+  listStrategies() {
+    return request<Strategy[]>('/admin/strategies');
+  },
+  createStrategy(body: { name: string; enabled?: boolean; settings?: string }) {
+    return request<{ guid: string }>('/admin/strategies', { method: 'POST', body: JSON.stringify(body) });
+  },
+  updateStrategy(guid: string, body: { name: string; enabled: boolean; settings: string }) {
+    return request<unknown>(`/admin/strategies/${guid}`, { method: 'PUT', body: JSON.stringify(body) });
+  },
+  deleteStrategy(guid: string) {
+    return request<unknown>(`/admin/strategies/${guid}`, { method: 'DELETE' });
+  },
+  assignStrategy(guid: string, body: { target_type: string; target_guid: string }) {
+    return request<unknown>(`/admin/strategies/${guid}/assign`, { method: 'POST', body: JSON.stringify(body) });
+  },
+  unassignStrategy(guid: string, body: { target_type: string; target_guid: string }) {
+    return request<unknown>(`/admin/strategies/${guid}/assign`, { method: 'DELETE', body: JSON.stringify(body) });
+  },
+  listStrategyAssignments(guid: string) {
+    return request<{ users: string[]; devices: string[]; device_groups: string[] }>(`/admin/strategies/${guid}/assignments`);
+  },
+  strategyCatalog() {
+    return request<{ options: Array<{ key: string; label: string; type: string }> }>('/admin/strategies/catalog');
+  },
+
+  // 控制角色
+  listControlRoles() {
+    return request<ControlRole[]>('/admin/control-roles');
+  },
+  createControlRole(body: { name: string; perms?: string }) {
+    return request<{ guid: string }>('/admin/control-roles', { method: 'POST', body: JSON.stringify(body) });
+  },
+  updateControlRole(guid: string, body: { name: string; perms: string }) {
+    return request<unknown>(`/admin/control-roles/${guid}`, { method: 'PUT', body: JSON.stringify(body) });
+  },
+  deleteControlRole(guid: string) {
+    return request<unknown>(`/admin/control-roles/${guid}`, { method: 'DELETE' });
+  },
+  controlRoleCatalog() {
+    return request<{ perms: Array<{ key: string; label: string }>; states: Array<{ key: string; label: string }> }>('/admin/control-roles/catalog');
+  },
+  getUserControlRole(userGuid: string) {
+    return request<{ control_role_guid: string; control_role_name: string }>(`/admin/users/${userGuid}/control-role`);
+  },
+  assignUserControlRole(userGuid: string, control_role_guid: string) {
+    return request<unknown>(`/admin/users/${userGuid}/control-role`, { method: 'POST', body: JSON.stringify({ control_role_guid }) });
   },
 
   // 通訊錄 tags / peers CRUD
@@ -353,6 +465,23 @@ export const api = {
   deletePeer(abGuid: string, body: { peer_id: string }) {
     return request<unknown>(`/ab/peer/${abGuid}`, { method: 'DELETE', body: JSON.stringify(body) });
   },
+  listTrash(abGuid: string) {
+    return request<{ peers: AbPeer[] }>(`/ab/${abGuid}/trash`);
+  },
+  restorePeer(abGuid: string, peer_id: string) {
+    return request<unknown>(`/ab/${abGuid}/restore`, { method: 'POST', body: JSON.stringify({ peer_id }) });
+  },
+  purgePeer(abGuid: string, peerId: string) {
+    return request<unknown>(`/ab/${abGuid}/trash/${encodeURIComponent(peerId)}`, { method: 'DELETE' });
+  },
+
+  // 部署預設
+  getDeploymentPreset() {
+    return request<DeploymentPreset>('/admin/settings/deployment-preset');
+  },
+  setDeploymentPreset(body: DeploymentPreset) {
+    return request<DeploymentPreset>('/admin/settings/deployment-preset', { method: 'POST', body: JSON.stringify(body) });
+  },
 };
 
 export interface DashboardStats {
@@ -370,6 +499,10 @@ export interface AdminRole {
   perms: string;
 }
 
+export interface PermCatalog {
+  groups: Array<{ key: string; label: string; perms: Array<{ key: string; label: string }> }>;
+}
+
 export interface LoginPolicy {
   password_min_length: number;
   password_require_special: boolean;
@@ -384,6 +517,42 @@ export interface SmtpConfig {
   configured: boolean;
 }
 
+export interface OidcConfig {
+  oidc_enabled: boolean;
+  oidc_issuer: string;
+  oidc_client_id: string;
+  oidc_scopes: string;
+  oidc_display_name: string;
+  has_secret: boolean;
+}
+export interface OidcConfigSet {
+  oidc_enabled: boolean;
+  oidc_issuer: string;
+  oidc_client_id: string;
+  oidc_client_secret: string;
+  oidc_scopes: string;
+  oidc_display_name: string;
+}
+
+export interface LdapConfig {
+  ldap_enabled: boolean;
+  ldap_url: string;
+  ldap_bind_dn: string;
+  ldap_user_base: string;
+  ldap_user_filter: string;
+  ldap_display_name_attr: string;
+  has_password: boolean;
+}
+export interface LdapConfigSet {
+  ldap_enabled: boolean;
+  ldap_url: string;
+  ldap_bind_dn: string;
+  ldap_bind_password: string;
+  ldap_user_base: string;
+  ldap_user_filter: string;
+  ldap_display_name_attr: string;
+}
+
 export interface Invite {
   token: string;
   name: string;
@@ -396,6 +565,40 @@ export interface Invite {
 export interface AbTag {
   name: string;
   color: string;
+}
+
+export interface Strategy {
+  guid: string;
+  name: string;
+  enabled: boolean;
+  settings: string;
+}
+
+export interface ControlRole {
+  guid: string;
+  name: string;
+  perms: string;
+}
+
+export interface OtherSwitches {
+  only_admin_can_view_logs: boolean;
+  disable_accessible_devices: boolean;
+  allow_share_ab_cross_group: boolean;
+}
+
+export interface ApiToken {
+  guid: string;
+  name: string;
+  created_at: string;
+  last_used_at: string | null;
+}
+
+export interface DeploymentPreset {
+  address_book_name: string;
+  tag: string;
+  alias: string;
+  password: string;
+  note: string;
 }
 
 export interface AbPeer {
