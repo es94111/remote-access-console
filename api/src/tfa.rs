@@ -44,9 +44,9 @@ pub fn verify_otp(secret_b32: &str, code: &str) -> bool {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
-        .unwrap_or(0)
-        / 30;
-    for offset in [-1i64, 0, 1] {
+        .unwrap_or(0);
+    // generate() 內部會除以 step(30)，這裡傳入秒數；±30 秒容忍時鐘偏移。
+    for offset in [-30i64, 0, 30] {
         let slot = now as i64 + offset;
         if slot < 0 {
             continue;
@@ -121,7 +121,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let code = totp.generate(now / 30);
+        let code = totp.generate(now);
         assert!(verify_otp(&secret, &code));
         assert!(!verify_otp(&secret, "000000"));
     }
