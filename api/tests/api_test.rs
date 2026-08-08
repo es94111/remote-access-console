@@ -396,10 +396,14 @@ async fn dashboard_recent_audits_include_created_at() {
     create_user(&app, &admin, "dash-user", "password123").await;
     let (status, v) = get_json(&app, "/api/admin/dashboard/stats", Some(&admin)).await;
     assert_eq!(status, StatusCode::OK, "{v}");
-    let recent = v["recent_audits"].as_array().expect("recent_audits 應為陣列");
+    let recent = v["recent_audits"]
+        .as_array()
+        .expect("recent_audits 應為陣列");
     assert!(!recent.is_empty(), "建立使用者後應有近期活動");
     assert!(
-        recent.iter().all(|a| a["created_at"].is_string() && !a["created_at"].as_str().unwrap().is_empty()),
+        recent
+            .iter()
+            .all(|a| a["created_at"].is_string() && !a["created_at"].as_str().unwrap().is_empty()),
         "每筆近期活動都應有 created_at：{v}"
     );
 }
