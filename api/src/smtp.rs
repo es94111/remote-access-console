@@ -219,21 +219,35 @@ mod tests {
 
     #[test]
     fn configured_check() {
-        let mut c = SmtpConfig::default();
-        assert!(!c.is_configured());
+        let empty = SmtpConfig::default();
+        assert!(!empty.is_configured());
         // SMTP provider
-        c.provider = "smtp".into();
-        c.host = "smtp.example.com".into();
-        assert!(!c.is_configured());
-        c.from = "a@b.com".into();
-        assert!(c.is_configured());
+        let smtp = SmtpConfig {
+            provider: "smtp".into(),
+            host: "smtp.example.com".into(),
+            ..Default::default()
+        };
+        assert!(!smtp.is_configured());
+        let smtp_ok = SmtpConfig {
+            provider: "smtp".into(),
+            host: "smtp.example.com".into(),
+            from: "a@b.com".into(),
+            ..Default::default()
+        };
+        assert!(smtp_ok.is_configured());
         // Zeabur provider
-        let mut z = SmtpConfig::default();
-        z.provider = "zeabur".into();
-        assert!(!z.is_configured());
-        z.zeabur_api_key = "zs_xxx".into();
-        assert!(!z.is_configured());
-        z.zeabur_from = "hello@example.com".into();
-        assert!(z.is_configured());
+        let zeabur = SmtpConfig {
+            provider: "zeabur".into(),
+            zeabur_api_key: "zs_xxx".into(),
+            ..Default::default()
+        };
+        assert!(!zeabur.is_configured());
+        let zeabur_ok = SmtpConfig {
+            provider: "zeabur".into(),
+            zeabur_api_key: "zs_xxx".into(),
+            zeabur_from: "hello@example.com".into(),
+            ..Default::default()
+        };
+        assert!(zeabur_ok.is_configured());
     }
 }
