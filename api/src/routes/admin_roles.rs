@@ -255,6 +255,10 @@ fn perm_catalog() -> Vec<PermGroup> {
                     key: "settings:update",
                     label: "修改",
                 },
+                Perm {
+                    key: "settings:relay_geo",
+                    label: "地理位置中繼",
+                },
             ],
         },
     ]

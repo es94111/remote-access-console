@@ -36,6 +36,7 @@ const ACTION_LABELS: Record<string, string> = {
   group_access_add: '新增跨群組存取',
   group_access_remove: '移除跨群組存取',
   device_group_create: '建立設備群組',
+  device_group_update: '更新設備群組',
   device_group_delete: '刪除設備群組',
   device_group_access_add: '新增設備群組存取',
   device_group_access_remove: '移除設備群組存取',
@@ -56,6 +57,7 @@ const ACTION_LABELS: Record<string, string> = {
   settings_smtp: '更新 SMTP 設定',
   settings_tfa_enforced: '變更 2FA 強制設定',
   settings_relay: '更新中繼伺服器設定',
+  settings_relay_geo: '更新地理位置中繼 GeoIP 庫',
   settings_oidc: '更新 OIDC 設定',
   settings_ldap: '更新 LDAP 設定',
   // console — 通訊錄
