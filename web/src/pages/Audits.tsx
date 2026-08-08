@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api, AuditLog } from '../api';
+import { auditText } from '../auditText';
 import Icon from '../components/Icon';
 import { Alert, AsyncSection, EmptyState } from '../components/Feedback';
 import { Card, PageHeader } from '../components/Page';
@@ -123,13 +124,15 @@ export default function Audits() {
                 </tr>
               </thead>
               <tbody>
-                {logs.map((log) => (
+                {logs.map((log) => {
+                  const text = auditText(log.kind, log.action, log.detail);
+                  return (
                   <tr key={log.id}>
                     <td className="table__time">{new Date(log.created_at).toLocaleString('zh-TW')}</td>
                     <td className="table__num">{log.user_id ?? '—'}</td>
                     <td className="table__id">{log.device_id ?? '—'}</td>
-                    <td>{log.action}</td>
-                    <td className="table__truncate text-muted" title={log.detail ?? undefined}>{log.detail ?? '—'}</td>
+                    <td>{text.action}</td>
+                    <td className="table__truncate text-muted" title={text.detail}>{text.detail}</td>
                     {kind === 'conn' && (
                       <td>
                         {editingId === log.id ? (
@@ -146,7 +149,8 @@ export default function Audits() {
                       </td>
                     )}
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>

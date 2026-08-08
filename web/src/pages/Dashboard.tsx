@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api, DashboardStats } from '../api';
+import { auditText, translateKind } from '../auditText';
 import Icon, { type IconName } from '../components/Icon';
 import { AsyncSection, EmptyState, ErrorState } from '../components/Feedback';
 import { Card, PageHeader, StatusBadge } from '../components/Page';
@@ -112,15 +113,18 @@ export default function Dashboard() {
                 <tr><th scope="col">類型</th><th scope="col">動作</th><th scope="col">詳情</th></tr>
               </thead>
               <tbody>
-                {stats?.recent_audits.map((a) => (
-                  <tr key={a.id}>
-                    <td><StatusBadge tone="info" dot={false}>{a.kind}</StatusBadge></td>
-                    <td>{a.action}</td>
-                    <td className="table__truncate text-muted" title={a.detail || undefined}>
-                      {a.detail || '—'}
-                    </td>
-                  </tr>
-                ))}
+                {stats?.recent_audits.map((a) => {
+                  const text = auditText(a.kind, a.action, a.detail);
+                  return (
+                    <tr key={a.id}>
+                      <td><StatusBadge tone="info" dot={false}>{translateKind(a.kind)}</StatusBadge></td>
+                      <td>{text.action}</td>
+                      <td className="table__truncate text-muted" title={text.detail}>
+                        {text.detail}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

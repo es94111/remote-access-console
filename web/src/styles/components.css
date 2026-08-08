@@ -399,6 +399,18 @@
   color: var(--fg);
 }
 
+/* 2FA 設定對話框的 QR Code：置中、白底（深色主題下 QR 仍可被掃描） */
+.tfa-qr {
+  display: grid;
+  place-items: center;
+  padding: var(--space-4);
+  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  align-self: center;
+}
+.tfa-qr svg { display: block; }
+
 /* --- Menu (overflow actions) ------------------------------------------ */
 
 .menu { position: relative; display: inline-flex; }
@@ -439,3 +451,12 @@
 .menu__item--danger { color: var(--danger); }
 .menu__item--danger:hover { background: var(--danger-soft); color: var(--danger-soft-fg); }
 .menu__sep { height: 1px; background: var(--border); margin: var(--space-1) 0; }
+
+/* 透過 portal 渲染到 <body> 的選單：fixed 定位，避免被表格捲動容器裁切。
+   left/top 由元件以觸發按鈕位置計算，translateX(-100%) 讓選單右緣對齊按鈕右緣。 */
+.menu__list--fixed {
+  position: fixed;
+  right: auto;
+  max-height: min(60vh, 420px);
+  overflow-y: auto;
+}
