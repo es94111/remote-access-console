@@ -533,28 +533,45 @@ pub async fn ab_set(
 
 // ---------- 心跳 / 系統資訊 ----------
 
-/// 設備心跳。官方用戶端定期 POST，內含設備 id/uuid/version 與系統資訊。
-/// 我們用它更新設備的 last_online 與系統資訊。
+/// 設備心跳。官方用戶端定期 POST（每 3 秒，空閒時 15 秒），內含設備 id/uuid/version。
+/// 我們用它更新設備的 last_online，作為「線上設備」的判斷依據。
+///
+/// 注意：官方用戶端的心跳**不帶 Bearer token**（與審計上傳一樣由背景服務送出），
+/// 因此此端點刻意不做 JWT 驗證，僅以 body 內的設備 id/uuid 對應設備。
+/// 設備擁有者仍由登入流程的 register_device 設定，此處不會改寫既有的擁有者；
+/// 心跳 body 不含 name，故名稱只在首次建立時以 guid 暫代，之後由登入流程補上。
 pub async fn heartbeat(
     State(state): State<AppState>,
-    auth: AuthUser,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
     let guid = body["id"].as_str().or_else(|| body["uuid"].as_str());
     if let Some(guid) = guid {
         let os = body["os"].as_str().unwrap_or("").to_string();
         let platform = body["platform"].as_str().unwrap_or("").to_string();
-        let name = body["name"].as_str().unwrap_or(guid).to_string();
+        let name = body["name"].as_str().unwrap_or("").to_string();
+        let insert_name = if name.is_empty() {
+            guid.to_string()
+        } else {
+            name.clone()
+        };
         let _ = sqlx::query(
             "INSERT INTO devices (guid, name, owner_user_id, os, platform, last_online, status)
-             VALUES (?, ?, ?, ?, ?, NOW(), 1)
-             ON DUPLICATE KEY UPDATE name = VALUES(name), owner_user_id = VALUES(owner_user_id),
-                os = VALUES(os), platform = VALUES(platform), last_online = NOW()",
+             VALUES (?, ?, NULL, ?, ?, NOW(), 1)
+             ON DUPLICATE KEY UPDATE
+                name = IF(? = '', name, ?),
+                os = IF(? = '', os, ?),
+                platform = IF(? = '', platform, ?),
+                last_online = NOW()",
         )
         .bind(guid)
-        .bind(&name)
-        .bind(auth.0.sub)
+        .bind(&insert_name)
         .bind(&os)
+        .bind(&platform)
+        .bind(&name)
+        .bind(&name)
+        .bind(&os)
+        .bind(&os)
+        .bind(&platform)
         .bind(&platform)
         .execute(&state.pool)
         .await;
@@ -562,41 +579,52 @@ pub async fn heartbeat(
     Ok(Json(json!({})))
 }
 
-/// 系統資訊上傳。官方用戶端在登入後上傳完整設備資訊。
+/// 系統資訊上傳。官方用戶端在登入後上傳完整設備資訊，同樣不帶 token。
+/// 回傳固定字串 "SYSINFO_UPDATED"（官方用戶端以此判斷上傳成功，避免重複上傳）。
 pub async fn sysinfo(
     State(state): State<AppState>,
-    auth: AuthUser,
     Json(body): Json<Value>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<String, ApiError> {
     let guid = body["id"].as_str().or_else(|| body["uuid"].as_str());
     if let Some(guid) = guid {
         let os = body["os"].as_str().unwrap_or("").to_string();
         let platform = body["platform"].as_str().unwrap_or("").to_string();
-        let name = body["name"].as_str().unwrap_or(guid).to_string();
+        let name = body["name"].as_str().unwrap_or("").to_string();
+        let insert_name = if name.is_empty() {
+            guid.to_string()
+        } else {
+            name.clone()
+        };
         let _ = sqlx::query(
             "INSERT INTO devices (guid, name, owner_user_id, os, platform, last_online, status)
-             VALUES (?, ?, ?, ?, ?, NOW(), 1)
-             ON DUPLICATE KEY UPDATE name = VALUES(name), owner_user_id = VALUES(owner_user_id),
-                os = VALUES(os), platform = VALUES(platform), last_online = NOW()",
+             VALUES (?, ?, NULL, ?, ?, NOW(), 1)
+             ON DUPLICATE KEY UPDATE
+                name = IF(? = '', name, ?),
+                os = IF(? = '', os, ?),
+                platform = IF(? = '', platform, ?),
+                last_online = NOW()",
         )
         .bind(guid)
-        .bind(&name)
-        .bind(auth.0.sub)
+        .bind(&insert_name)
         .bind(&os)
+        .bind(&platform)
+        .bind(&name)
+        .bind(&name)
+        .bind(&os)
+        .bind(&os)
+        .bind(&platform)
         .bind(&platform)
         .execute(&state.pool)
         .await;
     }
-    Ok(Json(json!({})))
+    Ok("SYSINFO_UPDATED".to_string())
 }
 
-/// 版本檢查。官方用戶端在決定是否上傳 sysinfo 前呼叫。
-pub async fn sysinfo_ver(
-    State(_state): State<AppState>,
-    _auth: AuthUser,
-    Json(_body): Json<Value>,
-) -> Result<Json<Value>, ApiError> {
-    Ok(Json(json!({ "version": "1.0.0" })))
+/// 版本檢查。官方用戶端在決定是否上傳 sysinfo 前呼叫，同樣不帶 token，
+/// 且請求 body 為空字串（非 JSON），故不萃取 body。
+/// 回傳純文字版本字串（官方協定）。
+pub async fn sysinfo_ver(State(_state): State<AppState>) -> Result<String, ApiError> {
+    Ok("1.0.0".to_string())
 }
 
 // ---------- 群組面板（新版 RustDesk 用戶端） ----------

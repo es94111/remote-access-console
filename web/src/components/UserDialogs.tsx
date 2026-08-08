@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { QRCodeSVG } from 'qrcode.react';
 import { User } from '../api';
 import Icon from './Icon';
 import Modal from './Modal';
@@ -12,7 +13,7 @@ interface TfaDialogProps {
   onClose: () => void;
 }
 
-/** 設定 2FA：顯示一次性密鑰並要求輸入驗證碼確認綁定成功。 */
+/** 設定 2FA：顯示 QR Code 供掃描快速加入，並提供手動輸入密鑰與驗證碼確認。 */
 export function TfaDialog({ user, data, onConfirm, onClose }: TfaDialogProps) {
   const [code, setCode] = useState('');
   const [busy, setBusy] = useState(false);
@@ -30,7 +31,7 @@ export function TfaDialog({ user, data, onConfirm, onClose }: TfaDialogProps) {
   return (
     <Modal
       title={`設定兩步驟驗證 — ${user.name}`}
-      description="以驗證器 App 掃描或手動輸入密鑰，再填入 App 顯示的 6 位數字完成綁定。"
+      description="以驗證器 App 掃描 QR Code，或手動輸入密鑰，再填入 App 顯示的 6 位數字完成綁定。"
       onClose={onClose}
       footer={
         <>
@@ -43,14 +44,20 @@ export function TfaDialog({ user, data, onConfirm, onClose }: TfaDialogProps) {
         <p className="text-muted" role="status">正在產生密鑰…</p>
       ) : (
         <div className="stack">
-          <div className="field">
-            <span className="field__label">otpauth URI</span>
-            <div className="secret-block">{data.otpauth_uri}</div>
-            <p className="field__hint">支援 Google Authenticator、Aegis、1Password 等驗證器 App。</p>
+          <div className="tfa-qr" role="img" aria-label="兩步驟驗證 QR Code，請以驗證器 App 掃描">
+            <QRCodeSVG
+              value={data.otpauth_uri}
+              size={180}
+              level="M"
+              marginSize={2}
+              fgColor="var(--fg)"
+              bgColor="transparent"
+            />
           </div>
           <div className="field">
             <span className="field__label">手動輸入密鑰</span>
             <div className="secret-block">{data.secret}</div>
+            <p className="field__hint">掃描失敗時，可在驗證器 App 中手動輸入此密鑰。</p>
           </div>
           <form id="tfa-form" onSubmit={submit}>
             <Field
