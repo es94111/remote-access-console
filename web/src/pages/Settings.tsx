@@ -272,6 +272,34 @@ export default function Settings() {
           </div>{actions('preset')}</form>
         </Card>
 
+        <Card title="自訂用戶端設定" description="一鍵下載 config.json，套用到 RustDesk 用戶端即可連線，不必手動填寫 ID 伺服器 / Relay。">
+          <p className="text-muted text-sm" style={{ marginBottom: 'var(--space-3)' }}>
+            下載後將檔案放到用戶端設定目錄（Windows：<code>%APPDATA%\RustDesk\config</code>；Linux：<code>~/.config/rustdesk/config</code>），或使用「設定 → 網路」手動填入。需先在環境變數設定 <code>RELAY_HOST</code>。
+          </p>
+          <div className="form-actions">
+            <button
+              type="button"
+              className="btn"
+              onClick={async () => {
+                setError('');
+                try {
+                  const blob = await api.downloadClientConfig();
+                  const url = URL.createObjectURL(blob);
+                  const a = document.createElement('a');
+                  a.href = url;
+                  a.download = 'config.json';
+                  a.click();
+                  URL.revokeObjectURL(url);
+                } catch (err) {
+                  setError(err instanceof Error ? err.message : '下載用戶端設定失敗');
+                }
+              }}
+            >
+              <Icon name="download" size={16} />下載 config.json
+            </button>
+          </div>
+        </Card>
+
         <Card title="API Token" description="提供外部系統以唯讀方式查詢審計日誌。明文只在建立後顯示一次。">
           {newToken && <Alert tone="warning"><div className="stack"><strong>請立即複製 Token，關閉或重新整理後無法再次查看。</strong><div className="secret-block">{newToken}</div><button type="button" className="btn btn--sm" onClick={async () => { await navigator.clipboard.writeText(newToken); setCopied(true); }}><Icon name="copy" size={14} />{copied ? '已複製' : '複製 Token'}</button></div></Alert>}
           <form onSubmit={createToken} className="row" style={{ marginBottom: 'var(--space-4)' }}>

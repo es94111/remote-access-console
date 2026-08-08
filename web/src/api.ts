@@ -93,6 +93,7 @@ export interface User {
   is_admin: boolean;
   status: number; // 0=disabled,1=normal
   tfa_enabled: boolean;
+  tfa_expired: boolean;
   email_verified: boolean;
   group_id: number | null;
   group_name: string | null;
@@ -134,6 +135,15 @@ export interface GroupAccess {
   from_group_name: string;
   to_group_guid: string;
   to_group_name: string;
+}
+
+export interface DeviceGroupAccess {
+  id: number;
+  device_group_guid: string;
+  device_group_name: string;
+  target_type: string; // user/group
+  target_guid: string;
+  target_name: string;
 }
 
 export interface AuditLog {
@@ -266,7 +276,7 @@ export const api = {
 
   // 2FA 管理
   tfaStatus(guid: string) {
-    return request<{ guid: string; enabled: boolean; email: string }>(`/admin/users/${guid}/tfa`);
+    return request<{ guid: string; enabled: boolean; expired: boolean; email: string }>(`/admin/users/${guid}/tfa`);
   },
   tfaGenerate(guid: string) {
     return request<{ secret: string; otpauth_uri: string }>(`/admin/users/${guid}/tfa/generate`, { method: 'POST', body: '{}' });
@@ -482,6 +492,40 @@ export const api = {
   setDeploymentPreset(body: DeploymentPreset) {
     return request<DeploymentPreset>('/admin/settings/deployment-preset', { method: 'POST', body: JSON.stringify(body) });
   },
+
+  // 通訊錄級密碼
+  setAbPassword(guid: string, password: string) {
+    return request<unknown>(`/admin/ab/${guid}/password`, { method: 'POST', body: JSON.stringify({ password }) });
+  },
+
+  // 設備群組存取權限
+  listDeviceGroupAccess() {
+    return request<DeviceGroupAccess[]>('/admin/groups/device-access');
+  },
+  addDeviceGroupAccess(body: { device_group_guid: string; target_type: string; target_guid: string }) {
+    return request<unknown>('/admin/groups/device-access', { method: 'POST', body: JSON.stringify(body) });
+  },
+  removeDeviceGroupAccess(body: { device_group_guid: string; target_type: string; target_guid: string }) {
+    return request<unknown>('/admin/groups/device-access', { method: 'DELETE', body: JSON.stringify(body) });
+  },
+
+  // 策略複製
+  duplicateStrategy(guid: string, name?: string) {
+    return request<{ guid: string }>(`/admin/strategies/${guid}/duplicate`, { method: 'POST', body: JSON.stringify({ name: name || '' }) });
+  },
+
+  // 自訂用戶端設定下載
+  async downloadClientConfig() {
+    const token = getToken();
+    const res = await fetch('/api/client-config', {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!res.ok) {
+      const data = await res.json().catch(() => null);
+      throw new Error(data?.error || `HTTP ${res.status}`);
+    }
+    return res.blob();
+  },
 };
 
 export interface DashboardStats {
@@ -608,4 +652,6 @@ export interface AbPeer {
   hostname: string;
   platform: string;
   tags: string[];
+  password?: string;
+  note?: string;
 }

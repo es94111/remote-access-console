@@ -162,6 +162,7 @@ pub async fn set_ldap_config(
         },
     )
     .await?;
+    super::log_console(&state.pool, user.0.sub, "settings_ldap", "更新 LDAP 設定").await;
     Ok(Json(json!({})))
 }
 

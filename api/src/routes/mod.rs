@@ -65,6 +65,13 @@ pub async fn admin_login(
         7 * 24 * 3600,
     )?;
     let perms = load_perms(&state.pool, user.id, user.is_admin).await;
+    log_console(
+        &state.pool,
+        user.id,
+        "user_login",
+        &format!("{} 登入管理主控台", user.name),
+    )
+    .await;
     Ok(axum::Json(AdminLoginResp {
         access_token: token,
         user: json!({
@@ -118,6 +125,7 @@ pub fn build_router(state: AppState) -> axum::Router {
         .route("/api/switch-grant", post(client::switch_grant))
         .route("/api/record", post(client::record))
         .route("/api/plugin-sign", post(client::plugin_sign))
+        .route("/api/client-config", get(client::client_config))
         .route("/api/devices/cli", post(client::devices_cli))
         .route("/api/devices/deploy", post(client::devices_deploy))
         .route("/api/audit/conn", post(client::audit_conn))
@@ -198,6 +206,10 @@ pub fn build_router(state: AppState) -> axum::Router {
         )
         .route("/api/admin/ab/:guid/share", post(admin_ab::share))
         .route("/api/admin/ab/:guid/unshare", post(admin_ab::unshare))
+        .route(
+            "/api/admin/ab/:guid/password",
+            post(admin_ab::set_ab_password),
+        )
         // 通訊錄內容（tags / peers）CRUD
         .route(
             "/api/ab/tags/:guid",
@@ -270,6 +282,13 @@ pub fn build_router(state: AppState) -> axum::Router {
                 .post(admin_groups::add_access)
                 .delete(admin_groups::remove_access),
         )
+        // 設備群組存取權限（使用者/使用者群組可存取哪些設備群組）
+        .route(
+            "/api/admin/groups/device-access",
+            get(admin_groups::list_device_group_access)
+                .post(admin_groups::add_device_group_access)
+                .delete(admin_groups::remove_device_group_access),
+        )
         // 策略
         .route(
             "/api/admin/strategies",
@@ -294,6 +313,10 @@ pub fn build_router(state: AppState) -> axum::Router {
         .route(
             "/api/admin/strategies/:guid/assignments",
             get(admin_strategies::list_assignments),
+        )
+        .route(
+            "/api/admin/strategies/:guid/duplicate",
+            post(admin_strategies::duplicate_strategy),
         )
         // 控制角色
         .route(
@@ -584,4 +607,19 @@ pub async fn require_perm(
         return Err(ApiError::forbidden("Insufficient permission"));
     }
     Ok(perms)
+}
+
+/// 寫入主控台審計日誌（kind='console'）。
+/// 記錄管理員/具權限使用者在 Web 主控台執行的操作。
+/// `action` 為操作鍵（如 user_create），`detail` 為人類可讀描述。
+pub async fn log_console(pool: &MySqlPool, user_id: i64, action: &str, detail: &str) {
+    let action: String = action.chars().take(64).collect();
+    let _ = sqlx::query(
+        "INSERT INTO audit_logs (user_id, kind, action, detail) VALUES (?, 'console', ?, ?)",
+    )
+    .bind(user_id)
+    .bind(&action)
+    .bind(detail)
+    .execute(pool)
+    .await;
 }

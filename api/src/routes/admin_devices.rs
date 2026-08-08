@@ -99,6 +99,13 @@ pub async fn delete_device(
     if res.rows_affected() == 0 {
         return Err(ApiError::not_found("设备不存在"));
     }
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "device_delete",
+        &format!("刪除設備 {guid}"),
+    )
+    .await;
     Ok(Json(json!({})))
 }
 
@@ -127,6 +134,13 @@ pub async fn disable_device(
     )
     .await?;
     set_device_status(&state, &guid, 0).await?;
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "device_disable",
+        &format!("停用設備 {guid}"),
+    )
+    .await;
     Ok(Json(json!({})))
 }
 
@@ -143,6 +157,13 @@ pub async fn enable_device(
     )
     .await?;
     set_device_status(&state, &guid, 1).await?;
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "device_enable",
+        &format!("啟用設備 {guid}"),
+    )
+    .await;
     Ok(Json(json!({})))
 }
 
@@ -185,5 +206,12 @@ pub async fn assign_device_group(
     if res.rows_affected() == 0 {
         return Err(ApiError::not_found("设备不存在"));
     }
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "device_update_group",
+        &format!("變更設備 {guid} 的設備群組"),
+    )
+    .await;
     Ok(Json(json!({})))
 }

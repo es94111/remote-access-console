@@ -160,9 +160,21 @@ async fn accessible_shared_profiles(
     state: &AppState,
     user_id: i64,
 ) -> Result<Vec<Value>, ApiError> {
-    let rows = sqlx::query_as::<_, (String, String, Option<i64>, String, Option<String>, i64)>(
+    // 先取所有符合規則的 (ab, share_type, perm)，再依官方優先序（個人>群組>所有人）計算有效權限。
+    let rows = sqlx::query_as::<
+        _,
+        (
+            String,
+            String,
+            Option<i64>,
+            String,
+            Option<String>,
+            String,
+            String,
+        ),
+    >(
         "SELECT ab.guid, ab.name, ab.owner_user_id, owner.name, ab.note,
-                MAX(CASE abp.perm WHEN 'control' THEN 3 WHEN 'write' THEN 2 ELSE 1 END) AS rule
+                abp.share_type, abp.perm
          FROM address_books ab
          JOIN users owner ON owner.id = ab.owner_user_id
          JOIN address_book_permissions abp ON abp.ab_id = ab.id
@@ -171,7 +183,6 @@ async fn accessible_shared_profiles(
                 OR (abp.share_type = 'user' AND abp.target_id = ?)
                 OR (abp.share_type = 'group' AND abp.target_id =
                     (SELECT group_id FROM users WHERE id = ?)))
-         GROUP BY ab.id, ab.guid, ab.name, ab.owner_user_id, owner.name, ab.note
          ORDER BY ab.id",
     )
     .bind(user_id)
@@ -179,19 +190,49 @@ async fn accessible_shared_profiles(
     .bind(user_id)
     .fetch_all(&state.pool)
     .await?;
-    Ok(rows
-        .into_iter()
-        .map(|(guid, name, owner_user_id, owner, note, rule)| {
-            json!({
-                "guid": guid,
-                "name": name,
-                "owner": owner,
-                "owner_user_id": owner_user_id,
-                "note": note,
-                "rule": rule,
-            })
-        })
-        .collect())
+    let rank = |share_type: &str| match share_type {
+        "user" => 3,
+        "group" => 2,
+        _ => 1,
+    };
+    let level_of = |perm: &str| match perm {
+        "control" => 3,
+        "write" => 2,
+        _ => 1,
+    };
+    // 依 ab.guid 分組，計算每本通訊錄的有效權限。
+    // 值為 (name, owner_user_id, owner, note, share*10+level)。
+    type AbAgg = (String, Option<i64>, String, Option<String>, i64);
+    let mut map: std::collections::BTreeMap<String, AbAgg> = std::collections::BTreeMap::new();
+    for (guid, name, owner_user_id, owner, note, share_type, perm) in rows {
+        let entry = map
+            .entry(guid.clone())
+            .or_insert_with(|| (name, owner_user_id, owner, note, 0));
+        let share = rank(&share_type);
+        let level = level_of(&perm);
+        if share > entry.4 / 10 || (share == entry.4 / 10 && level > entry.4 % 10) {
+            entry.4 = share * 10 + level;
+        }
+    }
+    // 補上每本通訊錄的通訊錄級密碼（供用戶端連線時自動套用）。
+    let mut out = Vec::new();
+    for (guid, (name, owner_user_id, owner, note, rule)) in map {
+        let password: Option<(String,)> =
+            sqlx::query_as("SELECT password FROM address_books WHERE guid = ?")
+                .bind(&guid)
+                .fetch_optional(&state.pool)
+                .await?;
+        out.push(json!({
+            "guid": guid,
+            "name": name,
+            "owner": owner,
+            "owner_user_id": owner_user_id,
+            "note": note,
+            "rule": rule / 10,
+            "password": password.map(|(p,)| p).unwrap_or_default(),
+        }));
+    }
+    Ok(out)
 }
 
 // ---------- 共享通訊錄權限管理 ----------
@@ -204,6 +245,39 @@ pub struct ShareReq {
     pub target: String,
     #[serde(default)]
     pub perm: String,
+}
+
+#[derive(Deserialize)]
+pub struct SetAbPasswordReq {
+    /// 通訊錄級密碼；空字串表示清除
+    #[serde(default)]
+    pub password: String,
+}
+
+/// 設定通訊錄級密碼（共享通訊錄用）。設備級密碼優先於通訊錄級密碼。
+pub async fn set_ab_password(
+    State(state): State<AppState>,
+    user: ConsoleUser,
+    Path(guid): Path<String>,
+    Json(body): Json<SetAbPasswordReq>,
+) -> Result<Json<Value>, ApiError> {
+    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "ab:share").await?;
+    let res = sqlx::query("UPDATE address_books SET password = ? WHERE guid = ?")
+        .bind(&body.password)
+        .bind(&guid)
+        .execute(&state.pool)
+        .await?;
+    if res.rows_affected() == 0 {
+        return Err(ApiError::not_found("通訊录不存在"));
+    }
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "ab_set_password",
+        &format!("設定通訊錄 {guid} 的通訊錄級密碼"),
+    )
+    .await;
+    Ok(Json(json!({})))
 }
 
 pub async fn list_permissions(
@@ -297,6 +371,13 @@ pub async fn share(
         .bind(ab_id)
         .execute(&state.pool)
         .await?;
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "ab_share",
+        &format!("共享通訊錄 {guid}（{share_type}，{perm}）"),
+    )
+    .await;
     Ok(Json(json!({})))
 }
 
@@ -341,6 +422,13 @@ pub async fn unshare(
     .bind(ab_id)
     .execute(&state.pool)
     .await?;
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "ab_unshare",
+        &format!("取消共享通訊錄 {guid}（{share_type}）"),
+    )
+    .await;
     Ok(Json(json!({})))
 }
 
@@ -508,28 +596,45 @@ async fn ab_access_level(
     if is_admin || owner_user_id == Some(user_id) {
         return Ok(3);
     }
-    let perms: Vec<(String,)> = sqlx::query_as(
-        "SELECT perm FROM address_book_permissions
+    // 官方權限優先序：個人 > 群組 > 所有人。
+    // 依 share_type 權重（user=3, group=2, everyone=1）取最高優先序層級，
+    // 再取該層級的最高權限等級。
+    let scoped: Vec<(String, String)> = sqlx::query_as(
+        "SELECT share_type, MAX(perm) FROM address_book_permissions
          WHERE ab_id = ?
            AND (share_type = 'everyone'
                 OR (share_type = 'user' AND target_id = ?)
                 OR (share_type = 'group' AND target_id =
-                    (SELECT group_id FROM users WHERE id = ?)))",
+                    (SELECT group_id FROM users WHERE id = ?)))
+         GROUP BY share_type",
     )
     .bind(ab_id)
     .bind(user_id)
     .bind(user_id)
     .fetch_all(&state.pool)
     .await?;
-    Ok(perms
-        .into_iter()
-        .map(|(perm,)| match perm.as_str() {
-            "control" => 3,
-            "write" => 2,
-            _ => 1,
-        })
-        .max()
-        .unwrap_or(0))
+    let rank = |share_type: &str| match share_type {
+        "user" => 3,
+        "group" => 2,
+        _ => 1,
+    };
+    let level_of = |perm: &str| match perm {
+        "control" => 3,
+        "write" => 2,
+        _ => 1,
+    };
+    // 取 share_type 權重最高者；同層級時取權限等級最高者。
+    let mut best_share = 0;
+    let mut best_level = 0;
+    for (share_type, perm) in scoped {
+        let share = rank(&share_type);
+        let level = level_of(&perm);
+        if share > best_share || (share == best_share && level > best_level) {
+            best_share = share;
+            best_level = level;
+        }
+    }
+    Ok(best_level)
 }
 
 async fn save_ab_blob(state: &AppState, ab_id: i64, blob: &Value) -> Result<(), ApiError> {

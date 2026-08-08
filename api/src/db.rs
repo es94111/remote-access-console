@@ -202,6 +202,24 @@ async fn run_migrations(pool: &MySqlPool) -> anyhow::Result<()> {
     .execute(pool)
     .await?;
 
+    // 設備群組存取權限表：使用者/使用者群組可存取哪些設備群組。
+    // target_type = user/group；與使用者群組跨群組存取累積（任一允許即授權）。
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS device_group_access (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            device_group_id INT NOT NULL,
+            target_type VARCHAR(16) NOT NULL DEFAULT 'user' COMMENT 'user/group',
+            target_id INT NOT NULL,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (device_group_id) REFERENCES device_groups(id) ON DELETE CASCADE,
+            UNIQUE KEY uq_dga (device_group_id, target_type, target_id)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
     // 為既有 users 表補 2FA/角色欄位（跨升級冪等）
     for (col, ddl) in [
         (
@@ -223,6 +241,7 @@ async fn run_migrations(pool: &MySqlPool) -> anyhow::Result<()> {
             "ADD COLUMN token_version INT NOT NULL DEFAULT 0",
         ),
         ("ip_whitelist", "ADD COLUMN ip_whitelist TEXT"),
+        ("tfa_enabled_at", "ADD COLUMN tfa_enabled_at DATETIME"),
     ] {
         ensure_column(pool, "users", col, ddl).await?;
     }

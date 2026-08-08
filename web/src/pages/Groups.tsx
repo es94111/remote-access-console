@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { api, DeviceGroup, GroupAccess, UserGroup } from '../api';
+import { api, DeviceGroup, DeviceGroupAccess, GroupAccess, User, UserGroup } from '../api';
 import Icon from '../components/Icon';
 import Modal from '../components/Modal';
 import { Alert, AsyncSection, EmptyState } from '../components/Feedback';
@@ -16,7 +16,9 @@ const KIND_META: Record<GroupKind, { title: string; unit: string }> = {
 export default function Groups() {
   const [userGroups, setUserGroups] = useState<UserGroup[]>([]);
   const [deviceGroups, setDeviceGroups] = useState<DeviceGroup[]>([]);
+  const [users, setUsers] = useState<User[]>([]);
   const [access, setAccess] = useState<GroupAccess[]>([]);
+  const [deviceAccess, setDeviceAccess] = useState<DeviceGroupAccess[]>([]);
   const [error, setError] = useState('');
   const [actionError, setActionError] = useState('');
   const [loading, setLoading] = useState(true);
@@ -29,16 +31,23 @@ export default function Groups() {
   const [fromGroup, setFromGroup] = useState('');
   const [toGroup, setToGroup] = useState('');
 
+  // 設備群組存取權限表單
+  const [dgaDeviceGroup, setDgaDeviceGroup] = useState('');
+  const [dgaTargetType, setDgaTargetType] = useState<'user' | 'group'>('user');
+  const [dgaTarget, setDgaTarget] = useState('');
+
   const load = useCallback(async () => {
     setLoading(true);
     setError('');
     try {
-      const [ugs, dgs, acc] = await Promise.all([
-        api.listUserGroups(), api.listDeviceGroups(), api.listGroupAccess(),
+      const [ugs, dgs, us, acc, dga] = await Promise.all([
+        api.listUserGroups(), api.listDeviceGroups(), api.listUsers(), api.listGroupAccess(), api.listDeviceGroupAccess(),
       ]);
       setUserGroups(ugs);
       setDeviceGroups(dgs);
+      setUsers(us.users);
       setAccess(acc);
+      setDeviceAccess(dga);
     } catch (err) {
       setError(err instanceof Error ? err.message : '無法取得群組資料');
     } finally {
@@ -102,6 +111,33 @@ export default function Groups() {
     run(
       () => api.removeGroupAccess({ from_group_guid: a.from_group_guid, to_group_guid: a.to_group_guid }),
       '移除存取規則失敗'
+    );
+  }
+
+  async function addDeviceAccess(e: React.FormEvent) {
+    e.preventDefault();
+    if (!dgaDeviceGroup || !dgaTarget) return;
+    await run(
+      () => api.addDeviceGroupAccess({
+        device_group_guid: dgaDeviceGroup,
+        target_type: dgaTargetType,
+        target_guid: dgaTarget,
+      }),
+      '新增設備群組存取規則失敗'
+    );
+    setDgaDeviceGroup('');
+    setDgaTarget('');
+  }
+
+  function removeDeviceAccess(a: DeviceGroupAccess) {
+    if (!confirm(`確定移除設備群組「${a.device_group_name}」對「${a.target_name}」的存取權限？`)) return;
+    run(
+      () => api.removeDeviceGroupAccess({
+        device_group_guid: a.device_group_guid,
+        target_type: a.target_type,
+        target_guid: a.target_guid,
+      }),
+      '移除設備群組存取規則失敗'
     );
   }
 
@@ -271,6 +307,80 @@ export default function Groups() {
                       <td>{a.to_group_name}</td>
                       <td className="table__actions">
                         <button type="button" className="btn btn--sm btn--danger" onClick={() => removeAccess(a)}>
+                          <Icon name="trash" size={14} />移除
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </Card>
+
+        <Card
+          title="設備群組存取權限"
+          description="允許指定使用者或使用者群組存取特定設備群組中的設備。此權限與跨群組存取累積，任一允許即授權。"
+        >
+          {deviceGroups.length === 0 ? (
+            <Alert tone="info">尚未建立設備群組，無法設定設備群組存取權限。</Alert>
+          ) : (
+            <form className="row" onSubmit={addDeviceAccess} style={{ marginBottom: 'var(--space-4)' }}>
+              <SelectField
+                label="設備群組"
+                compact
+                value={dgaDeviceGroup}
+                onChange={(e) => setDgaDeviceGroup(e.target.value)}
+              >
+                <option value="">選擇設備群組…</option>
+                {deviceGroups.map((g) => <option key={g.guid} value={g.guid}>{g.name}</option>)}
+              </SelectField>
+              <SelectField
+                label="授權對象類型"
+                compact
+                value={dgaTargetType}
+                onChange={(e) => setDgaTargetType(e.target.value as 'user' | 'group')}
+              >
+                <option value="user">使用者</option>
+                <option value="group">使用者群組</option>
+              </SelectField>
+              <SelectField
+                label="授權對象"
+                compact
+                value={dgaTarget}
+                onChange={(e) => setDgaTarget(e.target.value)}
+              >
+                <option value="">選擇對象…</option>
+                {dgaTargetType === 'user'
+                  ? users.map((u) => <option key={u.guid} value={u.guid}>{u.name}</option>)
+                  : userGroups.map((g) => <option key={g.guid} value={g.guid}>{g.name}</option>)}
+              </SelectField>
+              <button type="submit" className="btn btn--primary btn--sm" disabled={!dgaDeviceGroup || !dgaTarget}>
+                <Icon name="plus" size={14} />新增規則
+              </button>
+            </form>
+          )}
+
+          {deviceAccess.length === 0 ? (
+            <p className="text-muted text-sm">尚未設定任何設備群組存取規則。</p>
+          ) : (
+            <div className="table-wrap">
+              <table className="table">
+                <caption className="sr-only">設備群組存取規則</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">設備群組</th>
+                    <th scope="col">授權對象</th>
+                    <th scope="col" className="table__actions">操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {deviceAccess.map((a) => (
+                    <tr key={a.id}>
+                      <td>{a.device_group_name}</td>
+                      <td>{a.target_name}{a.target_type === 'group' ? '（群組）' : ''}</td>
+                      <td className="table__actions">
+                        <button type="button" className="btn btn--sm btn--danger" onClick={() => removeDeviceAccess(a)}>
                           <Icon name="trash" size={14} />移除
                         </button>
                       </td>

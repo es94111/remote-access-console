@@ -333,6 +333,13 @@ pub async fn create_role(
         .bind(&body.perms)
         .execute(&state.pool)
         .await?;
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "role_create",
+        &format!("建立管理角色 {}", body.name),
+    )
+    .await;
     Ok(Json(json!({ "guid": guid })))
 }
 
@@ -349,6 +356,13 @@ pub async fn delete_role(
     if res.rows_affected() == 0 {
         return Err(ApiError::not_found("角色不存在"));
     }
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "role_delete",
+        &format!("刪除管理角色 {guid}"),
+    )
+    .await;
     Ok(Json(json!({})))
 }
 
@@ -368,5 +382,12 @@ pub async fn update_role(
     if res.rows_affected() == 0 {
         return Err(ApiError::not_found("角色不存在"));
     }
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "role_update",
+        &format!("更新管理角色 {}", body.name),
+    )
+    .await;
     Ok(Json(json!({})))
 }

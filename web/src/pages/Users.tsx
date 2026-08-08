@@ -281,8 +281,8 @@ export default function Users() {
                       </StatusBadge>
                     </td>
                     <td>
-                      <StatusBadge tone={u.tfa_enabled ? 'success' : 'neutral'}>
-                        {u.tfa_enabled ? '已啟用' : '未啟用'}
+                      <StatusBadge tone={u.tfa_enabled ? (u.tfa_expired ? 'warning' : 'success') : 'neutral'}>
+                        {u.tfa_enabled ? (u.tfa_expired ? '已過期' : '已啟用') : '未啟用'}
                       </StatusBadge>
                     </td>
                     <td className="table__actions">

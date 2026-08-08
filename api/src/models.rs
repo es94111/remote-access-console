@@ -34,6 +34,8 @@ pub struct UserOut {
     pub is_admin: bool,
     pub status: i8,
     pub tfa_enabled: bool,
+    /// 2FA 是否已過期（已啟用但密鑰超過 180 天未更新）
+    pub tfa_expired: bool,
     pub email_verified: bool,
     pub group_id: Option<i64>,
     pub group_name: Option<String>,
@@ -54,6 +56,8 @@ impl From<User> for UserOut {
             is_admin: u.is_admin,
             status: u.status,
             tfa_enabled: u.tfa_enabled,
+            // 此建構器不帶 tfa_enabled_at，無法判斷過期；由 list_users 查詢時計算。
+            tfa_expired: false,
             email_verified: u.email_verified,
             group_id: u.group_id,
             group_name: None,

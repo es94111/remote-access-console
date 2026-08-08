@@ -15,6 +15,8 @@ pub struct Config {
     pub admin_pass: String,
     /// CORS 允許的來源 (e.g. "*" 或特定網域)
     pub cors_origin: String,
+    /// ID 伺服器主機（供用戶端設定下載與後台顯示）
+    pub relay_host: String,
 }
 
 impl Config {
@@ -27,6 +29,7 @@ impl Config {
             admin_user: env::var("ADMIN_USER").unwrap_or_else(|_| "admin".into()),
             admin_pass: env::var("ADMIN_PASS").unwrap_or_else(|_| "admin123".into()),
             cors_origin: env::var("CORS_ORIGIN").unwrap_or_else(|_| "*".into()),
+            relay_host: env::var("RELAY_HOST").unwrap_or_default(),
         })
     }
 }

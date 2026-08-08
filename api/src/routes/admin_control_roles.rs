@@ -75,6 +75,13 @@ pub async fn create_control_role(
         .bind(&perms)
         .execute(&state.pool)
         .await?;
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "control_role_create",
+        &format!("建立控制角色 {}", body.name.trim()),
+    )
+    .await;
     Ok(Json(json!({ "guid": guid })))
 }
 
@@ -108,6 +115,13 @@ pub async fn update_control_role(
     if res.rows_affected() == 0 {
         return Err(ApiError::not_found("控制角色不存在"));
     }
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "control_role_update",
+        &format!("更新控制角色 {}", body.name.trim()),
+    )
+    .await;
     Ok(Json(json!({})))
 }
 
@@ -131,6 +145,13 @@ pub async fn delete_control_role(
     if res.rows_affected() == 0 {
         return Err(ApiError::not_found("控制角色不存在"));
     }
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "control_role_delete",
+        &format!("刪除控制角色 {guid}"),
+    )
+    .await;
     Ok(Json(json!({})))
 }
 
@@ -165,6 +186,13 @@ pub async fn assign_user_control_role(
             .bind(uid.0)
             .execute(&state.pool)
             .await?;
+        super::log_console(
+            &state.pool,
+            user.0.sub,
+            "control_role_assign",
+            &format!("移除使用者 {user_guid} 的控制角色"),
+        )
+        .await;
         return Ok(Json(json!({})));
     }
     let crid: (i64,) = sqlx::query_as("SELECT id FROM control_roles WHERE guid = ?")
@@ -180,6 +208,13 @@ pub async fn assign_user_control_role(
     .bind(crid.0)
     .execute(&state.pool)
     .await?;
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "control_role_assign",
+        &format!("指派控制角色給使用者 {user_guid}"),
+    )
+    .await;
     Ok(Json(json!({})))
 }
 

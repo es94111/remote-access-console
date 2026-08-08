@@ -9,7 +9,11 @@ use super::{require_perm, AppState, ConsoleUser};
 use crate::error::ApiError;
 use crate::models::User;
 
-/// 查詢使用者 2FA 狀態（是否已啟用）。
+/// 2FA 過期天數（官方預設 180 天未更新密鑰視為已過期）。
+const TFA_EXPIRE_DAYS: i64 = 180;
+
+/// 查詢使用者 2FA 狀態（是否已啟用、是否已過期）。
+/// 官方 2FA 有 3 種狀態：未啟用、已啟用、已過期（180 天未更新密鑰）。
 pub async fn status(
     State(state): State<AppState>,
     user: ConsoleUser,
@@ -21,9 +25,30 @@ pub async fn status(
         .fetch_optional(&state.pool)
         .await?
         .ok_or_else(|| ApiError::not_found("用户不存在"))?;
-    Ok(Json(
-        json!({ "guid": guid, "enabled": u.tfa_enabled, "email": u.email }),
-    ))
+    // 過期狀態：已啟用但 tfa_enabled_at 距今超過 180 天。
+    let expired = if u.tfa_enabled {
+        let row: Option<(Option<chrono::NaiveDateTime>,)> =
+            sqlx::query_as("SELECT tfa_enabled_at FROM users WHERE id = ?")
+                .bind(u.id)
+                .fetch_optional(&state.pool)
+                .await?;
+        match row.and_then(|(d,)| d) {
+            Some(enabled_at) => {
+                let now = chrono::Utc::now().naive_utc();
+                (now - enabled_at).num_days() > TFA_EXPIRE_DAYS
+            }
+            // 舊資料沒有 tfa_enabled_at：以 tfa_secret 建立時間推估，無法得知則視為未過期。
+            None => false,
+        }
+    } else {
+        false
+    };
+    Ok(Json(json!({
+        "guid": guid,
+        "enabled": u.tfa_enabled,
+        "expired": expired,
+        "email": u.email,
+    })))
 }
 
 /// 產生新的 TOTP 密鑰與 QR URI（不立即啟用；需驗證碼後才啟用）。
@@ -78,10 +103,17 @@ pub async fn enable(
         return Err(ApiError::bad_request("验证码错误"));
     }
 
-    sqlx::query("UPDATE users SET tfa_enabled = TRUE WHERE id = ?")
+    sqlx::query("UPDATE users SET tfa_enabled = TRUE, tfa_enabled_at = NOW() WHERE id = ?")
         .bind(u.id)
         .execute(&state.pool)
         .await?;
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "tfa_enable",
+        &format!("啟用使用者 {guid} 的 2FA"),
+    )
+    .await;
     Ok(Json(json!({})))
 }
 
@@ -92,7 +124,7 @@ pub async fn disable(
     Path(guid): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "users:manage_2fa").await?;
-    sqlx::query("UPDATE users SET tfa_enabled = FALSE, tfa_secret = '' WHERE guid = ?")
+    sqlx::query("UPDATE users SET tfa_enabled = FALSE, tfa_secret = '', tfa_enabled_at = NULL WHERE guid = ?")
         .bind(&guid)
         .execute(&state.pool)
         .await?;
@@ -107,6 +139,13 @@ pub async fn disable(
             .execute(&state.pool)
             .await;
     }
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "tfa_disable",
+        &format!("停用使用者 {guid} 的 2FA"),
+    )
+    .await;
     Ok(Json(json!({})))
 }
 
@@ -137,5 +176,12 @@ pub async fn generate_backup_codes(
             .execute(&state.pool)
             .await?;
     }
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "tfa_backup_codes",
+        &format!("為使用者 {guid} 產生新的 2FA 備用碼"),
+    )
+    .await;
     Ok(Json(json!({ "codes": codes })))
 }

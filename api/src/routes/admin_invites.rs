@@ -86,6 +86,13 @@ pub async fn create_invite(
     .execute(&state.pool)
     .await?;
 
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "invite_create",
+        &format!("建立使用者邀請 {}", body.name.trim()),
+    )
+    .await;
     Ok(Json(json!({
         "token": token,
         "link": format!("/register?token={token}"),
@@ -135,6 +142,13 @@ pub async fn revoke_invite(
     if res.rows_affected() == 0 {
         return Err(ApiError::not_found("邀请不存在或已使用"));
     }
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "invite_revoke",
+        &format!("撤銷使用者邀請 {token}"),
+    )
+    .await;
     Ok(Json(json!({})))
 }
 
