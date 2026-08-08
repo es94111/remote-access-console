@@ -497,7 +497,7 @@ async fn tfa_generate_and_enable() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let code = totp.generate(now / 30);
+    let code = totp.generate(now);
     let (s3, v3) = post_json(
         &app,
         &format!("/api/admin/users/{guid}/tfa/enable"),
