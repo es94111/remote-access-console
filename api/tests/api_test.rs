@@ -387,6 +387,27 @@ async fn dashboard_stats_requires_admin() {
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{v}");
 }
 
+/// 儀表板近期活動應包含時間欄位，供前端顯示日期時間。
+#[tokio::test]
+async fn dashboard_recent_audits_include_created_at() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+    // 建立使用者會寫入一筆 console 審計日誌
+    create_user(&app, &admin, "dash-user", "password123").await;
+    let (status, v) = get_json(&app, "/api/admin/dashboard/stats", Some(&admin)).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let recent = v["recent_audits"]
+        .as_array()
+        .expect("recent_audits 應為陣列");
+    assert!(!recent.is_empty(), "建立使用者後應有近期活動");
+    assert!(
+        recent
+            .iter()
+            .all(|a| a["created_at"].is_string() && !a["created_at"].as_str().unwrap().is_empty()),
+        "每筆近期活動都應有 created_at：{v}"
+    );
+}
+
 #[tokio::test]
 async fn admin_roles_crud() {
     let app = test_app().await;
