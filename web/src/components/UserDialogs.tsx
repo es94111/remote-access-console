@@ -50,8 +50,8 @@ export function TfaDialog({ user, data, onConfirm, onClose }: TfaDialogProps) {
               size={180}
               level="M"
               marginSize={2}
-              fgColor="var(--fg)"
-              bgColor="transparent"
+              fgColor="#101828"
+              bgColor="#ffffff"
             />
           </div>
           <div className="field">

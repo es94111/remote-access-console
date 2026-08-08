@@ -1,6 +1,18 @@
 {
-  "currentVersion": "0.4.0",
+  "currentVersion": "0.4.1",
   "releases": [
+    {
+      "version": "0.4.1",
+      "date": "2026-08-08",
+      "title": "深色模式 QR Code 對比度修正",
+      "type": "fixed",
+      "changes": [
+        {
+          "tag": "fixed",
+          "text": "深色模式下設定兩步驟驗證時，QR Code 改以深色圖樣搭配白色背景顯示，對比清晰，驗證器 App 可正常掃描。"
+        }
+      ]
+    },
     {
       "version": "0.4.0",
       "date": "2026-08-08",
