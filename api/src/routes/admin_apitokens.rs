@@ -122,7 +122,6 @@ pub async fn delete_token(
 
 #[derive(Deserialize)]
 pub struct ApiTokenQuery {
-    pub api_token: String,
     #[serde(default)]
     pub limit: Option<i64>,
     #[serde(default)]
@@ -131,13 +130,22 @@ pub struct ApiTokenQuery {
     pub kind: Option<String>,
 }
 
-/// 以 api_token 查詢稽核日誌（程式化存取，不需 Bearer）。
+/// 以 API token 查詢稽核日誌（程式化存取，不需 Bearer）。
+/// token 改經 `X-API-Token` header 傳遞（不放 query string，
+/// 避免長期 token 洩漏到 Web server access log、瀏覽器歷史或 Referrer）。
 /// 回傳與 /api/audits/:kind 相同形狀。
 pub async fn query_by_token(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Query(q): Query<ApiTokenQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    if q.api_token.is_empty() {
+    let api_token = headers
+        .get("x-api-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if api_token.is_empty() {
         return Err(ApiError::unauthorized("Invalid token"));
     }
     // 比對所有 token hash
@@ -147,7 +155,7 @@ pub async fn query_by_token(
             .await?;
     let mut matched_id: Option<i64> = None;
     for (id, hash) in rows {
-        if crate::tfa::verify_code(&q.api_token, &hash) {
+        if crate::tfa::verify_code(&api_token, &hash) {
             matched_id = Some(id);
             break;
         }

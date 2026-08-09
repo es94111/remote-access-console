@@ -1364,12 +1364,18 @@ async fn audit_csv_and_api_token_query() {
     .await;
     assert_eq!(s2, StatusCode::OK, "{created}");
     let api_token = created["token"].as_str().unwrap();
-    let (s3, logs) = get_json(
-        &app,
-        &format!("/api/audits/query?api_token={api_token}&kind=console"),
-        None,
-    )
-    .await;
+    // API token 改經 X-API-Token header 傳遞（不放 query string，避免洩漏到存取日誌）
+    let req = Request::builder()
+        .method("GET")
+        .uri("/api/audits/query?kind=console")
+        .header("x-api-token", api_token)
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    let (s3, logs) = (status, v);
     assert_eq!(s3, StatusCode::OK, "{logs}");
     // 建立 API token 本身會寫入一筆主控台日誌，因此最新的 console 日誌是 api_token_create。
     assert_eq!(logs["logs"][0]["action"], "api_token_create");
@@ -2327,7 +2333,7 @@ async fn settings_export_import_roundtrip() {
     let backup: Value = serde_json::from_slice(&bytes).unwrap();
     assert!(backup["settings"].is_array());
     assert!(!backup["alarm_rules"].as_array().unwrap().is_empty());
-    assert_eq!(backup["version"], "0.9.0");
+    assert_eq!(backup["version"], "0.9.1");
 
     // 清掉規則（模擬遺失）
     // 透過 API 刪除告警規則

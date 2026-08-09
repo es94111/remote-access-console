@@ -213,6 +213,10 @@ npm run build # 產出 dist/
 
 審計日誌可依類型匯出 CSV，連線紀錄可直接編輯備註。管理員也可建立一次顯示明文的 API Token，提供外部系統以唯讀方式查詢審計資料；Token 在資料庫中只保存雜湊，可隨時撤銷。
 
+**使用方式**：呼叫 `GET /api/audits/query?kind=conn&limit=50` 並在 Header 帶 `X-API-Token: <明文 token>`。Token 一律經 Header 傳遞，**不要放在 URL query string**，以免洩漏到 Web server access log、瀏覽器歷史或 Referrer。
+
+**安全說明**：審計上傳端點（`/api/audit/conn|file|alarm|console`）與設備心跳端點（`/api/heartbeat`、`/api/sysinfo`）刻意不做 JWT 驗證，以相容官方用戶端由背景服務無 token 上傳的協定。這表示任何能連到 API 的人都可以寫入審計日誌或註冊虛假設備；此類請求應透過防火牆或 reverse proxy 限制來源。
+
 ### 主控台日誌與個人日誌範圍
 
 Web 主控台的管理操作（使用者/設備/群組/角色/策略/2FA/通訊錄/設定變更等）會寫入「主控台」審計日誌。非管理員只能看到與自己相關的日誌（自己擁有的設備、自己執行的操作），管理員可看到全部。

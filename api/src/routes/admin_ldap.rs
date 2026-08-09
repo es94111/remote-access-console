@@ -221,7 +221,11 @@ pub async fn bind_verify(
             .ok()?;
     }
     // 2. 搜尋使用者 DN
-    let filter = cfg.user_filter.replace("{}", username);
+    // 安全：使用者名稱先跳脫 LDAP filter 特殊字元（RFC 4515），
+    // 避免 `*`、`(`、`)`、`\` 等注入 filter 改變搜尋範圍。
+    let filter = cfg
+        .user_filter
+        .replace("{}", &escape_ldap_filter_value(username));
     let search = ldap
         .search(
             &cfg.user_base,
@@ -263,4 +267,21 @@ pub async fn bind_verify(
     } else {
         None
     }
+}
+
+/// 跳脫 LDAP filter 特殊字元（RFC 4515），避免使用者名稱注入 filter。
+/// 特殊字元：`*`、`(`、`)`、`\`、NUL，以 `\XX` 十六進位表示。
+fn escape_ldap_filter_value(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '*' => out.push_str("\\2a"),
+            '(' => out.push_str("\\28"),
+            ')' => out.push_str("\\29"),
+            '\\' => out.push_str("\\5c"),
+            '\0' => out.push_str("\\00"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
