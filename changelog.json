@@ -1,6 +1,18 @@
 {
-  "currentVersion": "0.11.0",
+  "currentVersion": "0.11.1",
   "releases": [
+    {
+      "version": "0.11.1",
+      "date": "2026-08-10",
+      "title": "修正 DB-IP 免費 GeoIP 庫下載 404",
+      "type": "fixed",
+      "changes": [
+        {
+          "tag": "fixed",
+          "text": "修正 DB-IP 免費 GeoIP 庫下載網址改版導致的 HTTP 404 問題，系統現在會自動嘗試多個下載來源，恢復地理位置自動選擇中繼功能。"
+        }
+      ]
+    },
     {
       "version": "0.11.0",
       "date": "2026-08-09",

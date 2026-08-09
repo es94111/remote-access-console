@@ -4,6 +4,7 @@
 
 | 版本 | 日期 | 簡短說明 |
 |---|---|---|
+| 0.11.1 | 2026-08-10 | 修正 DB-IP 免費 GeoIP 庫下載網址改版（改為含年月檔名）導致 HTTP 404、GeoIP 更新失敗的問題 |
 | 0.11.0 | 2026-08-09 | 新增用戶端配置字串（剪貼簿匯入／`--config`）與 hbbs 公開金鑰設定；修正 config.json 的 api→api-server 鍵名 |
 | 0.10.0 | 2026-08-09 | 管理後台新增品牌標誌：favicon（public/favicon.svg）與 BrandMark 元件，登入頁與側邊欄預設顯示藍底 wifi 標誌，底色跟隨 --brand-primary |
 | 0.9.2 | 2026-08-09 | 安全性修正：SAML 解析只信任通過 digest 驗證的 Assertion（防 signature wrapping 冒用）、審計上傳 detail/note 限制長度（防 disk DoS） |
