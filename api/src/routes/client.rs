@@ -2390,6 +2390,9 @@ mod saml_tests {
         // 關鍵：解析只取被驗證的 Assertion，偽造的 victim email 必須被忽略
         let (nameid_w, email_w) = parse_saml_assertion(&wrapped, &verified_id_w);
         assert_eq!(nameid_w, "user", "不得取到偽造 Assertion 的 NameID");
-        assert_eq!(email_w, "alice@example.com", "不得取到偽造 Assertion 的 email");
+        assert_eq!(
+            email_w, "alice@example.com",
+            "不得取到偽造 Assertion 的 email"
+        );
     }
 }
