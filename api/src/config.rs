@@ -29,13 +29,27 @@ pub struct Config {
 
 impl Config {
     pub fn from_env() -> Result<Self> {
+        // 安全關鍵：JWT_SECRET 與 ADMIN_PASS 必須由部署者明確設定。
+        // 缺省時直接拒絕啟動（fail-closed），並拒絕已知的程式碼預設佔位值，
+        // 避免以公開已知的密鑰簽發 JWT。
+        let jwt_secret = env::var("JWT_SECRET").map_err(|_| {
+            anyhow::anyhow!("JWT_SECRET 未設定，請設定一組隨機密鑰（建議 openssl rand -hex 32）")
+        })?;
+        if jwt_secret.trim().is_empty() || jwt_secret == "change-me-dev-secret" {
+            anyhow::bail!("JWT_SECRET 不可為空或使用預設佔位值，請設定一組隨機密鑰（建議 openssl rand -hex 32）");
+        }
+        let admin_pass = env::var("ADMIN_PASS")
+            .map_err(|_| anyhow::anyhow!("ADMIN_PASS 未設定，請設定一組強密碼"))?;
+        if admin_pass.trim().is_empty() {
+            anyhow::bail!("ADMIN_PASS 不可為空，請設定一組強密碼");
+        }
         Ok(Self {
             listen_addr: env::var("LISTEN_ADDR").unwrap_or_else(|_| "0.0.0.0:21114".into()),
             database_url: env::var("DATABASE_URL")
                 .map_err(|_| anyhow::anyhow!("DATABASE_URL 未設定"))?,
-            jwt_secret: env::var("JWT_SECRET").unwrap_or_else(|_| "change-me-dev-secret".into()),
+            jwt_secret,
             admin_user: env::var("ADMIN_USER").unwrap_or_else(|_| "admin".into()),
-            admin_pass: env::var("ADMIN_PASS").unwrap_or_else(|_| "admin123".into()),
+            admin_pass,
             cors_origin: env::var("CORS_ORIGIN").unwrap_or_else(|_| "*".into()),
             relay_host: env::var("RELAY_HOST").unwrap_or_default(),
             geoip_db_path: env::var("GEOIP_DB_PATH")

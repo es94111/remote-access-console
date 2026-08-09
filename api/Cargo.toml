@@ -43,6 +43,8 @@ maxminddb = "0.30"
 # GeoIP 庫下載/解壓（MaxMind tar.gz、DB-IP gz）
 flate2 = "1"
 tar = "0.4"
+oxixml-c14n = "0.1.1"
+oxixml-dom = "0.1.1"
 
 [dev-dependencies]
 tower = { version = "0.4", features = ["util"] }

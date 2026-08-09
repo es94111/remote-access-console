@@ -4,6 +4,7 @@
 
 | 版本 | 日期 | 簡短說明 |
 |---|---|---|
+| 0.9.1 | 2026-08-09 | 安全性修正：SAML XMLDSig 增加 digest 驗證（防內容竄改）、移除 JWT_SECRET/ADMIN_PASS 預設值、管理員登入暴力破解鎖定、API 權杖改 X-API-Token header、LDAP filter 跳脫、CSV formula 防護、set_note 所有權檢查；告警規則警報類型勾選 UI |
 | 0.9.0 | 2026-08-09 | SAML 2.0 SSO（SP-initiated + XMLDSig 驗簽）、自訂品牌（白標）、告警通知（Webhook + Email）、設備連線歷史、設定備份/還原、Health check 端點 |
 | 0.8.1 | 2026-08-08 | 安全性修正：升級 ldap3 至 0.12 連帶升級 rustls 0.23，移除含漏洞的 ring 0.16 與 rustls-webpki 0.101，全站 TLS 改用 ring 0.17.14 與 rustls-webpki 0.103.13 |
 | 0.8.0 | 2026-08-08 | 多台中繼地理位置自動選擇（OSS 相容）：依設備群組區域或 GeoIP 國碼在 config.json 下載時挑選最近中繼；內建 MaxMind/DB-IP GeoIP 庫自動下載更新 |

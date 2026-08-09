@@ -200,11 +200,19 @@ pub async fn export_csv(
 }
 
 /// CSV 欄位轉義：含逗號/引號/換行則以雙引號包住，內部引號重複。
+/// 另防 CSV formula 注入：以 `=`、`+`、`-`、`@` 開頭的值前置 `'`，
+/// 避免 Excel/LibreOffice 開啟時把審計內容當成公式執行。
 fn csv_escape(s: &str) -> String {
+    let s = if s.starts_with('=') || s.starts_with('+') || s.starts_with('-') || s.starts_with('@')
+    {
+        format!("'{}", s)
+    } else {
+        s.to_string()
+    };
     if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
-        s.to_string()
+        s
     }
 }
 
@@ -214,6 +222,7 @@ pub struct NoteReq {
 }
 
 /// 編輯連線備註。官方「有檢視權限可編輯備註」。
+/// 非管理員只能編輯與自己相關的日誌（自己執行的操作，或自己擁有的設備）。
 pub async fn set_note(
     State(state): State<AppState>,
     user: ConsoleUser,
@@ -221,6 +230,23 @@ pub async fn set_note(
     Json(body): Json<NoteReq>,
 ) -> Result<Json<Value>, ApiError> {
     check_logs_access(&state, user.0.sub, user.0.is_admin).await?;
+    // 非管理員：僅允許編輯自己相關的日誌，避免越權修改他人日誌備註
+    if !user.0.is_admin {
+        let owned: Option<(i64,)> = sqlx::query_as(
+            "SELECT id FROM audit_logs
+             WHERE id = ?
+               AND (user_id = ?
+                    OR device_id IN (SELECT id FROM devices WHERE owner_user_id = ?))",
+        )
+        .bind(id)
+        .bind(user.0.sub)
+        .bind(user.0.sub)
+        .fetch_optional(&state.pool)
+        .await?;
+        if owned.is_none() {
+            return Err(ApiError::forbidden("只能編輯與自己相關的日誌"));
+        }
+    }
     let res = sqlx::query("UPDATE audit_logs SET note = ? WHERE id = ?")
         .bind(&body.note)
         .bind(id)

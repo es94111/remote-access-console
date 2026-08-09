@@ -47,14 +47,29 @@ pub async fn admin_login(
     axum::extract::State(state): axum::extract::State<AppState>,
     axum::Json(body): axum::Json<AdminLoginReq>,
 ) -> Result<axum::Json<Value>, ApiError> {
-    let user: User = sqlx::query_as("SELECT * FROM users WHERE name = ?")
+    let user: Option<User> = sqlx::query_as("SELECT * FROM users WHERE name = ?")
         .bind(&body.username)
         .fetch_optional(&state.pool)
-        .await?
-        .ok_or_else(|| ApiError::bad_request("使用者名稱或密碼錯誤"))?;
+        .await?;
+    let user = match user {
+        Some(u) => u,
+        None => {
+            // 暴力破解偵測：記錄失敗登入（與 /api/login 一致）
+            client::detect_brute_force(&state, &body.username).await;
+            return Err(ApiError::bad_request("使用者名稱或密碼錯誤"));
+        }
+    };
 
     if !crate::auth::verify_password(&body.password, &user.password_hash) {
+        // 暴力破解偵測：記錄失敗登入（與 /api/login 一致）
+        client::detect_brute_force(&state, &body.username).await;
         return Err(ApiError::bad_request("使用者名稱或密碼錯誤"));
+    }
+    // 登入策略：失敗次數限制（與 /api/login 一致）
+    if client::check_login_locked(&state, &body.username).await {
+        return Err(ApiError::forbidden(
+            "Too many failed attempts, please try later",
+        ));
     }
     if user.status == 0 {
         return Err(ApiError::forbidden("Account disabled"));

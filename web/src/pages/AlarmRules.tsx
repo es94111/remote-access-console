@@ -15,6 +15,29 @@ const EMPTY_FORM = {
   email_to: '',
 };
 
+/** 警報類型選項：對應 RustDesk 用戶端 alarm 審計事件的 typ 數字（alarm_<typ>）。 */
+const ALARM_TYPE_OPTIONS = [
+  { value: 'alarm_0', label: 'IP 白名單外的存取嘗試' },
+  { value: 'alarm_1', label: '連續 30 次以上存取嘗試' },
+  { value: 'alarm_2', label: '一分鐘內多次存取嘗試' },
+  { value: 'alarm_3', label: '連續 30 次以上登入嘗試' },
+  { value: 'alarm_4', label: '一分鐘內多次登入嘗試' },
+  { value: 'alarm_5', label: '一小時內多次登入嘗試' },
+];
+
+/** 把 kinds（`*` 或逗號分隔）轉成可讀文字，供列表顯示。 */
+function kindsLabel(kinds: string): string {
+  if (kinds.trim() === '*') return '全部';
+  return kinds
+    .split(',')
+    .map((k) => {
+      const t = k.trim();
+      const opt = ALARM_TYPE_OPTIONS.find((o) => o.value === t);
+      return opt ? `${t}（${opt.label}）` : t;
+    })
+    .join('、');
+}
+
 export default function AlarmRules() {
   const [rules, setRules] = useState<AlarmRule[]>([]);
   const [error, setError] = useState('');
@@ -96,6 +119,31 @@ export default function AlarmRules() {
     }
   }
 
+  // 警報類型勾選群組：form.kinds 保持 `*` 或逗號分隔清單（後端格式不變）。
+  const kindsAll = form.kinds.trim() === '*';
+  const kindsSelected = new Set(form.kinds.split(',').map((s) => s.trim()).filter(Boolean));
+  // 編輯既有規則時，保留 kinds 中未列在選單內的類型，避免存檔時被靜默丟棄。
+  const kindOptions = [
+    ...ALARM_TYPE_OPTIONS,
+    ...[...kindsSelected].filter((v) => !ALARM_TYPE_OPTIONS.some((o) => o.value === v))
+      .map((v) => ({ value: v, label: v })),
+  ];
+
+  function toggleKindsAll(checked: boolean) {
+    if (checked) {
+      setForm((f) => ({ ...f, kinds: '*' }));
+    } else {
+      // 取消「全部」→ 預設勾選所有類型，使用者再取消不需要的類型。
+      setForm((f) => ({ ...f, kinds: ALARM_TYPE_OPTIONS.map((o) => o.value).join(',') }));
+    }
+  }
+
+  function toggleKind(value: string, checked: boolean) {
+    const next = new Set(kindsSelected);
+    if (checked) next.add(value); else next.delete(value);
+    setForm((f) => ({ ...f, kinds: next.size === 0 ? '*' : [...next].sort().join(',') }));
+  }
+
   async function test(r: AlarmRule) {
     setActionError('');
     try {
@@ -157,7 +205,7 @@ export default function AlarmRules() {
                     <td>
                       <StatusBadge tone={r.enabled ? 'success' : 'warning'}>{r.enabled ? '啟用' : '停用'}</StatusBadge>
                     </td>
-                    <td className="table__truncate" style={{ maxWidth: 200 }}>{r.kinds}</td>
+                    <td className="table__truncate" style={{ maxWidth: 200 }} title={r.kinds}>{kindsLabel(r.kinds)}</td>
                     <td>{r.min_severity === null ? '不限' : r.min_severity}</td>
                     <td className="table__truncate" style={{ maxWidth: 220 }}>
                       {[r.email_to ? `Email：${r.email_to}` : '', r.webhook_url ? 'Webhook' : ''].filter(Boolean).join('、') || '—'}
@@ -186,7 +234,39 @@ export default function AlarmRules() {
           <form onSubmit={submit} className="stack">
             <Field label="名稱" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} required />
             <CheckField label="啟用" checked={form.enabled} onChange={(e) => setForm({ ...form, enabled: e.target.checked })} />
-            <Field label="警報類型" value={form.kinds} onChange={(e) => setForm({ ...form, kinds: e.target.value })} placeholder="*" hint="* 代表全部；或逗號分隔，如 alarm_0,alarm_1（對應審計動作 alarm_<typ>）。" mono />
+            <div className="field">
+              <fieldset className="perm-grid__group">
+                <legend className="perm-grid__title">警報類型</legend>
+                <div className="perm-grid__items">
+                  <label className="checkbox perm-grid__item">
+                    <input
+                      type="checkbox"
+                      checked={kindsAll}
+                      onChange={(e) => toggleKindsAll(e.target.checked)}
+                    />
+                    <span className="checkbox__text">
+                      全部
+                      <span className="checkbox__hint">*</span>
+                    </span>
+                  </label>
+                  {kindOptions.map((o) => (
+                    <label key={o.value} className="checkbox perm-grid__item">
+                      <input
+                        type="checkbox"
+                        checked={kindsAll || kindsSelected.has(o.value)}
+                        disabled={kindsAll}
+                        onChange={(e) => toggleKind(o.value, e.target.checked)}
+                      />
+                      <span className="checkbox__text">
+                        {o.label}
+                        <span className="checkbox__hint">{o.value}</span>
+                      </span>
+                    </label>
+                  ))}
+                </div>
+              </fieldset>
+              <p className="field__hint">勾選要通知的警報類型；「全部」代表所有類型（*）。</p>
+            </div>
             <Field label="最低嚴重度" type="number" value={form.min_severity} onChange={(e) => setForm({ ...form, min_severity: e.target.value })} hint="對應 alarm 事件的 typ 數字下限；留空表示不限。" />
             <Field label="Webhook URL" value={form.webhook_url} onChange={(e) => setForm({ ...form, webhook_url: e.target.value })} placeholder="https://example.com/webhook" mono />
             <Field label="Email 收件人" type="email" value={form.email_to} onChange={(e) => setForm({ ...form, email_to: e.target.value })} placeholder="admin@example.com" hint="可只填其中一種；皆填則同時通知。" />

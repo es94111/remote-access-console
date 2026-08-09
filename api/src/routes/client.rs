@@ -1564,7 +1564,8 @@ fn url_encode(s: &str) -> String {
 
 /// 登入策略：檢查該帳號是否因短時間內失敗過多而被暫時鎖定。
 /// 每 5 分鐘內失敗超過 login_max_attempts 次（預設 10）則鎖定。
-async fn check_login_locked(state: &AppState, username: &str) -> bool {
+/// pub(crate)：Web 後台登入（admin_login）也使用此鎖定。
+pub(crate) async fn check_login_locked(state: &AppState, username: &str) -> bool {
     let max = super::admin_settings::get_setting(&state.pool, "login_max_attempts")
         .await
         .and_then(|s| s.parse::<i64>().ok())
@@ -1583,7 +1584,8 @@ async fn check_login_locked(state: &AppState, username: &str) -> bool {
 
 /// 暴力破解偵測：記錄失敗登入，若同一帳號在 1 分鐘內失敗超過 5 次則寫入 alarm 日誌。
 /// 個人版不封鎖 IP，僅記錄警示供管理後台檢視。
-async fn detect_brute_force(state: &AppState, username: &str) {
+/// pub(crate)：Web 後台登入（admin_login）也使用此偵測。
+pub(crate) async fn detect_brute_force(state: &AppState, username: &str) {
     let detail = format!("Failed login attempts exceeded for user '{}'", username);
     // 統計該帳號最近 1 分鐘內 kind='alarm' 且 action='brute_force' 的次數
     let count: (i64,) = sqlx::query_as(
@@ -2006,7 +2008,97 @@ fn verify_saml_signature(xml: &str, cert_pem: &str) -> anyhow::Result<()> {
             &sig_bytes,
         )
         .map_err(|_| anyhow::anyhow!("簽章驗證不符，可能被竄改"))?;
+
+    // 安全關鍵：驗證 SignedInfo 中 Reference 的 digest，確保被參照的 Assertion
+    // 內容未被竄改。若只驗簽章而不驗 digest，攻擊者可用自己帳號的有效 Response
+    // 修改 NameID/email 偽裝成其他使用者登入（SAML 內容竄改 / signature wrapping）。
+    verify_saml_digest(xml, &signed_info)?;
     Ok(())
+}
+
+/// 驗證 SignedInfo 中 `<ds:Reference>` 的 digest：取出被參照元素，依 Signature 的
+/// CanonicalizationMethod（含 Exclusive C14N 的 InclusiveNamespaces PrefixList）
+/// 正規化後計算 SHA-256，與 `<ds:DigestValue>` 比對。不符即拒絕（fail-closed）。
+fn verify_saml_digest(xml: &str, signed_info: &str) -> anyhow::Result<()> {
+    use base64::Engine;
+    // 1. 從 SignedInfo 取出 Reference URI 與 DigestValue
+    let ref_uri = extract_attr_from_tag(signed_info, "Reference", "URI")
+        .ok_or_else(|| anyhow::anyhow!("SignedInfo 缺 Reference URI"))?;
+    let digest_value = extract_tag_text(signed_info, "DigestValue")
+        .ok_or_else(|| anyhow::anyhow!("SignedInfo 缺 DigestValue"))?;
+    // 2. 取出 Signature 的 CanonicalizationMethod（文件內第一個）
+    let c14n_uri = extract_attr_from_tag(xml, "CanonicalizationMethod", "Algorithm")
+        .ok_or_else(|| anyhow::anyhow!("缺 CanonicalizationMethod"))?;
+    // 3. 解析文件並依 ID 找到被參照元素
+    let doc = oxixml_dom::build::parse_str(xml)
+        .map_err(|e| anyhow::anyhow!("解析 SAML Response 失敗: {e}"))?;
+    let id = ref_uri.trim_start_matches('#');
+    let el = find_element_by_id(&doc, id)
+        .ok_or_else(|| anyhow::anyhow!("找不到 Reference 指向的元素 {id}"))?;
+    // 4. 正規化被參照元素（Exclusive C14N 時帶上 InclusiveNamespaces PrefixList）
+    let subset = oxixml_c14n::NodeSet::subtree(&doc, el);
+    let algorithm = oxixml_c14n::CanonicalizationAlgorithm::from_uri(&c14n_uri)
+        .map_err(|e| anyhow::anyhow!("不支援的 CanonicalizationMethod: {e}"))?;
+    let prefix_list =
+        extract_attr_from_tag(xml, "InclusiveNamespaces", "PrefixList").unwrap_or_default();
+    let inclusive: oxixml_c14n::InclusiveNamespaces = prefix_list
+        .parse()
+        .unwrap_or_else(|_| oxixml_c14n::InclusiveNamespaces::none());
+    let canonical = algorithm
+        .apply_with(&doc, &subset, &inclusive)
+        .map_err(|e| anyhow::anyhow!("正規化失敗: {e}"))?;
+    // 5. 計算 SHA-256 並與 DigestValue 比對
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(&canonical);
+    let expected = base64::engine::general_purpose::STANDARD
+        .decode(digest_value.trim())
+        .map_err(|e| anyhow::anyhow!("DigestValue base64 解碼失敗: {e}"))?;
+    if digest.as_slice() != expected.as_slice() {
+        anyhow::bail!("SAML Assertion digest 驗證失敗，內容可能被竄改");
+    }
+    Ok(())
+}
+
+/// 依 ID 屬性（ID/Id/id）在文件中找元素。
+fn find_element_by_id(doc: &oxixml_dom::Document, id: &str) -> Option<oxixml_dom::NodeId> {
+    for node in doc.nodes_in_document_order() {
+        if doc.kind(node) == Some(oxixml_dom::NodeKind::Element) {
+            let attr = doc
+                .get_attribute(node, "ID")
+                .or_else(|| doc.get_attribute(node, "Id"))
+                .or_else(|| doc.get_attribute(node, "id"));
+            if attr == Some(id) {
+                return Some(node);
+            }
+        }
+    }
+    None
+}
+
+/// 從 XML 中找某標籤的某屬性值（首次出現，含 ds:/ec: 前綴）。
+fn extract_attr_from_tag(xml: &str, tag: &str, attr: &str) -> Option<String> {
+    let open_candidates = [
+        format!("<{tag}"),
+        format!("<ds:{tag}"),
+        format!("<ec:{tag}"),
+        format!("<{tag} xmlns"),
+    ];
+    let mut found = None;
+    for oc in &open_candidates {
+        if let Some(p) = xml.find(oc.as_str()) {
+            found = Some(p);
+            break;
+        }
+    }
+    let p = found?;
+    let after = &xml[p..];
+    let end = after.find('>')?;
+    let segment = &after[..end];
+    let key = format!("{attr}=\"");
+    let s = segment.find(&key)?;
+    let val_start = s + key.len();
+    let val_end = segment[val_start..].find('"')?;
+    Some(segment[val_start..val_start + val_end].to_string())
 }
 
 /// 從 X.509 cert PEM 取 RSA 公鑰（純 Rust，無系統 openssl 依賴）。
@@ -2129,4 +2221,93 @@ fn canonicalize_signedinfo(signed_info: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod saml_tests {
+    use super::*;
+    use base64::Engine;
+
+    /// 建立一份含合法 digest 的 SAML Response（用與驗證端相同的 C14N 計算 digest）。
+    /// SignatureValue 為佔位（digest 測試不驗簽章）。
+    fn response_with_digest(email: &str) -> String {
+        let assertion = format!(
+            r##"<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="a1b2c3" IssueInstant="2026-01-01T00:00:00Z" Version="2.0">
+  <saml:Issuer>https://idp.example.com</saml:Issuer>
+  <saml:Subject><saml:NameID>user</saml:NameID></saml:Subject>
+  <saml:AttributeStatement>
+    <saml:Attribute Name="email"><saml:AttributeValue>{email}</saml:AttributeValue></saml:Attribute>
+  </saml:AttributeStatement>
+</saml:Assertion>"##
+        );
+        let mut xml = format!(
+            r##"<?xml version="1.0" encoding="UTF-8"?>
+<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" ID="r1" Version="2.0" IssueInstant="2026-01-01T00:00:00Z">
+{assertion}
+<ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#">
+<ds:SignedInfo>
+<ds:CanonicalizationMethod Algorithm="http://www.w3.org/TR/2001/REC-xml-c14n-20010315"/>
+<ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/>
+<ds:Reference URI="#a1b2c3">
+<ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/>
+<ds:DigestValue>__DIGEST__</ds:DigestValue>
+</ds:Reference>
+</ds:SignedInfo>
+<ds:SignatureValue>__SIG__</ds:SignatureValue>
+</ds:Signature>
+</samlp:Response>"##
+        );
+        // 以文件中的 Assertion 元素計算 inclusive C14N digest（與驗證端一致）
+        let doc = oxixml_dom::build::parse_str(&xml).expect("解析測試 SAML 失敗");
+        let root = doc.document_element().expect("document element");
+        let el = doc
+            .get_elements_by_tag_name_ns(
+                root,
+                Some("urn:oasis:names:tc:SAML:2.0:assertion"),
+                "Assertion",
+            )
+            .next()
+            .expect("Assertion 元素");
+        let subset = oxixml_c14n::NodeSet::subtree(&doc, el);
+        let canonical = oxixml_c14n::c14n_1_0(&doc, &subset, false).expect("C14N 正規化失敗");
+        use sha2::Digest;
+        let digest = sha2::Sha256::digest(&canonical);
+        let digest_b64 = base64::engine::general_purpose::STANDARD.encode(digest);
+        xml = xml.replace("__DIGEST__", &digest_b64);
+        xml
+    }
+
+    #[test]
+    fn saml_digest_accepts_unmodified() {
+        let xml = response_with_digest("alice@example.com");
+        let signed_info = extract_tag_block(&xml, "SignedInfo").expect("SignedInfo");
+        verify_saml_digest(&xml, &signed_info).expect("未竄改的 digest 應通過");
+    }
+
+    #[test]
+    fn saml_digest_rejects_modified_email() {
+        let xml = response_with_digest("alice@example.com");
+        let signed_info = extract_tag_block(&xml, "SignedInfo").expect("SignedInfo");
+
+        // 竄改 Assertion 內的 email（Signature 外，SignedInfo 不變）
+        let tampered = xml.replace("alice@example.com", "admin@example.com");
+        let signed_info_t = extract_tag_block(&tampered, "SignedInfo").expect("SignedInfo");
+        assert_eq!(
+            signed_info, signed_info_t,
+            "SignedInfo 不應受 Assertion 竄改影響"
+        );
+        assert!(
+            verify_saml_digest(&tampered, &signed_info_t).is_err(),
+            "竄改 email 後 digest 必須驗證失敗"
+        );
+    }
+
+    #[test]
+    fn saml_digest_rejects_wrong_reference_id() {
+        let mut xml = response_with_digest("alice@example.com");
+        // Reference URI 指向不存在的 ID → fail-closed
+        xml = xml.replace("URI=\"#a1b2c3\"", "URI=\"#does-not-exist\"");
+        let signed_info = extract_tag_block(&xml, "SignedInfo").expect("SignedInfo");
+        assert!(verify_saml_digest(&xml, &signed_info).is_err());
+    }
 }
