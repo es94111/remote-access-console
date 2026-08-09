@@ -99,8 +99,6 @@ code, kbd, samp, .mono {
   height: 28px;
   flex: 0 0 28px;
   border-radius: var(--radius-sm);
-  background: var(--primary);
-  color: #fff;
 }
 .sidebar__brand-text { min-width: 0; }
 .sidebar__brand-title {

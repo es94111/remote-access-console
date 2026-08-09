@@ -4,6 +4,7 @@
 
 | 版本 | 日期 | 簡短說明 |
 |---|---|---|
+| 0.10.0 | 2026-08-09 | 管理後台新增品牌標誌：favicon（public/favicon.svg）與 BrandMark 元件，登入頁與側邊欄預設顯示藍底 wifi 標誌，底色跟隨 --brand-primary |
 | 0.9.2 | 2026-08-09 | 安全性修正：SAML 解析只信任通過 digest 驗證的 Assertion（防 signature wrapping 冒用）、審計上傳 detail/note 限制長度（防 disk DoS） |
 | 0.9.1 | 2026-08-09 | 安全性修正：SAML XMLDSig 增加 digest 驗證（防內容竄改）、移除 JWT_SECRET/ADMIN_PASS 預設值、管理員登入暴力破解鎖定、API 權杖改 X-API-Token header、LDAP filter 跳脫、CSV formula 防護、set_note 所有權檢查；告警規則警報類型勾選 UI |
 | 0.9.0 | 2026-08-09 | SAML 2.0 SSO（SP-initiated + XMLDSig 驗簽）、自訂品牌（白標）、告警通知（Webhook + Email）、設備連線歷史、設定備份/還原、Health check 端點 |

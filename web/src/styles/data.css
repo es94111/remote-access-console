@@ -224,6 +224,9 @@
   width: 44px;
   height: 44px;
   border-radius: var(--radius-lg);
+}
+/* 保留藍底圓角晶片（受邀註冊頁的郵件圖示用） */
+.auth__mark--chip {
   background: var(--primary);
   color: #fff;
 }

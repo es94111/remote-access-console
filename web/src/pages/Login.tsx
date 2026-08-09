@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { api, setSession, setToken } from '../api';
+import BrandMark from '../components/BrandMark';
 import Icon from '../components/Icon';
 import { Alert } from '../components/Feedback';
 import { Field, SubmitButton } from '../components/Form';
@@ -82,7 +83,7 @@ export default function Login() {
             {brand?.logo_url ? (
               <img src={brand.logo_url} alt="" style={{ maxHeight: 44, maxWidth: 44, objectFit: 'contain' }} />
             ) : (
-              <Icon name="wifi" size={22} />
+              <BrandMark size={44} />
             )}
           </span>
           <div>
