@@ -129,6 +129,7 @@ npm run build # 產出 dist/
 | `LISTEN_ADDR` | 0.0.0.0:21114 | API 監聽位址 |
 | `CORS_ORIGIN` | * | 允許的 CORS 來源 |
 | `OIDC_REDIRECT_URI` | /api/oauth/callback | OIDC 回呼位址；生產環境請設定為 IdP 已登記的完整 HTTPS URL |
+| `SAML_REDIRECT_URI` | /api/saml/acs | SAML ACS 回呼位址；生產環境請設定為 IdP 已登記的完整 HTTPS URL |
 | `LDAP_URL` | - | LDAP/Active Directory 連線位址（後台未設定時作為 fallback） |
 | `LDAP_BIND_DN` | - | LDAP 搜尋服務帳號 DN（後台未設定時作為 fallback） |
 | `LDAP_BIND_PASSWORD` | - | LDAP 搜尋服務帳號密碼（後台未設定時作為 fallback） |
@@ -148,7 +149,7 @@ npm run build # 產出 dist/
 
 - **單元測試**：Rust 密碼 hash、JWT 簽發/驗證（`cargo test --lib`）。
 - **整合測試**：登入、通訊錄往返、管理 CRUD、錯誤信封、禁用阻擋登入（`cargo test --test api_test`）。
-- **CI**：GitHub Actions 跑 `cargo test` + `clippy` + `fmt` + `npm build`。
+- **CI**：GitHub Actions 跑 `cargo test` + `clippy` + `fmt` + `npm build`，並以 `cargo audit` / `npm audit` / Trivy 掃描依賴與容器映像漏洞；Dependabot 每日自動開依賴更新 PR（minor/patch 自動合併）。
 
 ## 安全
 
@@ -170,7 +171,7 @@ npm run build # 產出 dist/
 - 在「使用者」頁指派角色給使用者。
 - 非管理員登入後台後，側欄只顯示其有權限的頁面；無權限的 API 呼叫回 `403`。
 
-常用權限鍵：`dashboard:view`、`users:list`、`users:create`、`users:delete`、`users:enable_disable`、`users:update_group`、`users:update_role`、`users:force_logout`、`users:manage_2fa`、`users:edit`、`users:invite`、`users:assign_control_role`、`devices:list`、`devices:delete`、`devices:enable_disable`、`devices:update_group`、`logs:view`、`audits:export`、`api-tokens:manage`、`ab:list`、`ab:share`、`groups:list`、`groups:create`、`groups:delete`、`groups:update`、`roles:list`、`roles:create`、`roles:update`、`roles:delete`、`strategies:list`、`strategies:create`、`strategies:update`、`strategies:delete`、`control-roles:list`、`control-roles:edit`、`oidc:view`、`oidc:update`、`ldap:view`、`ldap:update`、`settings:view`、`settings:update`。
+常用權限鍵：`dashboard:view`、`users:list`、`users:create`、`users:delete`、`users:enable_disable`、`users:update_group`、`users:update_role`、`users:force_logout`、`users:manage_2fa`、`users:edit`、`users:invite`、`users:assign_control_role`、`devices:list`、`devices:delete`、`devices:enable_disable`、`devices:update_group`、`logs:view`、`audits:export`、`api-tokens:manage`、`ab:list`、`ab:share`、`groups:list`、`groups:create`、`groups:delete`、`groups:update`、`roles:list`、`roles:create`、`roles:update`、`roles:delete`、`strategies:list`、`strategies:create`、`strategies:update`、`strategies:delete`、`control-roles:list`、`control-roles:edit`、`oidc:view`、`oidc:update`、`saml:view`、`saml:update`、`ldap:view`、`ldap:update`、`alerts:manage`、`settings:view`、`settings:update`。
 
 ### 強制登出
 
@@ -273,6 +274,30 @@ GeoIP 庫由 API 容器啟動時自動下載、每週更新：
 「設定 → 中繼伺服器」卡片可查看 GeoIP 庫來源、天齡並手動更新；「設備群組」頁可設定各群組的中繼區域。
 
 > 已安裝的用戶端需重新套用 config.json 才會改用選定的新中繼。
+
+### SAML 2.0 SSO
+
+「設定」頁可設定 SAML 2.0 身分供應商（Azure AD / Okta / Keycloak 等），在既有 OIDC 旁另開 SAML 登入分支。採 SP-initiated：點「SAML 登入」會產生 AuthnRequest 並重導到 IdP 的 SSO URL，IdP 回呼 `/api/saml/acs` 時以設定的 IdP 公鑰驗證 XMLDSig 簽章後才解析 NameID/email 找/建使用者。**安全關鍵**：未驗簽或驗簽失敗一律拒絕登入；部署時務必以真實 IdP 實測簽章驗證（完整 XMLDSig C14N 此處為務簡版，多數 IdP 可通過）。
+
+### 自訂品牌（白標）
+
+「設定」頁可設定應用名稱、Logo（圖片 data URI，≤ 100KB）、主題色與登入頁副標題，套用到登入頁、管理主控台側邊欄、`config.json` 的 `custom-app-name` 與通知信件標題。登入頁與主控台啟動時讀取公開端點 `/api/branding`，即時套用。
+
+### 告警通知（Webhook + Email）
+
+「告警規則」頁可建立規則：指定警報類型（`*` 全部或逗號分隔 `alarm_0,alarm_1`）、最低嚴重度、Webhook URL 與 Email 收件人。設備觸發 `alarm` 審計事件時，系統以 `tokio::spawn` fire-and-forget 方式查命中規則並寄信或 POST webhook，不阻擋審計上傳；同一設備同一類型 5 分鐘內只通知一次（記憶體去重，重啟歸零）。
+
+### 設備連線歷史
+
+設備清單每列新增「歷史」按鈕，點擊後顯示該設備的連線、檔案、警報審計紀錄時間軸（依時間倒序）。
+
+### 設定備份 / 還原
+
+「設定 → 設定備份」可一鍵下載所有「設定層」（settings、管理角色、策略、控制角色、告警規則）為 JSON 附件；還原採冪等 upsert，不刪既有資料，不含使用者/設備/通訊錄等業務資料。建議升級前先下載備份。
+
+### Health check
+
+公開端點 `GET /api/health` 回傳 `{ status, db, version }`（檢查 DB `SELECT 1`），供 Docker `HEALTHCHECK` 與負載平衡器探活使用，不需登入。
 
 ## 架構限制（與官方 Server Pro 的差異）
 

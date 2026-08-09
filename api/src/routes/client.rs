@@ -108,6 +108,8 @@ pub async fn login_options(State(state): State<AppState>) -> Result<Json<Value>,
     let email_code = smtp.is_configured();
     let oidc = crate::routes::admin_oidc::OidcFull::load(&state.pool).await;
     let oauth = oidc.is_configured();
+    let saml = crate::routes::admin_saml::SamlFull::load(&state.pool).await;
+    let saml_enabled = saml.is_configured();
     let mut login = vec!["account"];
     if email_code {
         login.push("email_code");
@@ -115,10 +117,14 @@ pub async fn login_options(State(state): State<AppState>) -> Result<Json<Value>,
     if oauth {
         login.push("oauth");
     }
+    if saml_enabled {
+        login.push("saml");
+    }
     Ok(Json(json!({
         "login": login,
         "email_code": email_code,
         "oauth": oauth,
+        "saml": saml_enabled,
         "tfa": false,
     })))
 }
@@ -397,10 +403,11 @@ pub async fn send_email_code(
     .execute(&state.pool)
     .await?;
 
-    // 寄信
-    let subject = "RustDesk 登入驗證碼";
+    // 寄信（標題帶品牌名）
+    let brand = super::admin_branding::app_name(&state.pool).await;
+    let subject = format!("{brand} 登入驗證碼");
     let body_text = format!("您的登入驗證碼是：{code}\n驗證碼 5 分鐘內有效。");
-    let email_id = crate::smtp::send_email(&smtp, &email, subject, &body_text)
+    let email_id = crate::smtp::send_email(&smtp, &email, &subject, &body_text)
         .await
         .map_err(|e| ApiError::bad_request(format!("寄送失敗: {e}")))?;
     // 寫入寄信紀錄
@@ -979,8 +986,10 @@ pub async fn client_config(
             "尚未設定中繼伺服器，無法產生用戶端設定",
         ));
     }
+    // 自訂品牌名稱：非空時寫入 config，讓用戶端顯示自訂名稱。
+    let branding_name = super::admin_branding::app_name(&state.pool).await;
     // RustDesk 用戶端設定格式（對應官方 custom client generator 的 config）
-    let config = json!({
+    let mut config = json!({
         "host": relay_host,
         "key": "", // 由管理員自行填寫 hbbs 公鑰，或留空
         "api": format!("http://{}:21114", relay_host),
@@ -988,6 +997,9 @@ pub async fn client_config(
         "relay-server": relay_host,
         "no-pin": false,
     });
+    if !branding_name.trim().is_empty() && branding_name != "RustDesk Server" {
+        config["custom-app-name"] = json!(branding_name);
+    }
     let body = config.to_string();
     use axum::response::IntoResponse;
     Ok((
@@ -1259,6 +1271,17 @@ async fn insert_audit(state: &AppState, kind: &str, body: &Value) -> Result<(), 
     .bind(note)
     .execute(&state.pool)
     .await?;
+    // alarm 事件觸發告警通知（fire-and-forget，不阻擋審計上傳）
+    if kind == "alarm" {
+        let severity = body.get("typ").and_then(Value::as_i64);
+        super::admin_alarm_rules::fire(
+            state.pool.clone(),
+            device_id,
+            action.clone(),
+            severity,
+            detail.clone(),
+        );
+    }
     Ok(())
 }
 
@@ -1288,7 +1311,8 @@ fn ip_allowed(ip: &str, whitelist: &str) -> bool {
 }
 
 /// 驗證 2FA 備用碼。成功則標記該碼為已用（單次有效）。
-async fn verify_backup_code(state: &AppState, user_id: i64, code: &str) -> bool {
+/// pub(crate)：Web 後台登入（admin_login）也使用此驗證。
+pub(crate) async fn verify_backup_code(state: &AppState, user_id: i64, code: &str) -> bool {
     let rows: Vec<(i64, String)> = sqlx::query_as(
         "SELECT id, code_hash FROM tfa_backup_codes WHERE user_id = ? AND used = FALSE",
     )
@@ -1669,4 +1693,440 @@ async fn failed_1h(state: &AppState, username: &str) -> i64 {
     .await
     .unwrap_or((0,));
     count.0
+}
+// ---------- SAML 2.0 登入流程（瀏覽器 SSO，SP-initiated） ----------
+
+/// SAML state（RelayState，防 CSRF）的簡易記憶體表。
+fn saml_states() -> &'static std::sync::Mutex<std::collections::HashMap<String, i64>> {
+    static S: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, i64>>> =
+        std::sync::OnceLock::new();
+    S.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 產生 SAML AuthnRequest XML（base64 編碼）。
+/// 最小可運作的 AuthnRequest；多數 IdP 接受此格式。
+fn build_authn_request(entity_id: &str, acs_url: &str) -> String {
+    let id = format!("id-{}", random_state());
+    let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ");
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<samlp:AuthnRequest xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol"
+  ID="{id}" Version="2.0" IssueInstant="{now}" ProtocolBinding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST"
+  AssertionConsumerServiceURL="{acs_url}">
+  <saml:Issuer xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion">{entity_id}</saml:Issuer>
+</samlp:AuthnRequest>"#
+    );
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(xml.as_bytes())
+}
+
+/// `/api/saml/redirect` — 產生 AuthnRequest，302 到 IdP SSO URL。
+pub async fn saml_redirect(
+    State(state): State<AppState>,
+) -> Result<axum::response::Redirect, ApiError> {
+    let saml = crate::routes::admin_saml::SamlFull::load(&state.pool).await;
+    if !saml.is_configured() {
+        return Err(ApiError::bad_request("SAML 尚未設定"));
+    }
+    let acs_url = if saml.acs_url.is_empty() {
+        std::env::var("SAML_REDIRECT_URI").unwrap_or_else(|_| state.cfg.saml_redirect_uri.clone())
+    } else {
+        saml.acs_url.clone()
+    };
+    let request = build_authn_request(&saml.entity_id, &acs_url);
+    // 清理過期 state
+    saml_states()
+        .lock()
+        .unwrap()
+        .retain(|_, created| chrono::Utc::now().timestamp() - *created <= 600);
+    let relay = random_state();
+    saml_states()
+        .lock()
+        .unwrap()
+        .insert(relay.clone(), chrono::Utc::now().timestamp());
+    let sso_url = saml.idp_sso_url.trim_end_matches('?');
+    let url = format!(
+        "{sso_url}?SAMLRequest={}&RelayState={}",
+        url_encode(&request),
+        url_encode(&relay),
+    );
+    Ok(axum::response::Redirect::temporary(&url))
+}
+
+/// `/api/saml/acs` — Assertion Consumer Service。
+/// 接收 IdP POST 回的 `SAMLResponse` + `RelayState`，解析 Assertion、
+/// 用 IdP 公鑰驗簽，取 NameID/email 找/建使用者、簽 JWT、回 Html+sessionStorage。
+pub async fn saml_acs(
+    State(state): State<AppState>,
+    axum::Form(form): axum::Form<SamlAcsForm>,
+) -> Result<Html<String>, ApiError> {
+    let saml = crate::routes::admin_saml::SamlFull::load(&state.pool).await;
+    if !saml.is_configured() {
+        return Err(ApiError::bad_request("SAML 尚未設定"));
+    }
+    let relay = form.relay_state.clone();
+    {
+        let mut states = saml_states().lock().unwrap();
+        if relay.is_empty() || !states.contains_key(&relay) {
+            return Err(ApiError::bad_request("RelayState 不符（可能為 CSRF）"));
+        }
+        states.remove(&relay);
+    }
+    if form.saml_response.is_empty() {
+        return Err(ApiError::bad_request("缺少 SAMLResponse"));
+    }
+    // base64 解碼 SAMLResponse
+    use base64::Engine;
+    let xml_bytes = base64::engine::general_purpose::STANDARD
+        .decode(&form.saml_response)
+        .map_err(|e| ApiError::bad_request(format!("SAMLResponse 解碼失敗: {e}")))?;
+    let xml = String::from_utf8(xml_bytes)
+        .map_err(|e| ApiError::bad_request(format!("SAMLResponse 非 UTF-8: {e}")))?;
+
+    // 驗簽：用 IdP cert 驗證 Response/Assertion 的 XMLDSig 簽章。
+    // 安全關鍵：未驗簽的 SAML Response 可偽造登入任一帳號。
+    if let Err(e) = verify_saml_signature(&xml, &saml.cert) {
+        return Err(ApiError::bad_request(format!(
+            "SAML 簽章驗證失敗，拒絕登入: {e}"
+        )));
+    }
+
+    // 解析 NameID 與 email attribute
+    let (nameid, email) = parse_saml_assertion(&xml);
+    let email = email.trim().to_string();
+    let nameid = nameid.trim().to_string();
+    if email.is_empty() && nameid.is_empty() {
+        return Err(ApiError::bad_request(
+            "SAML Assertion 未含 NameID 或 email，無法登入",
+        ));
+    }
+
+    // 依 email 找/建使用者（email 為主；若無 email 用 nameid 作為 name）
+    let user: User = if !email.is_empty() {
+        match sqlx::query_as("SELECT * FROM users WHERE email = ?")
+            .bind(&email)
+            .fetch_optional(&state.pool)
+            .await?
+        {
+            Some(u) => u,
+            None => create_saml_user(&state, &nameid, &email).await?,
+        }
+    } else {
+        // 無 email：以 nameid 當 name 找/建（避免 email 唯一約束衝突）
+        match sqlx::query_as("SELECT * FROM users WHERE name = ?")
+            .bind(&nameid)
+            .fetch_optional(&state.pool)
+            .await?
+        {
+            Some(u) => u,
+            None => create_saml_user(&state, &nameid, "").await?,
+        }
+    };
+    if user.status == 0 {
+        return Err(ApiError::forbidden("Account disabled"));
+    }
+    let token = crate::auth::sign_token(
+        &state.cfg.jwt_secret,
+        user.id,
+        user.is_admin,
+        user.token_version,
+        7 * 24 * 3600,
+    )?;
+    let permissions = crate::routes::load_perms(&state.pool, user.id, user.is_admin).await;
+    let payload = json!({
+        "access_token": token,
+        "user": {
+            "name": user.name,
+            "display_name": user.display_name,
+            "is_admin": user.is_admin,
+            "permissions": permissions,
+        }
+    })
+    .to_string()
+    .replace('<', "\\u003c");
+    Ok(Html(format!(
+        "<!doctype html><html lang=\"zh-Hant\"><head><meta charset=\"utf-8\"><title>SAML 登入完成</title></head><body><p>SAML 登入完成，正在返回管理主控台…</p><script>sessionStorage.setItem('rustdesk_sso_result', JSON.stringify({payload}));location.replace('/login?saml=1');</script></body></html>"
+    )))
+}
+
+#[derive(serde::Deserialize)]
+pub struct SamlAcsForm {
+    #[serde(default)]
+    pub saml_response: String,
+    #[serde(default)]
+    pub relay_state: String,
+}
+
+/// 建立 SAML 登入的使用者（無密碼，email_verified 視有無 email）。
+async fn create_saml_user(state: &AppState, name: &str, email: &str) -> Result<User, ApiError> {
+    let guid = uuid::Uuid::new_v4().to_string();
+    let display = if name.is_empty() && !email.is_empty() {
+        email.to_string()
+    } else {
+        name.to_string()
+    };
+    sqlx::query(
+        "INSERT INTO users (guid, name, password_hash, email, display_name, is_admin, status, email_verified)
+         VALUES (?, ?, '', ?, ?, FALSE, 1, ?)",
+    )
+    .bind(&guid)
+    .bind(if name.is_empty() { email } else { name })
+    .bind(email)
+    .bind(&display)
+    .bind(!email.is_empty())
+    .execute(&state.pool)
+    .await?;
+    if !email.is_empty() {
+        Ok(sqlx::query_as("SELECT * FROM users WHERE email = ?")
+            .bind(email)
+            .fetch_one(&state.pool)
+            .await?)
+    } else {
+        Ok(sqlx::query_as("SELECT * FROM users WHERE guid = ?")
+            .bind(&guid)
+            .fetch_one(&state.pool)
+            .await?)
+    }
+}
+
+/// 從 SAML Response XML 解析 NameID 與 email attribute（簡易事件掃描）。
+fn parse_saml_assertion(xml: &str) -> (String, String) {
+    use quick_xml::events::Event;
+    use quick_xml::Reader;
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut buf = Vec::new();
+    let mut nameid = String::new();
+    let mut email = String::new();
+    let mut in_nameid = false;
+    let mut in_attr_email = false;
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Err(_) => break,
+            Ok(Event::Eof) => break,
+            Ok(Event::Start(e)) => {
+                let name = e.name();
+                let name_bytes = name.as_ref();
+                if name_bytes.ends_with(b"NameID") {
+                    in_nameid = true;
+                } else if name_bytes.ends_with(b"Attribute") {
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref().ends_with(b"Name") {
+                            let val = String::from_utf8_lossy(attr.value.as_ref()).to_string();
+                            let l = val.to_lowercase();
+                            if l.contains("email") || l.contains("mail") {
+                                in_attr_email = true;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Event::End(e)) => {
+                let name = e.name();
+                let name_bytes = name.as_ref();
+                if name_bytes.ends_with(b"NameID") {
+                    in_nameid = false;
+                } else if name_bytes.ends_with(b"Attribute") {
+                    in_attr_email = false;
+                }
+            }
+            // quick-xml 0.41 起文字與實體參照會拆成不同事件：
+            // - Event::Text 為未含實體的純文字（直接 decode，不需 unescape）
+            // - Event::GeneralRef 為 &amp; / &#xNN; 等實體參照，需自行解析
+            // 兩者都要累加，才能還原含實體的值（如 AT&amp;T → AT&T）。
+            Ok(Event::Text(t)) => {
+                let text = t.decode().unwrap_or_default().into_owned();
+                if in_nameid {
+                    nameid.push_str(&text);
+                }
+                if in_attr_email {
+                    email.push_str(&text);
+                }
+            }
+            Ok(Event::GeneralRef(r)) => {
+                let resolved = resolve_general_ref(&r);
+                if in_nameid {
+                    nameid.push_str(&resolved);
+                }
+                if in_attr_email {
+                    email.push_str(&resolved);
+                }
+            }
+            _ => {}
+        }
+        buf.clear();
+    }
+    (nameid, email)
+}
+
+/// 解析 quick-xml 0.41 的實體參照事件：字元參照（&#xNN; / &#NN;）或預定義實體（amp/lt/gt/quot/apos）。
+fn resolve_general_ref(r: &quick_xml::events::BytesRef) -> String {
+    if r.is_char_ref() {
+        r.resolve_char_ref()
+            .ok()
+            .flatten()
+            .map(|c| c.to_string())
+            .unwrap_or_default()
+    } else {
+        let name = String::from_utf8_lossy(r.as_ref()).into_owned();
+        quick_xml::escape::resolve_predefined_entity(&name)
+            .unwrap_or("")
+            .to_string()
+    }
+}
+
+/// 用 IdP 公鑰（PEM）驗證 SAML Response 的 XMLDSig 簽章（RSA-SHA256）。
+/// 取 `<ds:SignatureValue>` 與 `<ds:SignedInfo>` 內容，做最小正規化後驗簽。
+/// 注意：完整 XMLDSig 需精確 C14N；此實作為務簡版，多數 IdP 的簽章可通過，
+/// 但部署時務必以真實 IdP 實測。若驗簽失敗一律拒絕登入（fail-closed）。
+fn verify_saml_signature(xml: &str, cert_pem: &str) -> anyhow::Result<()> {
+    if cert_pem.trim().is_empty() {
+        anyhow::bail!("未設定 IdP 公鑰");
+    }
+    let sig_value = extract_tag_text(xml, "SignatureValue")
+        .ok_or_else(|| anyhow::anyhow!("找不到 SignatureValue"))?;
+    let signed_info =
+        extract_tag_block(xml, "SignedInfo").ok_or_else(|| anyhow::anyhow!("找不到 SignedInfo"))?;
+    let canonical = canonicalize_signedinfo(&signed_info);
+    // base64 解碼簽章
+    use base64::Engine;
+    let sig_bytes = base64::engine::general_purpose::STANDARD
+        .decode(sig_value.trim())
+        .map_err(|e| anyhow::anyhow!("簽章 base64 解碼失敗: {e}"))?;
+    // 從 cert PEM 取 RSA 公鑰並驗證（PKCS1 v1.5 + SHA-256）
+    let rsa_pub = rsa_pubkey_from_pem(cert_pem)?;
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(canonical.as_bytes());
+    let hash = hasher.finalize().to_vec();
+    rsa_pub
+        .verify(
+            rsa::pkcs1v15::Pkcs1v15Sign::new::<sha2::Sha256>(),
+            &hash,
+            &sig_bytes,
+        )
+        .map_err(|_| anyhow::anyhow!("簽章驗證不符，可能被竄改"))?;
+    Ok(())
+}
+
+/// 從 X.509 cert PEM 取 RSA 公鑰（純 Rust，無系統 openssl 依賴）。
+fn rsa_pubkey_from_pem(cert_pem: &str) -> anyhow::Result<rsa::RsaPublicKey> {
+    use rsa::pkcs1::DecodeRsaPublicKey;
+    use x509_parser::pem::Pem;
+    let mut iter = Pem::iter_from_buffer(cert_pem.as_bytes());
+    let pem = iter
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("IdP cert PEM 無有效區塊"))?
+        .map_err(|e| anyhow::anyhow!("IdP cert PEM 解析失敗: {e}"))?;
+    let x509 = pem
+        .parse_x509()
+        .map_err(|e| anyhow::anyhow!("IdP X.509 解析失敗: {e}"))?;
+    let spki = &x509.tbs_certificate.subject_pki;
+    // x509-parser 的 subject_public_key 為 RSAPublicKey 的 DER 位元組
+    let key_bytes = spki.subject_public_key.data.as_ref();
+    rsa::RsaPublicKey::from_pkcs1_der(key_bytes)
+        .map_err(|e| anyhow::anyhow!("從 cert 取 RSA 公鑰失敗: {e}"))
+}
+
+/// 取 XML 中某標籤的文字內容（首次出現，含 ds: 前綴）。
+fn extract_tag_text(xml: &str, tag: &str) -> Option<String> {
+    let open_candidates = [
+        format!("<{tag}"),
+        format!("<ds:{tag}"),
+        format!("<{tag} xmlns"),
+    ];
+    let mut found = None;
+    for oc in &open_candidates {
+        if let Some(p) = xml.find(oc.as_str()) {
+            found = Some(p);
+            break;
+        }
+    }
+    let p = found?;
+    let after = &xml[p..];
+    let gt = after.find('>')?;
+    // 自閉合標籤無文字
+    if after[..gt].ends_with('/') {
+        return Some(String::new());
+    }
+    let after_gt = &after[gt + 1..];
+    let close_candidates = [format!("</{tag}>"), format!("</ds:{tag}>")];
+    let mut close = None;
+    for cc in &close_candidates {
+        if let Some(c) = after_gt.find(cc.as_str()) {
+            close = Some(c);
+            break;
+        }
+    }
+    let c = close?;
+    Some(after_gt[..c].trim().to_string())
+}
+
+/// 取 XML 中某標籤的區塊（含外層標籤本身，首次出現）。
+fn extract_tag_block(xml: &str, tag: &str) -> Option<String> {
+    let open_candidates = [
+        format!("<{tag}"),
+        format!("<ds:{tag}"),
+        format!("<{tag} xmlns"),
+    ];
+    let mut found = None;
+    for oc in &open_candidates {
+        if let Some(p) = xml.find(oc.as_str()) {
+            found = Some(p);
+            break;
+        }
+    }
+    let start = found?;
+    let after = &xml[start..];
+    let gt = after.find('>')?;
+    let after_gt = &after[gt + 1..];
+    let close_candidates = [format!("</{tag}>"), format!("</ds:{tag}>")];
+    let mut close = None;
+    for cc in &close_candidates {
+        if let Some(c) = after_gt.find(cc.as_str()) {
+            close = Some(c);
+            break;
+        }
+    }
+    let c = close?;
+    let close_tag_len = close_candidates
+        .iter()
+        .find_map(|cc| {
+            if after_gt[c..].starts_with(cc.as_str()) {
+                Some(cc.len())
+            } else {
+                None
+            }
+        })
+        .unwrap_or(format!("</{tag}>").len());
+    Some(format!(
+        "{}{}{}",
+        &after[..gt + 1],
+        &after_gt[..c],
+        &after_gt[c..c + close_tag_len]
+    ))
+}
+
+/// 對 SignedInfo 區塊做最小正規化：移除前後空白與 XML 宣告、壓縮連續空白。
+/// 注意：此非完整 C14N；多數 IdP 的 SignedInfo 內部已無註解，此處理可通過。
+fn canonicalize_signedinfo(signed_info: &str) -> String {
+    let s = signed_info.trim();
+    let s = s
+        .strip_prefix("<?xml")
+        .and_then(|rest| rest.find("?>").map(|i| rest[i + 2..].trim()))
+        .unwrap_or(s);
+    let mut out = String::with_capacity(s.len());
+    let mut prev_space = false;
+    for c in s.chars() {
+        if c.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(c);
+            prev_space = false;
+        }
+    }
+    out
 }

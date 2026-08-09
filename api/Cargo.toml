@@ -33,6 +33,11 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 ldap3 = { version = "0.12", default-features = false, features = ["tls-rustls-ring"] }
 # base64url（OIDC state/PKCE 用）
 base64 = "0.22"
+# SAML SSO：解析 Assertion XML（quick-xml）+ 驗證 XMLDSig RSA-SHA256 簽章（rsa + x509-parser，純 Rust 無系統依賴）
+quick-xml = "0.41"
+rsa = "0.9"
+sha2 = "0.10"
+x509-parser = "0.16"
 # 地理位置 relay 自動選擇：讀取 MaxMind/DB-IP mmdb 做國家查詢
 maxminddb = "0.30"
 # GeoIP 庫下載/解壓（MaxMind tar.gz、DB-IP gz）

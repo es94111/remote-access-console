@@ -48,6 +48,7 @@ jobs:
           TAGS="$IMAGE:latest"
           if [ -n "$GITHUB_SHA" ]; then
             TAGS="$TAGS,$IMAGE:${GITHUB_SHA::7}"
+            echo "sha_short=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
           fi
           if [ -n "$GITHUB_REF_NAME" ] && [ "$GITHUB_REF_TYPE" = "tag" ]; then
             TAGS="$TAGS,$IMAGE:$GITHUB_REF_NAME"
@@ -62,3 +63,11 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Scan image with Trivy
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE_NAMESPACE }}/${{ matrix.image }}:${{ steps.meta.outputs.sha_short }}
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'

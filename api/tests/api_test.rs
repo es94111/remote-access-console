@@ -26,6 +26,7 @@ async fn test_app() -> axum::Router {
         geoip_db_path: "/tmp/test-geolite.mmdb".into(),
         maxmind_license_key: "".into(),
         geoip_source: "auto".into(),
+        saml_redirect_uri: "/api/saml/acs".into(),
     };
     let pool = db::init_pool(&cfg).await.expect("初始化測試資料庫失敗");
     reset_tables(&pool).await;
@@ -59,6 +60,7 @@ async fn reset_tables(pool: &sqlx::MySqlPool) {
         "device_groups",
         "user_groups",
         "admin_roles",
+        "alarm_rules",
     ] {
         let _ = sqlx::query(&format!("DELETE FROM {t}")).execute(pool).await;
     }
@@ -2022,4 +2024,418 @@ async fn tfa_wrong_code_returns_traditional_chinese() {
     .await;
     assert_eq!(s1, StatusCode::BAD_REQUEST, "{err}");
     assert_eq!(err["error"], "驗證碼錯誤");
+}
+
+// ---------- v0.9.0 新功能 ----------
+
+/// Health check 公開端點回 200 + db 狀態 + version。
+#[tokio::test]
+async fn health_check_works() {
+    let app = test_app().await;
+    let (status, v) = get_json(&app, "/api/health", None).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["status"], "ok");
+    assert_eq!(v["db"], true);
+    assert!(v["version"].is_string());
+}
+
+/// 品牌：公開端點不需登入可讀；admin 設定往返。
+#[tokio::test]
+async fn branding_public_and_admin_roundtrip() {
+    let app = test_app().await;
+    // 公開端點無需登入
+    let (s0, v0) = get_json(&app, "/api/branding", None).await;
+    assert_eq!(s0, StatusCode::OK, "{v0}");
+    assert!(v0["app_name"].is_string());
+
+    let admin = get_admin_token(&app).await;
+    // 設定品牌
+    let (s1, v1) = post_json(
+        &app,
+        "/api/admin/settings/branding",
+        Some(&admin),
+        json!({"app_name":"AcmeDesk","logo_data":"","keep_logo":false,"primary_color":"#ff0000","login_subtitle":"Acme 管理後台"}),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK, "{v1}");
+    assert_eq!(v1["app_name"], "AcmeDesk");
+    assert_eq!(v1["primary_color"], "#ff0000");
+    // 公開端點反映新值
+    let (s2, v2) = get_json(&app, "/api/branding", None).await;
+    assert_eq!(s2, StatusCode::OK);
+    assert_eq!(v2["app_name"], "AcmeDesk");
+    assert_eq!(v2["primary_color"], "#ff0000");
+    assert_eq!(v2["login_subtitle"], "Acme 管理後台");
+}
+
+/// 品牌：logo 過大應被拒。
+#[tokio::test]
+async fn branding_logo_too_large_rejected() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+    let big = format!("data:image/png;base64,{}", "A".repeat(100_001));
+    let (s, v) = post_json(
+        &app,
+        "/api/admin/settings/branding",
+        Some(&admin),
+        json!({"app_name":"","logo_data":big,"keep_logo":false,"primary_color":"","login_subtitle":""}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v["error"].as_str().unwrap_or("").contains("過大"));
+}
+
+/// 品牌：設定 app_name 後，config.json 應帶 custom-app-name。
+#[tokio::test]
+async fn branding_config_json_custom_app_name() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+
+    // 設定品牌名
+    let (s1, _) = post_json(
+        &app,
+        "/api/admin/settings/branding",
+        Some(&admin),
+        json!({"app_name":"AcmeDesk","logo_data":"","keep_logo":false,"primary_color":"","login_subtitle":""}),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK);
+
+    // 設定一台中繼（client_config 需要）
+    let (s2, _) = post_json(
+        &app,
+        "/api/admin/settings/relay",
+        Some(&admin),
+        json!({ "servers": [{ "host": "relay.example.com", "port": 21117, "region": "TW" }] }),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK);
+
+    // 下載 config.json，應含 custom-app-name
+    let (s3, cfg) = get_json(&app, "/api/client-config", Some(&admin)).await;
+    assert_eq!(s3, StatusCode::OK, "{cfg}");
+    assert_eq!(cfg["custom-app-name"], "AcmeDesk");
+    assert_eq!(cfg["relay-server"], "relay.example.com");
+}
+
+/// SAML 設定往返 + cert 留空保留原值。
+#[tokio::test]
+async fn saml_config_roundtrip() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+    // 初始未設定
+    let (s0, v0) = get_json(&app, "/api/admin/settings/saml", Some(&admin)).await;
+    assert_eq!(s0, StatusCode::OK, "{v0}");
+    assert_eq!(v0["saml_enabled"], false);
+    assert_eq!(v0["has_cert"], false);
+
+    // 設定（含 cert）
+    let (s1, _v1) = post_json(
+        &app,
+        "/api/admin/settings/saml",
+        Some(&admin),
+        json!({
+            "saml_enabled": true,
+            "saml_entity_id": "https://sp.example.com",
+            "saml_idp_metadata_url": "https://idp.example.com/metadata",
+            "saml_idp_sso_url": "https://idp.example.com/sso",
+            "saml_acs_url": "",
+            "saml_cert": "-----BEGIN CERTIFICATE-----fake-----END CERTIFICATE-----",
+            "saml_display_name": "企業 SSO",
+        }),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK);
+
+    // 讀回：has_cert=true，但不回 cert 明文
+    let (s2, v2) = get_json(&app, "/api/admin/settings/saml", Some(&admin)).await;
+    assert_eq!(s2, StatusCode::OK, "{v2}");
+    assert_eq!(v2["saml_enabled"], true);
+    assert_eq!(v2["saml_entity_id"], "https://sp.example.com");
+    assert_eq!(v2["saml_display_name"], "企業 SSO");
+    assert_eq!(v2["has_cert"], true);
+    assert!(v2.get("saml_cert").is_none() || v2["saml_cert"].is_null());
+
+    // 再次設定但 cert 留空 → has_cert 仍為 true（保留原值）
+    let (s3, _v3) = post_json(
+        &app,
+        "/api/admin/settings/saml",
+        Some(&admin),
+        json!({
+            "saml_enabled": true,
+            "saml_entity_id": "https://sp.example.com",
+            "saml_idp_metadata_url": "",
+            "saml_idp_sso_url": "https://idp.example.com/sso",
+            "saml_acs_url": "",
+            "saml_cert": "",
+            "saml_display_name": "企業 SSO",
+        }),
+    )
+    .await;
+    assert_eq!(s3, StatusCode::OK);
+    let (s4, v4) = get_json(&app, "/api/admin/settings/saml", Some(&admin)).await;
+    assert_eq!(s4, StatusCode::OK, "{v4}");
+    assert_eq!(v4["has_cert"], true);
+}
+
+/// SAML test 端點：metadata URL 未設定時回錯誤。
+#[tokio::test]
+async fn saml_test_without_metadata_url_errors() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+    let (s, v) = post_json(
+        &app,
+        "/api/admin/settings/saml/test",
+        Some(&admin),
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v["error"].as_str().unwrap_or("").contains("metadata"));
+}
+
+/// 告警規則 CRUD。
+#[tokio::test]
+async fn alarm_rules_crud() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+    // 初始空
+    let (s0, v0) = get_json(&app, "/api/admin/alarm-rules", Some(&admin)).await;
+    assert_eq!(s0, StatusCode::OK, "{v0}");
+    assert_eq!(v0.as_array().unwrap().len(), 0);
+
+    // 建立
+    let (s1, v1) = post_json(
+        &app,
+        "/api/admin/alarm-rules",
+        Some(&admin),
+        json!({"enabled":true,"name":"全部警報","kinds":"*","min_severity":null,"webhook_url":"https://example.com/hook","email_to":"admin@example.com"}),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK, "{v1}");
+    let guid = v1["guid"].as_str().unwrap().to_string();
+
+    // 列表含一筆
+    let (s2, v2) = get_json(&app, "/api/admin/alarm-rules", Some(&admin)).await;
+    assert_eq!(s2, StatusCode::OK);
+    assert_eq!(v2.as_array().unwrap().len(), 1);
+    assert_eq!(v2[0]["name"], "全部警報");
+    assert_eq!(v2[0]["kinds"], "*");
+
+    // 更新
+    let (s3, _v3) = put_json(
+        &app,
+        &format!("/api/admin/alarm-rules/{guid}"),
+        Some(&admin),
+        json!({"enabled":false,"name":"改名規則","kinds":"alarm_0","min_severity":2,"webhook_url":null,"email_to":"ops@example.com"}),
+    )
+    .await;
+    assert_eq!(s3, StatusCode::OK);
+
+    let (s4, v4) = get_json(&app, "/api/admin/alarm-rules", Some(&admin)).await;
+    assert_eq!(s4, StatusCode::OK);
+    assert_eq!(v4[0]["name"], "改名規則");
+    assert_eq!(v4[0]["enabled"], false);
+    assert_eq!(v4[0]["kinds"], "alarm_0");
+    assert_eq!(v4[0]["min_severity"], 2);
+
+    // 刪除
+    let (s5, _v5) = delete_json(
+        &app,
+        &format!("/api/admin/alarm-rules/{guid}"),
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(s5, StatusCode::OK);
+    let (s6, v6) = get_json(&app, "/api/admin/alarm-rules", Some(&admin)).await;
+    assert_eq!(s6, StatusCode::OK);
+    assert_eq!(v6.as_array().unwrap().len(), 0);
+}
+
+/// 告警規則：test 端點在無 webhook/email 設定時回錯誤。
+#[tokio::test]
+async fn alarm_rule_test_without_target_errors() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+    let (s0, v0) = post_json(
+        &app,
+        "/api/admin/alarm-rules",
+        Some(&admin),
+        json!({"enabled":true,"name":"無通知","kinds":"*","min_severity":null,"webhook_url":null,"email_to":null}),
+    )
+    .await;
+    assert_eq!(s0, StatusCode::OK, "{v0}");
+    let guid = v0["guid"].as_str().unwrap();
+    let (s1, v1) = post_json(
+        &app,
+        &format!("/api/admin/alarm-rules/{guid}/test"),
+        Some(&admin),
+        json!({}),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::BAD_REQUEST, "{v1}");
+}
+
+/// 設備歷史：不存在設備回空陣列。
+#[tokio::test]
+async fn device_history_nonexistent_returns_empty() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+    let (s, v) = get_json(
+        &app,
+        "/api/devices/nonexistent-guid/history?limit=50",
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["logs"].as_array().unwrap().len(), 0);
+}
+
+/// 設定匯出 → 還原往返：匯出後還原，settings 與 alarm_rules 應還原。
+#[tokio::test]
+async fn settings_export_import_roundtrip() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+    // 先放一個設定與一條告警規則
+    let _ = post_json(
+        &app,
+        "/api/admin/settings/audit-retention",
+        Some(&admin),
+        json!({"days": 45}),
+    )
+    .await;
+    let _ = post_json(
+        &app,
+        "/api/admin/alarm-rules",
+        Some(&admin),
+        json!({"enabled":true,"name":"備份測試","kinds":"*","min_severity":null,"webhook_url":null,"email_to":"x@example.com"}),
+    )
+    .await;
+
+    // 匯出（GET 回 raw bytes，需自行解析）
+    let req = Request::builder()
+        .method("GET")
+        .uri("/api/admin/settings/export")
+        .header("authorization", format!("Bearer {admin}"));
+    let resp = app
+        .clone()
+        .oneshot(req.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let backup: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(backup["settings"].is_array());
+    assert!(!backup["alarm_rules"].as_array().unwrap().is_empty());
+    assert_eq!(backup["version"], "0.9.0");
+
+    // 清掉規則（模擬遺失）
+    // 透過 API 刪除告警規則
+    let (ls, lv) = get_json(&app, "/api/admin/alarm-rules", Some(&admin)).await;
+    assert_eq!(ls, StatusCode::OK);
+    for rule in lv.as_array().unwrap() {
+        let g = rule["guid"].as_str().unwrap();
+        let _ = delete_json(&app, &format!("/api/admin/alarm-rules/{g}"), Some(&admin)).await;
+    }
+    // 還原
+    let (si, vi) = post_json(&app, "/api/admin/settings/import", Some(&admin), backup).await;
+    assert_eq!(si, StatusCode::OK, "{vi}");
+    assert!(vi["imported"]["settings"].as_i64().unwrap_or(0) > 0);
+    assert!(vi["imported"]["alarm_rules"].as_i64().unwrap_or(0) >= 1);
+
+    // 還原後告警規則應回來
+    let (ls2, lv2) = get_json(&app, "/api/admin/alarm-rules", Some(&admin)).await;
+    assert_eq!(ls2, StatusCode::OK);
+    assert!(lv2
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["name"] == "備份測試"));
+}
+
+/// 設定匯出需登入。
+#[tokio::test]
+async fn settings_export_requires_auth() {
+    let app = test_app().await;
+    let req = Request::builder()
+        .method("GET")
+        .uri("/api/admin/settings/export")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+/// 回歸測試：Web 後台登入（/api/admin/login）也必須要求 2FA。
+/// 曾因 admin_login 未檢查 tfa_enabled，導致已啟用 2FA 的使用者
+/// 不需驗證碼即可直接登入管理主控台。
+#[tokio::test]
+async fn admin_login_requires_tfa_when_enabled() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+    let guid = create_user(&app, &admin, "tfa-web-user", "pass1234").await;
+
+    // 啟用 2FA
+    let (s0, gen) = post_json(
+        &app,
+        &format!("/api/admin/users/{guid}/tfa/generate"),
+        Some(&admin),
+        json!({}),
+    )
+    .await;
+    assert_eq!(s0, StatusCode::OK, "{gen}");
+    let secret = gen["secret"].as_str().unwrap().to_string();
+    let raw = data_encoding::BASE32_NOPAD
+        .decode(secret.as_bytes())
+        .unwrap();
+    let totp =
+        totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 0, 30, raw, None, String::new()).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let code = totp.generate(now);
+    let (s1, v1) = post_json(
+        &app,
+        &format!("/api/admin/users/{guid}/tfa/enable"),
+        Some(&admin),
+        json!({"code": code}),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK, "{v1}");
+
+    // 未帶 tfaCode → 回 tfa_required，且不給 token
+    let (s2, v2) = post_json(
+        &app,
+        "/api/admin/login",
+        None,
+        json!({"username":"tfa-web-user","password":"pass1234"}),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK, "{v2}");
+    assert_eq!(v2["type"], "tfa_required");
+    assert!(v2["access_token"].is_null());
+
+    // 帶錯誤 tfaCode → 400 驗證碼錯誤
+    let (s3, v3) = post_json(
+        &app,
+        "/api/admin/login",
+        None,
+        json!({"username":"tfa-web-user","password":"pass1234","tfaCode":"000000"}),
+    )
+    .await;
+    assert_eq!(s3, StatusCode::BAD_REQUEST, "{v3}");
+    assert_eq!(v3["error"], "驗證碼錯誤");
+
+    // 帶正確 tfaCode → 成功登入
+    let (s4, v4) = post_json(
+        &app,
+        "/api/admin/login",
+        None,
+        json!({"username":"tfa-web-user","password":"pass1234","tfaCode": code}),
+    )
+    .await;
+    assert_eq!(s4, StatusCode::OK, "{v4}");
+    assert!(v4["access_token"].is_string());
+    assert_eq!(v4["type"], "access_token");
 }

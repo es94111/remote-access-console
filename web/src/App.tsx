@@ -3,6 +3,7 @@ import { Link, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import {
   clearSession, getIsAdmin, getPerms, getSessionSnapshot, getUserName, subscribeSessionChanged,
 } from './api';
+import { BrandingProvider, useBranding } from './context/BrandingContext';
 import Icon, { type IconName } from './components/Icon';
 import ThemeToggle from './components/ThemeToggle';
 import LoginPage from './pages/Login';
@@ -18,6 +19,7 @@ import StrategiesPage from './pages/Strategies';
 import ControlRolesPage from './pages/ControlRoles';
 import SettingsPage from './pages/Settings';
 import InvitesPage from './pages/Invites';
+import AlarmRulesPage from './pages/AlarmRules';
 
 interface NavItem { to: string; label: string; icon: IconName; perm: string }
 
@@ -31,6 +33,7 @@ const NAV: NavItem[] = [
   { to: '/roles', label: '管理角色', icon: 'shield', perm: 'roles:list' },
   { to: '/strategies', label: '策略', icon: 'layers', perm: 'strategies:list' },
   { to: '/control-roles', label: '控制角色', icon: 'shield', perm: 'control-roles:list' },
+  { to: '/alarm-rules', label: '告警規則', icon: 'alert', perm: 'alerts:manage' },
   { to: '/invites', label: '邀請', icon: 'mail', perm: 'users:invite' },
   { to: '/settings', label: '設定', icon: 'settings', perm: 'settings:view' },
 ];
@@ -42,6 +45,8 @@ function Layout() {
   const isAdmin = getIsAdmin();
   const perms = getPerms();
   const userName = getUserName();
+  const { branding } = useBranding();
+  const brandName = branding.app_name.trim() || 'RustDesk Server';
   const items = NAV.filter((n) => isAdmin || perms.includes(n.perm));
   const current = items.find((n) => n.to === pathname);
 
@@ -66,9 +71,15 @@ function Layout() {
 
       <nav className="sidebar" data-open={navOpen} aria-label="主要導覽">
         <div className="sidebar__brand">
-          <span className="sidebar__brand-mark"><Icon name="wifi" size={16} /></span>
+          <span className="sidebar__brand-mark">
+            {branding.logo_url ? (
+              <img src={branding.logo_url} alt="" style={{ maxHeight: 24, maxWidth: 24, objectFit: 'contain' }} />
+            ) : (
+              <Icon name="wifi" size={16} />
+            )}
+          </span>
           <span className="sidebar__brand-text">
-            <span className="sidebar__brand-title">RustDesk Server</span>
+            <span className="sidebar__brand-title">{brandName}</span>
             <span className="sidebar__brand-sub">管理主控台</span>
           </span>
         </div>
@@ -116,7 +127,7 @@ function Layout() {
           >
             <Icon name="menu" />
           </button>
-          <span className="topbar__title">{current?.label ?? 'RustDesk Server'}</span>
+          <span className="topbar__title">{current?.label ?? brandName}</span>
         </div>
 
         <main className="content" id="main" ref={mainRef} tabIndex={-1}>
@@ -130,6 +141,7 @@ function Layout() {
             <Route path="/roles" element={<RolesPage />} />
             <Route path="/strategies" element={<StrategiesPage />} />
             <Route path="/control-roles" element={<ControlRolesPage />} />
+            <Route path="/alarm-rules" element={<AlarmRulesPage />} />
             <Route path="/invites" element={<InvitesPage />} />
             <Route path="/settings" element={<SettingsPage />} />
           </Routes>
@@ -143,10 +155,12 @@ export default function App() {
   const token = useSyncExternalStore(subscribeSessionChanged, getSessionSnapshot, () => '');
   const authed = !!token;
   return (
-    <Routes>
-      <Route path="/login" element={authed ? <Navigate to="/" /> : <LoginPage />} />
-      <Route path="/register" element={<RegisterPage />} />
-      <Route path="/*" element={authed ? <Layout /> : <Navigate to="/login" />} />
-    </Routes>
+    <BrandingProvider>
+      <Routes>
+        <Route path="/login" element={authed ? <Navigate to="/" /> : <LoginPage />} />
+        <Route path="/register" element={<RegisterPage />} />
+        <Route path="/*" element={authed ? <Layout /> : <Navigate to="/login" />} />
+      </Routes>
+    </BrandingProvider>
   );
 }

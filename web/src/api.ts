@@ -158,21 +158,23 @@ export interface AuditLog {
   note: string | null;
 }
 
+/** 登入回應：成功為 type:"access_token"，2FA 續接為 type:"tfa_required"（無 token）。 */
 export interface AdminLoginResp {
-  access_token: string;
-  user: { name: string; display_name: string; is_admin: boolean; permissions: string[] };
+  access_token?: string;
+  type?: string;
+  user?: { name: string; display_name: string; is_admin: boolean; permissions: string[] };
 }
 
 // ---------- 管理端點 ----------
 
 export const api = {
   loginOptions() {
-    return request<{ login: string[]; oauth: boolean; email_code: boolean }>('/login-options');
+    return request<{ login: string[]; oauth: boolean; email_code: boolean; saml: boolean }>('/login-options');
   },
-  adminLogin(username: string, password: string) {
+  adminLogin(username: string, password: string, tfaCode?: string) {
     return request<AdminLoginResp>('/admin/login', {
       method: 'POST',
-      body: JSON.stringify({ username, password }),
+      body: JSON.stringify({ username, password, tfaCode }),
     });
   },
 
@@ -550,6 +552,66 @@ export const api = {
     }
     return res.blob();
   },
+
+  // 自訂品牌（白標）— 公開端點（無需登入）
+  getBranding() {
+    return request<BrandingPublic>('/branding');
+  },
+  getBrandingAdmin() {
+    return request<BrandingAdmin>('/admin/settings/branding');
+  },
+  setBranding(body: BrandingSet) {
+    return request<BrandingAdmin>('/admin/settings/branding', { method: 'POST', body: JSON.stringify(body) });
+  },
+
+  // SAML SSO 設定
+  getSamlConfig() {
+    return request<SamlConfig>('/admin/settings/saml');
+  },
+  setSamlConfig(body: SamlConfigSet) {
+    return request<unknown>('/admin/settings/saml', { method: 'POST', body: JSON.stringify(body) });
+  },
+  testSaml() {
+    return request<{ ok: boolean; entity_id: string; sso_url: string; has_cert: boolean }>('/admin/settings/saml/test', { method: 'POST', body: '{}' });
+  },
+
+  // 告警通知規則
+  listAlarmRules() {
+    return request<AlarmRule[]>('/admin/alarm-rules');
+  },
+  createAlarmRule(body: AlarmRuleSet) {
+    return request<{ guid: string }>('/admin/alarm-rules', { method: 'POST', body: JSON.stringify(body) });
+  },
+  updateAlarmRule(guid: string, body: AlarmRuleSet) {
+    return request<unknown>(`/admin/alarm-rules/${guid}`, { method: 'PUT', body: JSON.stringify(body) });
+  },
+  deleteAlarmRule(guid: string) {
+    return request<unknown>(`/admin/alarm-rules/${guid}`, { method: 'DELETE' });
+  },
+  testAlarmRule(guid: string) {
+    return request<{ sent_email: boolean; sent_webhook: boolean }>(`/admin/alarm-rules/${guid}/test`, { method: 'POST', body: '{}' });
+  },
+
+  // 設備連線歷史
+  deviceHistory(guid: string, limit = 100, offset = 0) {
+    return request<{ logs: DeviceHistoryEntry[] }>(`/devices/${guid}/history?limit=${limit}&offset=${offset}`);
+  },
+
+  // 設定備份 / 還原
+  async exportSettings() {
+    const token = getToken();
+    const res = await fetch('/api/admin/settings/export', {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!res.ok) {
+      const data = await res.json().catch(() => null);
+      throw new Error(data?.error || `HTTP ${res.status}`);
+    }
+    return res.blob();
+  },
+  importSettings(body: unknown) {
+    return request<{ imported: { settings: number; admin_roles: number; strategies: number; control_roles: number; alarm_rules: number } }>('/admin/settings/import', { method: 'POST', body: JSON.stringify(body) });
+  },
 };
 
 export interface DashboardStats {
@@ -719,4 +781,75 @@ export interface AbPeer {
   tags: string[];
   password?: string;
   note?: string;
+}
+
+// 自訂品牌（白標）
+export interface BrandingPublic {
+  app_name: string;
+  logo_url: string;
+  primary_color: string;
+  login_subtitle: string;
+}
+export interface BrandingAdmin {
+  app_name: string;
+  logo_data: string;
+  primary_color: string;
+  login_subtitle: string;
+}
+export interface BrandingSet {
+  app_name: string;
+  logo_data: string;
+  keep_logo: boolean;
+  primary_color: string;
+  login_subtitle: string;
+}
+
+// SAML SSO
+export interface SamlConfig {
+  saml_enabled: boolean;
+  saml_entity_id: string;
+  saml_idp_metadata_url: string;
+  saml_idp_sso_url: string;
+  saml_acs_url: string;
+  saml_display_name: string;
+  has_cert: boolean;
+}
+export interface SamlConfigSet {
+  saml_enabled: boolean;
+  saml_entity_id: string;
+  saml_idp_metadata_url: string;
+  saml_idp_sso_url: string;
+  saml_acs_url: string;
+  saml_cert: string;
+  saml_display_name: string;
+}
+
+// 告警通知規則
+export interface AlarmRule {
+  guid: string;
+  enabled: boolean;
+  name: string;
+  kinds: string;
+  min_severity: number | null;
+  webhook_url: string | null;
+  email_to: string | null;
+  created_at: string;
+}
+export interface AlarmRuleSet {
+  enabled: boolean;
+  name: string;
+  kinds: string;
+  min_severity: number | null;
+  webhook_url: string | null;
+  email_to: string | null;
+}
+
+// 設備連線歷史
+export interface DeviceHistoryEntry {
+  id: number;
+  created_at: string;
+  kind: string;
+  action: string;
+  detail: string | null;
+  note: string | null;
 }

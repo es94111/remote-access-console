@@ -45,6 +45,12 @@ jobs:
         env:
           TEST_DATABASE_URL: mysql://test:testpass@127.0.0.1:3306/rustdesk_test
         run: cargo test --test api_test -- --test-threads=1
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - name: Audit dependencies
+        run: cargo audit
 
   web:
     name: Web admin
@@ -62,3 +68,5 @@ jobs:
       - run: npm ci
       - run: npm run lint
       - run: npm run build
+      - name: Audit dependencies
+        run: npm audit --audit-level=high

@@ -24,12 +24,12 @@
   --fg-subtle: #98a2b3;   /*  2.8:1 — 僅裝飾／停用態，不可承載資訊 */
   --fg-invert: #ffffff;
 
-  /* 主色 */
-  --primary: #2563eb;         /* 白字於其上 5.2:1 */
-  --primary-hover: #1d4ed8;
-  --primary-active: #1e40af;
-  --primary-soft: #eff4ff;
-  --primary-soft-fg: #1d4ed8;
+  /* 主色（--brand-primary 由自訂品牌於執行期注入；未設定時回退預設藍） */
+  --primary: var(--brand-primary, #2563eb);         /* 白字於其上 5.2:1 */
+  --primary-hover: color-mix(in srgb, var(--primary), #000 12%);
+  --primary-active: color-mix(in srgb, var(--primary), #000 20%);
+  --primary-soft: color-mix(in srgb, var(--primary), var(--surface) 88%);
+  --primary-soft-fg: color-mix(in srgb, var(--primary), #000 25%);
 
   /* 狀態（傳達語意的顏色一律搭配圖示或文字，不單靠顏色） */
   --success: #067647;
@@ -54,7 +54,7 @@
   --nav-border: #1d2939;
 
   /* 焦點 */
-  --ring: #2563eb;
+  --ring: var(--primary);
   --ring-offset: var(--surface);
 
   /* 間距（4/8 節奏） */
@@ -131,11 +131,11 @@
     --fg-subtle: #64748b;
     --fg-invert: #0b0f19;
 
-    --primary: #2563eb;
-    --primary-hover: #3b82f6;
-    --primary-active: #60a5fa;
-    --primary-soft: #16233d;
-    --primary-soft-fg: #93b8fd;
+    --primary: var(--brand-primary, #2563eb);
+    --primary-hover: color-mix(in srgb, var(--primary), #fff 12%);
+    --primary-active: color-mix(in srgb, var(--primary), #fff 20%);
+    --primary-soft: color-mix(in srgb, var(--primary), var(--surface) 82%);
+    --primary-soft-fg: color-mix(in srgb, var(--primary), #fff 35%);
 
     --success: #34d399;
     --success-soft: #10261e;
@@ -157,7 +157,7 @@
     --nav-active-bg: #16233d;
     --nav-border: #1c2434;
 
-    --ring: #60a5fa;
+    --ring: color-mix(in srgb, var(--primary), #fff 20%);
     --ring-offset: var(--surface);
 
     --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.4);
@@ -184,11 +184,11 @@
   --fg-subtle: #64748b;
   --fg-invert: #0b0f19;
 
-  --primary: #2563eb;
-  --primary-hover: #3b82f6;
-  --primary-active: #60a5fa;
-  --primary-soft: #16233d;
-  --primary-soft-fg: #93b8fd;
+  --primary: var(--brand-primary, #2563eb);
+  --primary-hover: color-mix(in srgb, var(--primary), #fff 12%);
+  --primary-active: color-mix(in srgb, var(--primary), #fff 20%);
+  --primary-soft: color-mix(in srgb, var(--primary), var(--surface) 82%);
+  --primary-soft-fg: color-mix(in srgb, var(--primary), #fff 35%);
 
   --success: #34d399;
   --success-soft: #10261e;
@@ -210,7 +210,7 @@
   --nav-active-bg: #16233d;
   --nav-border: #1c2434;
 
-  --ring: #60a5fa;
+  --ring: color-mix(in srgb, var(--primary), #fff 20%);
   --ring-offset: var(--surface);
 
   --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.4);

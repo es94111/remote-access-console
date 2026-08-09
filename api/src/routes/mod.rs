@@ -1,6 +1,8 @@
 pub mod admin_ab;
+pub mod admin_alarm_rules;
 pub mod admin_apitokens;
 pub mod admin_audits;
+pub mod admin_branding;
 pub mod admin_control_roles;
 pub mod admin_dashboard;
 pub mod admin_devices;
@@ -10,6 +12,7 @@ pub mod admin_ldap;
 pub mod admin_oidc;
 pub mod admin_relay;
 pub mod admin_roles;
+pub mod admin_saml;
 pub mod admin_settings;
 pub mod admin_strategies;
 pub mod admin_tfa;
@@ -19,7 +22,7 @@ pub mod client;
 use axum::extract::{FromRef, FromRequestParts};
 use axum::http::request::Parts;
 use axum::http::StatusCode;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::MySqlPool;
 
@@ -29,22 +32,21 @@ use crate::error::ApiError;
 use crate::models::User;
 
 /// 管理員登入（給 Web 後台用）。路徑 /api/admin/login。
+/// 2FA 續接：若使用者已啟用 TOTP，第一次登入回 type:"tfa_required"，
+/// 前端帶 tfaCode 再 POST 一次完成登入（與 /api/login 行為一致）。
 #[derive(Deserialize)]
+#[allow(non_snake_case)]
 pub struct AdminLoginReq {
     pub username: String,
     pub password: String,
-}
-
-#[derive(Serialize)]
-pub struct AdminLoginResp {
-    pub access_token: String,
-    pub user: Value,
+    #[serde(default)]
+    pub tfaCode: Option<String>,
 }
 
 pub async fn admin_login(
     axum::extract::State(state): axum::extract::State<AppState>,
     axum::Json(body): axum::Json<AdminLoginReq>,
-) -> Result<axum::Json<AdminLoginResp>, ApiError> {
+) -> Result<axum::Json<Value>, ApiError> {
     let user: User = sqlx::query_as("SELECT * FROM users WHERE name = ?")
         .bind(&body.username)
         .fetch_optional(&state.pool)
@@ -56,6 +58,39 @@ pub async fn admin_login(
     }
     if user.status == 0 {
         return Err(ApiError::forbidden("Account disabled"));
+    }
+
+    // TOTP 強制：若管理員已啟用強制，未啟用 2FA 的使用者登入被拒（與 /api/login 一致）
+    let tfa_enforced = admin_settings::get_setting(&state.pool, "tfa_enforced")
+        .await
+        .and_then(|s| s.parse::<bool>().ok())
+        .unwrap_or(false);
+    if tfa_enforced && !user.tfa_enabled {
+        return Err(ApiError::forbidden(
+            "Two-factor authentication required, please enable 2FA first",
+        ));
+    }
+
+    // 2FA：若使用者已啟用 TOTP，且本次未帶 tfaCode，則要求 2FA。
+    let tfa_code = body.tfaCode.as_deref().unwrap_or("");
+    if user.tfa_enabled && tfa_code.is_empty() {
+        return Ok(axum::Json(json!({
+            "type": "tfa_required",
+            "user": {
+                "name": user.name,
+                "display_name": user.display_name,
+                "is_admin": user.is_admin,
+            }
+        })));
+    }
+
+    // 若帶了 tfaCode，驗證 TOTP 或備用碼。
+    if user.tfa_enabled {
+        let otp_ok = crate::tfa::verify_otp(&user.tfa_secret, tfa_code);
+        let backup_ok = client::verify_backup_code(&state, user.id, tfa_code).await;
+        if !otp_ok && !backup_ok {
+            return Err(ApiError::bad_request("驗證碼錯誤"));
+        }
     }
 
     let token = crate::auth::sign_token(
@@ -73,15 +108,16 @@ pub async fn admin_login(
         &format!("{} 登入管理主控台", user.name),
     )
     .await;
-    Ok(axum::Json(AdminLoginResp {
-        access_token: token,
-        user: json!({
+    Ok(axum::Json(json!({
+        "access_token": token,
+        "type": "access_token",
+        "user": {
             "name": user.name,
             "display_name": user.display_name,
             "is_admin": user.is_admin,
             "permissions": perms,
-        }),
-    }))
+        }
+    })))
 }
 
 /// 全域共享狀態。
@@ -427,6 +463,50 @@ pub fn build_router(state: AppState) -> axum::Router {
             get(admin_ldap::get_ldap_config).post(admin_ldap::set_ldap_config),
         )
         .route("/api/admin/settings/ldap/test", post(admin_ldap::test_ldap))
+        // 自訂品牌（白標）
+        .route("/api/branding", get(admin_branding::public_branding))
+        .route(
+            "/api/admin/settings/branding",
+            get(admin_branding::get_branding).post(admin_branding::set_branding),
+        )
+        // SAML SSO 登入流程
+        .route("/api/saml/redirect", get(client::saml_redirect))
+        .route("/api/saml/acs", post(client::saml_acs))
+        // SAML 設定
+        .route(
+            "/api/admin/settings/saml",
+            get(admin_saml::get_saml_config).post(admin_saml::set_saml_config),
+        )
+        .route("/api/admin/settings/saml/test", post(admin_saml::test_saml))
+        // 告警通知規則
+        .route(
+            "/api/admin/alarm-rules",
+            get(admin_alarm_rules::list).post(admin_alarm_rules::create),
+        )
+        .route(
+            "/api/admin/alarm-rules/:guid",
+            put(admin_alarm_rules::update).delete(admin_alarm_rules::delete),
+        )
+        .route(
+            "/api/admin/alarm-rules/:guid/test",
+            post(admin_alarm_rules::test_rule),
+        )
+        // 設備連線歷史
+        .route(
+            "/api/devices/:guid/history",
+            get(admin_devices::device_history),
+        )
+        // 設定備份/還原
+        .route(
+            "/api/admin/settings/export",
+            get(admin_settings::export_settings),
+        )
+        .route(
+            "/api/admin/settings/import",
+            post(admin_settings::import_settings),
+        )
+        // Health check（公開，探活用）
+        .route("/api/health", get(admin_settings::health_check))
         .with_state(state)
 }
 
