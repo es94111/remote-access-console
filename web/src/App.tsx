@@ -4,6 +4,7 @@ import {
   clearSession, getIsAdmin, getPerms, getSessionSnapshot, getUserName, subscribeSessionChanged,
 } from './api';
 import { BrandingProvider, useBranding } from './context/BrandingContext';
+import BrandMark from './components/BrandMark';
 import Icon, { type IconName } from './components/Icon';
 import ThemeToggle from './components/ThemeToggle';
 import LoginPage from './pages/Login';
@@ -75,7 +76,7 @@ function Layout() {
             {branding.logo_url ? (
               <img src={branding.logo_url} alt="" style={{ maxHeight: 24, maxWidth: 24, objectFit: 'contain' }} />
             ) : (
-              <Icon name="wifi" size={16} />
+              <BrandMark size={24} />
             )}
           </span>
           <span className="sidebar__brand-text">

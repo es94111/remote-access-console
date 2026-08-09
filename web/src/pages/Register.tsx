@@ -43,7 +43,7 @@ export default function Register() {
     <div className="auth">
       <div className="auth__card">
         <div className="auth__brand">
-          <span className="auth__mark"><Icon name="mail" size={22} /></span>
+          <span className="auth__mark auth__mark--chip"><Icon name="mail" size={22} /></span>
           <div>
             <h1 className="auth__title">受邀註冊</h1>
             <p className="auth__desc">建立你的 RustDesk Server 帳號</p>
