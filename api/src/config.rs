@@ -23,6 +23,8 @@ pub struct Config {
     pub maxmind_license_key: String,
     /// GeoIP 來源偏好：auto / maxmind / dbip
     pub geoip_source: String,
+    /// SAML ACS 回呼 URI（環境變數 SAML_REDIRECT_URI fallback，缺省相對路徑）
+    pub saml_redirect_uri: String,
 }
 
 impl Config {
@@ -40,6 +42,8 @@ impl Config {
                 .unwrap_or_else(|_| "/data/geoip/GeoLite2-Country.mmdb".into()),
             maxmind_license_key: env::var("MAXMIND_LICENSE_KEY").unwrap_or_default(),
             geoip_source: env::var("GEOIP_SOURCE").unwrap_or_else(|_| "auto".into()),
+            saml_redirect_uri: env::var("SAML_REDIRECT_URI")
+                .unwrap_or_else(|_| "/api/saml/acs".into()),
         })
     }
 }

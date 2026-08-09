@@ -9,7 +9,11 @@ export default function Login() {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+  const [tfaCode, setTfaCode] = useState('');
+  const [tfaRequired, setTfaRequired] = useState(false);
   const [oauth, setOauth] = useState(false);
+  const [saml, setSaml] = useState(false);
+  const [brand, setBrand] = useState<{ app_name: string; logo_url: string; login_subtitle: string } | null>(null);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
   const nav = useNavigate();
@@ -28,7 +32,14 @@ export default function Login() {
         setError('SSO 登入結果無法解析，請重新登入');
       }
     }
-    api.loginOptions().then((options) => setOauth(options.oauth)).catch(() => setOauth(false));
+    api.loginOptions().then((options) => {
+      setOauth(options.oauth);
+      setSaml(!!options.saml);
+    }).catch(() => {
+      setOauth(false);
+      setSaml(false);
+    });
+    api.getBranding().then((b) => setBrand(b)).catch(() => setBrand(null));
   }, [nav]);
 
   async function onSubmit(e: React.FormEvent) {
@@ -36,9 +47,14 @@ export default function Login() {
     setError('');
     setLoading(true);
     try {
-      const resp = await api.adminLogin(username, password);
-      setToken(resp.access_token);
-      setSession(resp.user);
+      const resp = await api.adminLogin(username, password, tfaRequired ? tfaCode : undefined);
+      if (resp.type === 'tfa_required') {
+        setTfaRequired(true);
+        setTfaCode('');
+        return;
+      }
+      setToken(resp.access_token!);
+      setSession(resp.user!);
       nav('/');
     } catch (err) {
       setError(err instanceof Error ? err.message : '登入失敗，請確認帳號密碼後再試一次');
@@ -50,15 +66,28 @@ export default function Login() {
   function startSso() {
     window.location.href = '/api/oauth/redirect';
   }
+  function startSaml() {
+    window.location.href = '/api/saml/redirect';
+  }
+
+  const brandName = brand?.app_name?.trim() || 'RustDesk Server';
+  const subtitle = brand?.login_subtitle?.trim() || '請以管理員帳號登入以管理使用者與設備';
+  const ssoAvailable = oauth || saml;
 
   return (
     <div className="auth">
       <div className="auth__card">
         <div className="auth__brand">
-          <span className="auth__mark"><Icon name="wifi" size={22} /></span>
+          <span className="auth__mark">
+            {brand?.logo_url ? (
+              <img src={brand.logo_url} alt="" style={{ maxHeight: 44, maxWidth: 44, objectFit: 'contain' }} />
+            ) : (
+              <Icon name="wifi" size={22} />
+            )}
+          </span>
           <div>
-            <h1 className="auth__title">RustDesk Server 管理主控台</h1>
-            <p className="auth__desc">請以管理員帳號登入以管理使用者與設備</p>
+            <h1 className="auth__title">{brandName} 管理主控台</h1>
+            <p className="auth__desc">{subtitle}</p>
           </div>
         </div>
 
@@ -69,6 +98,11 @@ export default function Login() {
             <Icon name="link" size={16} />使用 SSO 登入
           </button>
         )}
+        {saml && (
+          <button type="button" className="btn btn--primary btn--block" onClick={startSaml}>
+            <Icon name="link" size={16} />使用 SAML 登入
+          </button>
+        )}
 
         <form className="auth__form" onSubmit={onSubmit}>
           <Field
@@ -76,29 +110,46 @@ export default function Login() {
             value={username}
             onChange={(e) => setUsername(e.target.value)}
             autoComplete="username"
-            autoFocus={!oauth}
+            autoFocus={!ssoAvailable && !tfaRequired}
+            disabled={tfaRequired}
             required
           />
-          <div className="field">
+          {tfaRequired ? (
             <Field
-              label="密碼"
-              type={showPassword ? 'text' : 'password'}
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              autoComplete="current-password"
+              label="兩步驟驗證碼"
+              value={tfaCode}
+              onChange={(e) => setTfaCode(e.target.value)}
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              autoFocus
+              placeholder="6 位驗證碼"
+              hint="請輸入驗證器應用程式（如 Google Authenticator）顯示的 6 位驗證碼"
               required
             />
-            <button
-              type="button"
-              className="btn btn--ghost btn--sm"
-              style={{ alignSelf: 'flex-start' }}
-              onClick={() => setShowPassword((v) => !v)}
-            >
-              <Icon name="lock" size={14} />
-              {showPassword ? '隱藏密碼' : '顯示密碼'}
-            </button>
-          </div>
-          <SubmitButton loading={loading} loadingText="登入中…" block>登入</SubmitButton>
+          ) : (
+            <div className="field">
+              <Field
+                label="密碼"
+                type={showPassword ? 'text' : 'password'}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                autoComplete="current-password"
+                required
+              />
+              <button
+                type="button"
+                className="btn btn--ghost btn--sm"
+                style={{ alignSelf: 'flex-start' }}
+                onClick={() => setShowPassword((v) => !v)}
+              >
+                <Icon name="lock" size={14} />
+                {showPassword ? '隱藏密碼' : '顯示密碼'}
+              </button>
+            </div>
+          )}
+          <SubmitButton loading={loading} loadingText="登入中…" block>
+            {tfaRequired ? '驗證並登入' : '登入'}
+          </SubmitButton>
         </form>
 
         <p className="auth__footer">連線失敗時請確認伺服器位址與網路狀態</p>

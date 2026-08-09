@@ -230,6 +230,28 @@ fn perm_catalog() -> Vec<PermGroup> {
             ],
         },
         PermGroup {
+            key: "saml",
+            label: "SAML",
+            perms: vec![
+                Perm {
+                    key: "saml:view",
+                    label: "檢視設定",
+                },
+                Perm {
+                    key: "saml:update",
+                    label: "修改設定",
+                },
+            ],
+        },
+        PermGroup {
+            key: "alerts",
+            label: "告警通知",
+            perms: vec![Perm {
+                key: "alerts:manage",
+                label: "管理告警規則",
+            }],
+        },
+        PermGroup {
             key: "ldap",
             label: "LDAP",
             perms: vec![

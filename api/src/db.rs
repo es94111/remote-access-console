@@ -499,6 +499,25 @@ async fn run_migrations(pool: &MySqlPool) -> anyhow::Result<()> {
             .await?;
     }
 
+    // 告警通知規則：alarm 審計事件觸發時，依規則寄 Email 或 POST webhook。
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS alarm_rules (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            guid VARCHAR(36) NOT NULL UNIQUE,
+            enabled BOOLEAN NOT NULL DEFAULT TRUE,
+            name VARCHAR(128) NOT NULL,
+            kinds VARCHAR(255) NOT NULL DEFAULT '*' COMMENT '逗號分隔 alarm 類型（alarm_0,alarm_1）或 * 全部',
+            min_severity INT NULL COMMENT 'alarm typ 數字下限，NULL 表示不限',
+            webhook_url TEXT,
+            email_to VARCHAR(255),
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
     Ok(())
 }
 

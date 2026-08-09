@@ -215,3 +215,73 @@ pub async fn assign_device_group(
     .await;
     Ok(Json(json!({})))
 }
+
+// ---------- 設備連線歷史 ----------
+
+/// 查詢限制：上限避免一次回傳過多。
+const HISTORY_MAX_LIMIT: i64 = 500;
+
+/// `/api/devices/:guid/history` — 該設備的審計紀錄時間軸（conn/file/alarm/console）。
+/// `?limit=&offset=` 分頁；依時間倒序。
+#[allow(clippy::type_complexity)]
+pub async fn device_history(
+    State(state): State<AppState>,
+    user: ConsoleUser,
+    Path(guid): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<HistoryQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "devices:list").await?;
+    // guid → device_id；不存在則回空
+    let device_id: Option<i64> =
+        sqlx::query_as::<_, (i64,)>("SELECT id FROM devices WHERE guid = ?")
+            .bind(&guid)
+            .fetch_optional(&state.pool)
+            .await?
+            .map(|(id,)| id);
+    let Some(device_id) = device_id else {
+        return Ok(Json(json!({ "logs": [] })));
+    };
+    let limit = query.limit.unwrap_or(100).clamp(1, HISTORY_MAX_LIMIT);
+    let offset = query.offset.unwrap_or(0).max(0);
+    let rows: Vec<(
+        i64,
+        chrono::NaiveDateTime,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+    )> = sqlx::query_as(
+        "SELECT id, created_at, kind, action, detail, note
+         FROM audit_logs
+         WHERE device_id = ?
+         ORDER BY created_at DESC, id DESC
+         LIMIT ? OFFSET ?",
+    )
+    .bind(device_id)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(&state.pool)
+    .await?;
+    let logs: Vec<Value> = rows
+        .into_iter()
+        .map(|(id, created_at, kind, action, detail, note)| {
+            json!({
+                "id": id,
+                "created_at": created_at.to_string(),
+                "kind": kind,
+                "action": action,
+                "detail": detail,
+                "note": note,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "logs": logs })))
+}
+
+#[derive(serde::Deserialize)]
+pub struct HistoryQuery {
+    #[serde(default)]
+    pub limit: Option<i64>,
+    #[serde(default)]
+    pub offset: Option<i64>,
+}

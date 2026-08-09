@@ -261,10 +261,12 @@ pub async fn test_smtp(
     } else {
         body.to.trim().to_string()
     };
+    let brand = super::admin_branding::app_name(&state.pool).await;
+    let subject = format!("{brand} 寄信測試");
     let email_id = crate::smtp::send_email(
         &cfg,
         &to,
-        "RustDesk 寄信測試",
+        &subject,
         "這是一封測試郵件，若你收到代表寄信設定正確。",
     )
     .await
@@ -272,11 +274,12 @@ pub async fn test_smtp(
     // 寫入寄信紀錄
     let _ = sqlx::query(
         "INSERT INTO email_logs (email_id, provider, recipient, subject, status)
-         VALUES (?, ?, ?, 'RustDesk 寄信測試', 'sent')",
+         VALUES (?, ?, ?, ?, 'sent')",
     )
     .bind(email_id.clone().unwrap_or_default())
     .bind(&cfg.provider)
     .bind(&to)
+    .bind(&subject)
     .execute(&state.pool)
     .await;
     Ok(Json(json!({
@@ -525,4 +528,255 @@ pub async fn set_deployment_preset(
     )
     .await;
     Ok(Json(body))
+}
+
+// ---------- Health check ----------
+
+/// `/api/health` 公開探活端點。檢查 DB 連線（SELECT 1），回版本與狀態。
+/// 供 Docker HEALTHCHECK / 負載平衡器探活使用，不需登入。
+pub async fn health_check(State(state): State<AppState>) -> Json<Value> {
+    let db_ok = sqlx::query("SELECT 1").execute(&state.pool).await.is_ok();
+    Json(json!({
+        "status": if db_ok { "ok" } else { "degraded" },
+        "db": db_ok,
+        "version": crate::APP_VERSION,
+    }))
+}
+
+// ---------- 設定備份 / 還原 ----------
+
+/// 備份檔結構（純「設定」層，不含使用者/設備/通訊錄等業務資料）。
+#[derive(Serialize, Deserialize)]
+pub struct SettingsBackup {
+    pub version: String,
+    pub settings: Vec<(String, String)>,
+    pub admin_roles: Vec<BackupRole>,
+    pub strategies: Vec<BackupStrategy>,
+    pub control_roles: Vec<BackupRole>,
+    pub alarm_rules: Vec<Value>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct BackupRole {
+    pub guid: String,
+    pub name: String,
+    pub perms: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct BackupStrategy {
+    pub guid: String,
+    pub name: String,
+    pub enabled: bool,
+    pub settings: String,
+}
+
+/// 匯出所有設定為 JSON（下載附件）。
+/// 不含使用者/設備/通訊錄等業務資料，純「設定」層。
+pub async fn export_settings(
+    State(state): State<AppState>,
+    user: ConsoleUser,
+) -> Result<axum::response::Response, ApiError> {
+    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "settings:view").await?;
+
+    let settings: Vec<(String, String)> =
+        sqlx::query_as("SELECT skey, svalue FROM settings ORDER BY skey")
+            .fetch_all(&state.pool)
+            .await?;
+
+    let roles: Vec<(String, String, String)> =
+        sqlx::query_as("SELECT guid, name, perms FROM admin_roles ORDER BY id")
+            .fetch_all(&state.pool)
+            .await?;
+    let admin_roles: Vec<BackupRole> = roles
+        .into_iter()
+        .map(|(guid, name, perms)| BackupRole { guid, name, perms })
+        .collect();
+
+    let strs: Vec<(String, String, bool, String)> =
+        sqlx::query_as("SELECT guid, name, enabled, settings FROM strategies ORDER BY id")
+            .fetch_all(&state.pool)
+            .await?;
+    let strategies: Vec<BackupStrategy> = strs
+        .into_iter()
+        .map(|(guid, name, enabled, settings)| BackupStrategy {
+            guid,
+            name,
+            enabled,
+            settings,
+        })
+        .collect();
+
+    let cr: Vec<(String, String, String)> =
+        sqlx::query_as("SELECT guid, name, perms FROM control_roles ORDER BY id")
+            .fetch_all(&state.pool)
+            .await?;
+    let control_roles: Vec<BackupRole> = cr
+        .into_iter()
+        .map(|(guid, name, perms)| BackupRole { guid, name, perms })
+        .collect();
+
+    // alarm_rules 以完整 row 序列化（欄位可能演進，保持寬鬆）
+    let alarm_rows: Vec<Value> = sqlx::query_as::<_, (i64, String, bool, String, String, Option<i64>, Option<String>, Option<String>, chrono::NaiveDateTime)>(
+        "SELECT id, guid, enabled, name, kinds, min_severity, webhook_url, email_to, created_at FROM alarm_rules ORDER BY id",
+    )
+    .fetch_all(&state.pool)
+    .await?
+    .into_iter()
+    .map(|(id, guid, enabled, name, kinds, min_severity, webhook_url, email_to, created_at)| {
+        json!({
+            "id": id, "guid": guid, "enabled": enabled, "name": name, "kinds": kinds,
+            "min_severity": min_severity, "webhook_url": webhook_url,
+            "email_to": email_to, "created_at": created_at.to_string(),
+        })
+    })
+    .collect();
+
+    let backup = SettingsBackup {
+        version: crate::APP_VERSION.to_string(),
+        settings,
+        admin_roles,
+        strategies,
+        control_roles,
+        alarm_rules: alarm_rows,
+    };
+    let body = serde_json::to_vec_pretty(&backup)
+        .map_err(|e| ApiError::internal(format!("序列化備份失敗: {e}")))?;
+    super::log_console(&state.pool, user.0.sub, "settings_export", "匯出設定備份").await;
+    use axum::response::IntoResponse;
+    Ok((
+        [
+            (
+                axum::http::header::CONTENT_TYPE,
+                "application/json".to_string(),
+            ),
+            (
+                axum::http::header::CONTENT_DISPOSITION,
+                "attachment; filename=\"rustdesk-settings-backup.json\"".to_string(),
+            ),
+        ],
+        body,
+    )
+        .into_response())
+}
+
+/// 還原設定（冪等 upsert；不刪既有資料）。
+pub async fn import_settings(
+    State(state): State<AppState>,
+    user: ConsoleUser,
+    Json(body): Json<SettingsBackup>,
+) -> Result<Json<Value>, ApiError> {
+    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "settings:update").await?;
+    let mut settings = 0u64;
+    for (k, v) in &body.settings {
+        set_setting(&state.pool, k, v).await?;
+        settings += 1;
+    }
+    // admin_roles：依 guid upsert
+    let mut roles = 0u64;
+    for r in &body.admin_roles {
+        if r.guid.is_empty() || r.name.is_empty() {
+            continue;
+        }
+        let res = sqlx::query(
+            "INSERT INTO admin_roles (guid, name, perms) VALUES (?, ?, ?)
+             ON DUPLICATE KEY UPDATE name = VALUES(name), perms = VALUES(perms)",
+        )
+        .bind(&r.guid)
+        .bind(&r.name)
+        .bind(&r.perms)
+        .execute(&state.pool)
+        .await?;
+        if res.rows_affected() > 0 {
+            roles += 1;
+        }
+    }
+    // control_roles：依 guid upsert
+    let mut control_roles = 0u64;
+    for r in &body.control_roles {
+        if r.guid.is_empty() || r.name.is_empty() {
+            continue;
+        }
+        let res = sqlx::query(
+            "INSERT INTO control_roles (guid, name, perms) VALUES (?, ?, ?)
+             ON DUPLICATE KEY UPDATE name = VALUES(name), perms = VALUES(perms)",
+        )
+        .bind(&r.guid)
+        .bind(&r.name)
+        .bind(&r.perms)
+        .execute(&state.pool)
+        .await?;
+        if res.rows_affected() > 0 {
+            control_roles += 1;
+        }
+    }
+    // strategies：依 guid upsert
+    let mut strategies = 0u64;
+    for s in &body.strategies {
+        if s.guid.is_empty() || s.name.is_empty() {
+            continue;
+        }
+        let res = sqlx::query(
+            "INSERT INTO strategies (guid, name, enabled, settings) VALUES (?, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE name = VALUES(name), enabled = VALUES(enabled), settings = VALUES(settings)",
+        )
+        .bind(&s.guid)
+        .bind(&s.name)
+        .bind(s.enabled)
+        .bind(&s.settings)
+        .execute(&state.pool)
+        .await?;
+        if res.rows_affected() > 0 {
+            strategies += 1;
+        }
+    }
+    // alarm_rules：依 guid upsert（id 由 DB 決定，不覆寫既有 id）
+    let mut alarm_rules = 0u64;
+    for a in &body.alarm_rules {
+        let guid = a.get("guid").and_then(Value::as_str).unwrap_or("");
+        let name = a.get("name").and_then(Value::as_str).unwrap_or("");
+        if guid.is_empty() || name.is_empty() {
+            continue;
+        }
+        let enabled = a.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+        let kinds = a.get("kinds").and_then(Value::as_str).unwrap_or("*");
+        let min_severity = a.get("min_severity").and_then(Value::as_i64);
+        let webhook_url = a.get("webhook_url").and_then(Value::as_str);
+        let email_to = a.get("email_to").and_then(Value::as_str);
+        let res = sqlx::query(
+            "INSERT INTO alarm_rules (guid, enabled, name, kinds, min_severity, webhook_url, email_to)
+             VALUES (?, ?, ?, ?, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE enabled = VALUES(enabled), name = VALUES(name),
+                kinds = VALUES(kinds), min_severity = VALUES(min_severity),
+                webhook_url = VALUES(webhook_url), email_to = VALUES(email_to)",
+        )
+        .bind(guid)
+        .bind(enabled)
+        .bind(name)
+        .bind(kinds)
+        .bind(min_severity)
+        .bind(webhook_url)
+        .bind(email_to)
+        .execute(&state.pool)
+        .await?;
+        if res.rows_affected() > 0 {
+            alarm_rules += 1;
+        }
+    }
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "settings_import",
+        &format!("還原設定：settings={settings} roles={roles} strategies={strategies} control_roles={control_roles} alarm_rules={alarm_rules}"),
+    )
+    .await;
+    Ok(Json(json!({
+        "imported": {
+            "settings": settings,
+            "admin_roles": roles,
+            "strategies": strategies,
+            "control_roles": control_roles,
+            "alarm_rules": alarm_rules,
+        }
+    })))
 }

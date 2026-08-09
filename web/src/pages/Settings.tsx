@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
-  api, ApiToken, DeploymentPreset, EmailLog, LdapConfig, LoginPolicy, OidcConfig, OtherSwitches, RelayGeoipStatus, RelayServer, SmtpConfig,
+  api, ApiToken, DeploymentPreset, EmailLog, LdapConfig, LoginPolicy, OidcConfig, OtherSwitches, RelayGeoipStatus, RelayServer, SamlConfig, SmtpConfig,
 } from '../api';
 import Icon from '../components/Icon';
 import { Alert, ErrorState } from '../components/Feedback';
@@ -9,7 +9,7 @@ import { Card, PageHeader, StatusBadge } from '../components/Page';
 
 type SectionKey =
   | 'audit' | 'tfa' | 'policy' | 'smtp' | 'smtpTest' | 'emails' | 'relay' | 'relayGeoip' | 'oidc' | 'oidcTest'
-  | 'ldap' | 'ldapTest' | 'other' | 'preset' | 'apiToken';
+  | 'saml' | 'samlTest' | 'branding' | 'backup' | 'ldap' | 'ldapTest' | 'other' | 'preset' | 'apiToken';
 
 const EMPTY_OTHER: OtherSwitches = {
   only_admin_can_view_logs: false,
@@ -40,6 +40,15 @@ export default function Settings() {
     oidc_enabled: false, oidc_issuer: '', oidc_client_id: '', oidc_scopes: 'openid profile email', oidc_display_name: 'SSO', has_secret: false,
   });
   const [oidcSecret, setOidcSecret] = useState('');
+  const [saml, setSaml] = useState<SamlConfig>({
+    saml_enabled: false, saml_entity_id: '', saml_idp_metadata_url: '', saml_idp_sso_url: '', saml_acs_url: '', saml_display_name: 'SAML SSO', has_cert: false,
+  });
+  const [samlCert, setSamlCert] = useState('');
+  // 自訂品牌
+  const [branding, setBranding] = useState<{ app_name: string; logo_data: string; primary_color: string; login_subtitle: string }>({
+    app_name: '', logo_data: '', primary_color: '', login_subtitle: '',
+  });
+  const [brandingKeepLogo, setBrandingKeepLogo] = useState(true);
   const [ldap, setLdap] = useState<LdapConfig>({
     ldap_enabled: false, ldap_url: '', ldap_bind_dn: '', ldap_user_base: '', ldap_user_filter: '(uid={})', ldap_display_name_attr: 'cn', has_password: false,
   });
@@ -61,9 +70,12 @@ export default function Settings() {
     setLoading(true);
     setLoadError('');
     try {
-      const [ret, tf, pol, sm, oi, ld, ot, pr, tk, el, rl, rg] = await Promise.all([
+      const [ret, tf, pol, sm, oi, sa, br, ld, ot, pr, tk, el, rl, rg] = await Promise.all([
         api.getAuditRetention(), api.getTfaEnforced(), api.getLoginPolicy(), api.getSmtpConfig(),
-        api.getOidcConfig(), api.getLdapConfig(), api.getOtherSwitches(),
+        api.getOidcConfig(), api.getSamlConfig().catch(() => ({
+          saml_enabled: false, saml_entity_id: '', saml_idp_metadata_url: '', saml_idp_sso_url: '', saml_acs_url: '', saml_display_name: 'SAML SSO', has_cert: false,
+        })), api.getBrandingAdmin().catch(() => ({ app_name: '', logo_data: '', primary_color: '', login_subtitle: '' })),
+        api.getLdapConfig(), api.getOtherSwitches(),
         api.getDeploymentPreset(), api.listApiTokens(), api.listEmailLogs().catch(() => ({ logs: [] })),
         api.getRelayConfig().catch(() => ({ servers: [], hbbs_command: '' })),
         api.getRelayGeoipStatus().catch(() => null),
@@ -73,6 +85,8 @@ export default function Settings() {
       setPolicy(pol);
       setSmtp(sm);
       setOidc(oi);
+      setSaml(sa);
+      setBranding(br);
       setLdap(ld);
       setOther(ot);
       setPreset(pr);
@@ -159,6 +173,30 @@ export default function Settings() {
     const resp = await api.testOidc();
     return `連線成功：${resp.issuer || oidc.oidc_issuer}`;
   });
+  const saveSaml = submitter('saml', async () => {
+    await api.setSamlConfig({ ...saml, saml_cert: samlCert });
+    setSamlCert('');
+    setSaml(await api.getSamlConfig());
+    return 'SAML 設定已更新';
+  });
+  const testSaml = submitter('samlTest', async () => {
+    const resp = await api.testSaml();
+    return `取得 metadata：entityID=${resp.entity_id || '（無）'}，SSO URL=${resp.sso_url || '（無）'}，憑證=${resp.has_cert ? '已含' : '未含'}`;
+  });
+  const saveBranding = submitter('branding', async () => {
+    const resp = await api.setBranding({
+      app_name: branding.app_name,
+      logo_data: branding.logo_data,
+      keep_logo: brandingKeepLogo,
+      primary_color: branding.primary_color,
+      login_subtitle: branding.login_subtitle,
+    });
+    setBranding(resp);
+    setBrandingKeepLogo(true);
+    // 觸發前端品牌 context 重載
+    window.dispatchEvent(new Event('rustdesk-session-change'));
+    return '品牌設定已更新';
+  });
   const saveLdap = submitter('ldap', async () => {
     await api.setLdapConfig({ ...ldap, ldap_bind_password: ldapPass });
     setLdapPass('');
@@ -226,6 +264,51 @@ export default function Settings() {
       <PageHeader title="設定" description="伺服器層級的安全性與通知設定，變更後立即生效。" />
       {error && <Alert tone="error">{error}</Alert>}
       <div className="stack" style={{ maxWidth: 720 }}>
+        <Card title="自訂品牌" description="設定應用名稱、logo、主題色與登入頁副標題，套用到登入頁與管理主控台。">
+          <form onSubmit={saveBranding}><div className="stack">
+            <Field label="應用名稱" value={branding.app_name} onChange={(e) => setBranding({ ...branding, app_name: e.target.value })} placeholder="RustDesk Server" hint="留空則顯示預設名稱。會套用到登入頁、側邊欄標題、config.json 與通知信件標題。" />
+            <div className="field">
+              <span className="field__label">Logo</span>
+              <div className="row" style={{ alignItems: 'flex-end', gap: 'var(--space-3)' }}>
+                <div style={{ flex: '0 0 auto' }}>
+                  {branding.logo_data && <img src={branding.logo_data} alt="logo 預覽" style={{ maxHeight: 56, maxWidth: 56, objectFit: 'contain', border: '1px solid var(--color-border)', borderRadius: 6, padding: 4 }} />}
+                </div>
+                <input
+                  type="file"
+                  accept="image/png,image/jpeg,image/svg+xml"
+                  className="input"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (!file) return;
+                    if (file.size > 100_000) {
+                      setError('Logo 檔案過大，請壓縮至 100KB 以下');
+                      return;
+                    }
+                    const reader = new FileReader();
+                    reader.onload = () => {
+                      setBranding({ ...branding, logo_data: String(reader.result || '') });
+                      setBrandingKeepLogo(false);
+                    };
+                    reader.readAsDataURL(file);
+                  }}
+                />
+                {branding.logo_data && (
+                  <button type="button" className="btn btn--ghost btn--sm" onClick={() => { setBranding({ ...branding, logo_data: '' }); setBrandingKeepLogo(false); }}>
+                    <Icon name="trash" size={14} />清除 logo
+                  </button>
+                )}
+              </div>
+              <p className="field__hint">建議 ≤ 64×64 PNG/SVG，≤ 100KB。會以 data URI 存入設定，不需額外檔案空間。</p>
+            </div>
+            <Field label="主題色" value={branding.primary_color} onChange={(e) => setBranding({ ...branding, primary_color: e.target.value })} placeholder="#2563eb" hint="套用到按鈕、連結等 accent；留空則使用預設。" mono />
+            <div className="row" style={{ alignItems: 'center', gap: 'var(--space-3)' }}>
+              <input type="color" value={branding.primary_color || '#2563eb'} onChange={(e) => setBranding({ ...branding, primary_color: e.target.value })} style={{ width: 40, height: 40, padding: 0, border: '1px solid var(--color-border)', background: 'none' }} aria-label="主題色色盤" />
+              <span className="text-muted text-sm">色盤預覽</span>
+            </div>
+            <Field label="登入頁副標題" value={branding.login_subtitle} onChange={(e) => setBranding({ ...branding, login_subtitle: e.target.value })} placeholder="請以管理員帳號登入以管理使用者與設備" />
+          </div>{actions('branding')}</form>
+        </Card>
+
         <Card title="審計日誌輪替" description="超過指定天數的審計日誌會由背景任務自動刪除。">
           <form onSubmit={saveAudit}><Field label="保留天數" type="number" min={1} max={3650} value={days} onChange={(e) => setDays(Number(e.target.value))} hint="範圍 1–3650 天。設得越長，資料庫佔用越大。" required />{actions('audit')}</form>
         </Card>
@@ -333,6 +416,23 @@ export default function Settings() {
           <div className="form-actions"><button type="button" className="btn" onClick={testOidc} disabled={busy === 'oidcTest'}><Icon name="wifi" size={16} />測試 discovery</button>{saved === 'oidcTest' && <span className="badge badge--success"><Icon name="check" size={13} />{savedText}</span>}</div>
         </Card>
 
+        <Card title="SAML（SSO）" description="連接 SAML 2.0 身分供應商（Azure AD / Okta / Keycloak 等）。SP-initiated：Redirect 到 IdP → ACS 回呼。" actions={<StatusBadge tone={saml.saml_enabled ? 'success' : 'warning'}>{saml.saml_enabled ? '已啟用' : '未啟用'}</StatusBadge>}>
+          <form onSubmit={saveSaml}><div className="stack">
+            <CheckField label="啟用 SAML 登入" checked={saml.saml_enabled} onChange={(e) => setSaml({ ...saml, saml_enabled: e.target.checked })} />
+            <Field label="SP Entity ID" value={saml.saml_entity_id} onChange={(e) => setSaml({ ...saml, saml_entity_id: e.target.value })} placeholder="https://admin.example.com" hint="本服務的 entityID，需與 IdP 登記值一致。" mono />
+            <Field label="IdP Metadata URL" value={saml.saml_idp_metadata_url} onChange={(e) => setSaml({ ...saml, saml_idp_metadata_url: e.target.value })} placeholder="https://idp.example.com/metadata" hint="測試按鈕會抓此 URL 解析 entityID 與 SSO URL。" mono />
+            <Field label="IdP SSO URL" value={saml.saml_idp_sso_url} onChange={(e) => setSaml({ ...saml, saml_idp_sso_url: e.target.value })} placeholder="https://idp.example.com/sso" mono />
+            <Field label="ACS URL" value={saml.saml_acs_url} onChange={(e) => setSaml({ ...saml, saml_acs_url: e.target.value })} placeholder="https://admin.example.com/api/saml/acs" hint="留空則預設為 /api/saml/acs（相對路徑）。需與 IdP 登記值一致。" mono />
+            <div className="field">
+              <span className="field__label">IdP 公鑰（PEM）</span>
+              <textarea className="input" rows={4} value={samlCert} onChange={(e) => setSamlCert(e.target.value)} placeholder={saml.has_cert ? '（已設定，貼上新值覆寫；留空不變）' : '-----BEGIN CERTIFICATE-----…-----END CERTIFICATE-----'} spellCheck={false} style={{ fontFamily: 'var(--font-mono, monospace)' }} />
+              <p className="field__hint">用於驗證 SAML Response 簽章；未驗簽或驗簽失敗一律拒絕登入。留空表示不變更。</p>
+            </div>
+            <Field label="登入鈕顯示名稱" value={saml.saml_display_name} onChange={(e) => setSaml({ ...saml, saml_display_name: e.target.value })} placeholder="SAML SSO" />
+          </div>{actions('saml')}</form>
+          <div className="form-actions"><button type="button" className="btn" onClick={testSaml} disabled={busy === 'samlTest'}><Icon name="wifi" size={16} />測試 metadata</button>{saved === 'samlTest' && <span className="badge badge--success"><Icon name="check" size={13} />{savedText}</span>}</div>
+        </Card>
+
         <Card title="LDAP / Active Directory" description="讓使用者以既有的 LDAP/AD 帳號登入；首次成功會自動建立使用者。" actions={<StatusBadge tone={ldap.ldap_enabled ? 'success' : 'warning'}>{ldap.ldap_enabled ? '已啟用' : '未啟用'}</StatusBadge>}>
           <form onSubmit={saveLdap}><div className="stack">
             <CheckField label="啟用 LDAP 登入" checked={ldap.ldap_enabled} onChange={(e) => setLdap({ ...ldap, ldap_enabled: e.target.checked })} />
@@ -401,6 +501,64 @@ export default function Settings() {
           {tokens.length === 0 ? <p className="text-muted text-sm">尚未建立 API Token。</p> : <div className="table-wrap"><table className="table"><caption className="sr-only">API Token 清單</caption><thead><tr><th scope="col">名稱</th><th scope="col">建立時間</th><th scope="col">上次使用</th><th scope="col" className="table__actions">操作</th></tr></thead><tbody>
             {tokens.map((token) => <tr key={token.guid}><td>{token.name}</td><td className="table__time">{new Date(token.created_at).toLocaleString('zh-TW')}</td><td className="table__time">{token.last_used_at ? new Date(token.last_used_at).toLocaleString('zh-TW') : '尚未使用'}</td><td className="table__actions"><button type="button" className="btn btn--sm btn--danger" onClick={() => deleteToken(token)}><Icon name="trash" size={14} />刪除</button></td></tr>)}
           </tbody></table></div>}
+        </Card>
+
+        <Card title="設定備份 / 還原" description="匯出所有「設定層」（settings、管理角色、策略、控制角色、告警規則）為 JSON；還原採冪等 upsert，不刪既有資料，不含使用者/設備/通訊錄等業務資料。">
+          <div className="stack">
+            <div className="form-actions">
+              <button
+                type="button"
+                className="btn"
+                onClick={async () => {
+                  setError('');
+                  try {
+                    const blob = await api.exportSettings();
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = 'rustdesk-settings-backup.json';
+                    a.click();
+                    URL.revokeObjectURL(url);
+                  } catch (err) {
+                    setError(err instanceof Error ? err.message : '匯出設定失敗');
+                  }
+                }}
+              >
+                <Icon name="download" size={16} />下載設定備份
+              </button>
+            </div>
+            <div className="field">
+              <span className="field__label">還原設定</span>
+              <input
+                type="file"
+                accept="application/json"
+                className="input"
+                onChange={async (e) => {
+                  const file = e.target.files?.[0];
+                  if (!file) return;
+                  if (!confirm('還原會以備份內容覆寫現有設定（upsert，不刪除資料）。確定繼續？')) {
+                    e.target.value = '';
+                    return;
+                  }
+                  setError('');
+                  try {
+                    const text = await file.text();
+                    const body = JSON.parse(text);
+                    const resp = await api.importSettings(body);
+                    setSavedText(`已還原：設定 ${resp.imported.settings}、角色 ${resp.imported.admin_roles}、策略 ${resp.imported.strategies}、控制角色 ${resp.imported.control_roles}、告警規則 ${resp.imported.alarm_rules}`);
+                    setSaved('backup');
+                    setTimeout(() => setSaved((cur) => (cur === 'backup' ? null : cur)), 6000);
+                    await load();
+                  } catch (err) {
+                    setError(err instanceof Error ? err.message : '還原失敗，請確認檔案格式');
+                  }
+                  e.target.value = '';
+                }}
+              />
+              <p className="field__hint">選擇先前匯出的備份檔還原；建議先下載當前設定作為保險。</p>
+            </div>
+            {saved === 'backup' && <span className="badge badge--success"><Icon name="check" size={13} />{savedText}</span>}
+          </div>
         </Card>
       </div>
     </>

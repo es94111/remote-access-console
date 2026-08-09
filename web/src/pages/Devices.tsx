@@ -1,9 +1,14 @@
 import { useCallback, useEffect, useState } from 'react';
-import { api, Device, DeviceGroup } from '../api';
+import { api, Device, DeviceGroup, DeviceHistoryEntry } from '../api';
 import Icon from '../components/Icon';
 import { Alert, AsyncSection, EmptyState } from '../components/Feedback';
 import { SelectField } from '../components/Form';
 import { Card, PageHeader, StatusBadge } from '../components/Page';
+import Modal from '../components/Modal';
+
+const KIND_LABEL: Record<string, string> = {
+  conn: '連線', file: '檔案', alarm: '警報', console: '主控台',
+};
 
 export default function Devices() {
   const [devices, setDevices] = useState<Device[]>([]);
@@ -11,6 +16,10 @@ export default function Devices() {
   const [error, setError] = useState('');
   const [actionError, setActionError] = useState('');
   const [loading, setLoading] = useState(true);
+  const [historyDevice, setHistoryDevice] = useState<Device | null>(null);
+  const [history, setHistory] = useState<DeviceHistoryEntry[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState('');
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -35,6 +44,21 @@ export default function Devices() {
       await load();
     } catch (err) {
       setActionError(err instanceof Error ? err.message : fallback);
+    }
+  }
+
+  async function openHistory(d: Device) {
+    setHistoryDevice(d);
+    setHistory([]);
+    setHistoryError('');
+    setHistoryLoading(true);
+    try {
+      const resp = await api.deviceHistory(d.guid, 200, 0);
+      setHistory(resp.logs);
+    } catch (err) {
+      setHistoryError(err instanceof Error ? err.message : '無法取得設備歷史');
+    } finally {
+      setHistoryLoading(false);
     }
   }
 
@@ -135,6 +159,9 @@ export default function Devices() {
                           <Icon name="power" size={14} />
                           {d.status === 0 ? '啟用' : '停用'}
                         </button>
+                        <button type="button" className="btn btn--sm" onClick={() => openHistory(d)}>
+                          <Icon name="logs" size={14} />歷史
+                        </button>
                         <button type="button" className="btn btn--sm btn--danger" onClick={() => remove(d)}>
                           <Icon name="trash" size={14} />刪除
                         </button>
@@ -147,6 +174,48 @@ export default function Devices() {
           </div>
         </AsyncSection>
       </Card>
+
+      {historyDevice && (
+        <Modal
+          title={`${historyDevice.name || historyDevice.guid} 的連線歷史`}
+          description="該設備的審計紀錄時間軸（連線、檔案、警報），依時間倒序。"
+          size="lg"
+          onClose={() => setHistoryDevice(null)}
+        >
+          {historyError && <Alert tone="error">{historyError}</Alert>}
+          {historyLoading ? (
+            <p className="text-muted">載入中…</p>
+          ) : history.length === 0 ? (
+            <p className="text-muted">此設備尚無審計紀錄。</p>
+          ) : (
+            <div className="table-wrap">
+              <table className="table">
+                <caption className="sr-only">設備連線歷史</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">時間</th>
+                    <th scope="col">類型</th>
+                    <th scope="col">動作</th>
+                    <th scope="col">詳情</th>
+                    <th scope="col">備註</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {history.map((log) => (
+                    <tr key={log.id}>
+                      <td className="table__time">{new Date(log.created_at).toLocaleString('zh-TW')}</td>
+                      <td><StatusBadge tone={log.kind === 'alarm' ? 'danger' : log.kind === 'file' ? 'warning' : 'success'}>{KIND_LABEL[log.kind] ?? log.kind}</StatusBadge></td>
+                      <td className="table__truncate" style={{ maxWidth: 140 }}>{log.action}</td>
+                      <td className="table__truncate" style={{ maxWidth: 260 }}>{log.detail || '—'}</td>
+                      <td>{log.note || '—'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </Modal>
+      )}
     </>
   );
 }
