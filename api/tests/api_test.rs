@@ -2333,7 +2333,7 @@ async fn settings_export_import_roundtrip() {
     let backup: Value = serde_json::from_slice(&bytes).unwrap();
     assert!(backup["settings"].is_array());
     assert!(!backup["alarm_rules"].as_array().unwrap().is_empty());
-    assert_eq!(backup["version"], "0.9.0");
+    assert_eq!(backup["version"], "0.9.1");
 
     // 清掉規則（模擬遺失）
     // 透過 API 刪除告警規則
