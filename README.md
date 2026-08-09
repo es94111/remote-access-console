@@ -83,6 +83,50 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 
 用戶端首次連線會要求帳號密碼登入（即管理後台建立的使用者），登入後即可同步通訊錄。
 
+## 用戶端配置方式
+
+對應官方文件 [客戶端配置](https://rustdesk.com/docs/zh-tw/self-host/client-configuration/)，本系統支援以下方式讓用戶端連上自架伺服器：
+
+### 1. 手動配置
+
+在用戶端主畫面點 ID 旁的 `[ ⋮ ]` → 網路，解鎖後填入：
+
+- **ID 伺服器**：hbbs 主機（如 `hbbs.example.com`）。
+- **Key**：hbbs 公鑰（`data/hbbs/id_ed25519.pub` 內容）。
+- **API 伺服器**：`http://<hbbs 主機>:21114`（若 API 不在預設埠，需明確指定）。
+- **Relay**：可留空（自動推導），或填 `hbbr.example.com:21117`。
+
+### 2. 配置字串（剪貼簿匯入 / 命令列 --config）
+
+管理後台「設定 → 自訂用戶端設定」會顯示**配置字串**，兩種用法：
+
+- **剪貼簿匯入**：複製配置字串 → 用戶端「設定 → 網路 → 解鎖 → 匯入伺服器配置」貼上。
+- **命令列**：`rustdesk.exe --config "<配置字串>"`（需管理員權限）。
+
+配置字串格式與官方用戶端 `ServerConfig.encode()` 一致（反轉的 base64url JSON，含
+`host`/`relay`/`api`/`key`），官方用戶端可直接解析。字串中的 `key` 來自「hbbs 公開金鑰」
+設定（或環境變數 `HBBS_PUBLIC_KEY`）；未設定時 `key` 為空，用戶端連線時仍需手動填 Key。
+
+### 3. config.json 放置
+
+「設定 → 自訂用戶端設定」可下載 `config.json`，放到用戶端設定目錄
+（Windows：`%APPDATA%\RustDesk\config`；Linux：`~/.config/rustdesk/config`）即可套用。
+檔案使用官方用戶端讀取的鍵：`custom-rendezvous-server`、`relay-server`、`api-server`、
+`key`、`no-pin`、`custom-app-name`（品牌名）。
+
+### 4. 自動配置（部署）
+
+- **部署 Token**：管理後台「使用者 → 邀請」可建立部署 Token，用戶端以
+  `rustdesk --deploy <token>` 註冊並自動套用「部署預設」（通訊錄名稱、標籤、別名、密碼、備註）。
+- **命令列**：可在部署腳本中直接呼叫 `rustdesk.exe --config "<配置字串>"` 預先寫入伺服器設定。
+
+### 5. 自定義客戶端生成器（Pro-only，本系統不提供）
+
+官方 Pro 的「自定義客戶端生成器」可打包含品牌名稱、Logo、圖示與簽章的安裝檔（Windows X64、
+Mac Arm64/X64、Linux、Android Arm64）。此功能需要官方建置管線與簽章私鑰，**OSS 架構無法實作**；
+本系統以「配置字串 + config.json + 自訂品牌（`custom-app-name`）」作為對等做法，用戶端套用後
+即連到你的伺服器並顯示自訂名稱。
+
 ## 本機開發
 
 ### API 伺服器 (Rust)
@@ -138,6 +182,7 @@ npm run build # 產出 dist/
 | `LDAP_DISPLAY_NAME_ATTR` | cn | LDAP 顯示名稱屬性（後台未設定時作為 fallback） |
 | `RELAY_HOST` | - | 中繼主機（給 hbbs 用） |
 | `RELAY_SERVERS` | - | 中繼伺服器清單（JSON 陣列，後台未設定時作為 fallback） |
+| `HBBS_PUBLIC_KEY` | - | hbbs 公開金鑰（`data/hbbs/id_ed25519.pub` 內容，後台未設定時作為 fallback；寫入 config.json 與配置字串） |
 | `MAXMIND_LICENSE_KEY` | - | MaxMind 免費 license key；未設則用 DB-IP 免費庫（地理位置 relay 用） |
 | `GEOIP_DB_PATH` | /data/geoip/GeoLite2-Country.mmdb | GeoIP mmdb 路徑（容器內） |
 | `GEOIP_SOURCE` | auto | GeoIP 來源：auto / maxmind / dbip |

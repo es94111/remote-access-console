@@ -3,6 +3,7 @@ pub mod admin_alarm_rules;
 pub mod admin_apitokens;
 pub mod admin_audits;
 pub mod admin_branding;
+pub mod admin_client_config;
 pub mod admin_control_roles;
 pub mod admin_dashboard;
 pub mod admin_devices;
@@ -456,6 +457,15 @@ pub fn build_router(state: AppState) -> axum::Router {
         .route(
             "/api/admin/settings/relay",
             get(admin_relay::get_relay_config).post(admin_relay::set_relay_config),
+        )
+        // 用戶端配置字串與 hbbs 公開金鑰
+        .route(
+            "/api/admin/settings/client-config",
+            get(admin_client_config::get_client_config),
+        )
+        .route(
+            "/api/admin/settings/hbbs-key",
+            post(admin_client_config::set_hbbs_key),
         )
         // GeoIP 庫狀態與手動更新（地理位置中繼自動選擇用）
         .route(

@@ -17,6 +17,8 @@ pub struct Config {
     pub cors_origin: String,
     /// ID 伺服器主機（供用戶端設定下載與後台顯示）
     pub relay_host: String,
+    /// hbbs 公開金鑰（`data/hbbs/id_ed25519.pub` 內容，選填；寫入 config.json 與配置字串）
+    pub hbbs_public_key: String,
     /// GeoIP mmdb 檔路徑（容器內，預設 /data/geoip/GeoLite2-Country.mmdb）
     pub geoip_db_path: String,
     /// MaxMind license key（選填；未設則用 DB-IP 免費庫）
@@ -52,6 +54,7 @@ impl Config {
             admin_pass,
             cors_origin: env::var("CORS_ORIGIN").unwrap_or_else(|_| "*".into()),
             relay_host: env::var("RELAY_HOST").unwrap_or_default(),
+            hbbs_public_key: env::var("HBBS_PUBLIC_KEY").unwrap_or_default(),
             geoip_db_path: env::var("GEOIP_DB_PATH")
                 .unwrap_or_else(|_| "/data/geoip/GeoLite2-Country.mmdb".into()),
             maxmind_license_key: env::var("MAXMIND_LICENSE_KEY").unwrap_or_default(),

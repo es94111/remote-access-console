@@ -952,25 +952,40 @@ pub async fn audit_console(
     Ok(StatusCode::OK)
 }
 
-/// 產生用戶端設定（config.json 內容）。
-/// 提供給後台「自訂用戶端」一鍵下載，替代手動填寫 ID 伺服器 / Relay / Key。
-/// 管理員需要 settings:view 權限。
+/// 讀取 hbbs 公開金鑰：環境變數 `HBBS_PUBLIC_KEY` 優先，其次 settings 表 `hbbs_public_key`
+/// （後台「設定」頁可寫入）。供 config.json 與配置字串使用。
+pub(crate) async fn hbbs_public_key(state: &AppState) -> String {
+    let env = state.cfg.hbbs_public_key.trim().to_string();
+    if !env.is_empty() {
+        return env;
+    }
+    super::admin_settings::get_setting(&state.pool, "hbbs_public_key")
+        .await
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
+/// 共用：產生用戶端設定（config.json 內容）與挑選出的中繼 host。
 ///
 /// 支援地理位置自動選擇（OSS 相容）：
-/// - `?device=<guid>`：依設備群組綁定的區域、或設備公網 IP 的 GeoIP 國碼挑中繼。
-/// - `?ip=<ip>`：直接以該 IP 做 GeoIP 選擇（不查設備）。
+/// - `device` 非空：依設備群組綁定的區域、或設備公網 IP 的 GeoIP 國碼挑中繼。
+/// - `ip` 非空：直接以該 IP 做 GeoIP 選擇（不查設備）。
 /// - 都不帶：沿用既有行為（第一台中繼或 RELAY_HOST 環境變數），供管理員下載通用設定。
-pub async fn client_config(
-    State(state): State<AppState>,
-    user: super::ConsoleUser,
-    Query(query): Query<ClientConfigQuery>,
-) -> Result<axum::response::Response, ApiError> {
-    let _ = super::require_perm(&state.pool, user.0.sub, user.0.is_admin, "settings:view").await?;
+///
+/// 回傳 (config.json Value, relay_host)。config.json 使用官方用戶端讀取的鍵：
+/// `custom-rendezvous-server`、`relay-server`、`api-server`、`key`、`no-pin`、`custom-app-name`
+/// （來源：hbb_common/src/config.rs `OPTION_API_SERVER` 等）。
+pub(crate) async fn build_client_config(
+    state: &AppState,
+    device: &str,
+    ip: &str,
+) -> Result<(Value, String), ApiError> {
     // 挑選中繼：依設備 → 依 IP → fallback 第一台 / RELAY_HOST
-    let picked = if !query.device.trim().is_empty() {
-        super::admin_relay::pick_relay_for_device(&state, query.device.trim()).await
-    } else if !query.ip.trim().is_empty() {
-        super::admin_relay::pick_relay_for_ip(&state, query.ip.trim()).await
+    let picked = if !device.trim().is_empty() {
+        super::admin_relay::pick_relay_for_device(state, device.trim()).await
+    } else if !ip.trim().is_empty() {
+        super::admin_relay::pick_relay_for_ip(state, ip.trim()).await
     } else {
         super::admin_relay::load_relay_servers(&state.pool)
             .await
@@ -988,18 +1003,31 @@ pub async fn client_config(
     }
     // 自訂品牌名稱：非空時寫入 config，讓用戶端顯示自訂名稱。
     let branding_name = super::admin_branding::app_name(&state.pool).await;
+    let key = hbbs_public_key(state).await;
     // RustDesk 用戶端設定格式（對應官方 custom client generator 的 config）
     let mut config = json!({
-        "host": relay_host,
-        "key": "", // 由管理員自行填寫 hbbs 公鑰，或留空
-        "api": format!("http://{}:21114", relay_host),
         "custom-rendezvous-server": relay_host,
         "relay-server": relay_host,
+        "api-server": format!("http://{}:21114", relay_host),
+        "key": key,
         "no-pin": false,
     });
     if !branding_name.trim().is_empty() && branding_name != "RustDesk Server" {
         config["custom-app-name"] = json!(branding_name);
     }
+    Ok((config, relay_host))
+}
+
+/// 產生用戶端設定（config.json 內容）。
+/// 提供給後台「自訂用戶端」一鍵下載，替代手動填寫 ID 伺服器 / Relay / Key。
+/// 管理員需要 settings:view 權限。
+pub async fn client_config(
+    State(state): State<AppState>,
+    user: super::ConsoleUser,
+    Query(query): Query<ClientConfigQuery>,
+) -> Result<axum::response::Response, ApiError> {
+    let _ = super::require_perm(&state.pool, user.0.sub, user.0.is_admin, "settings:view").await?;
+    let (config, _relay_host) = build_client_config(&state, &query.device, &query.ip).await?;
     let body = config.to_string();
     use axum::response::IntoResponse;
     Ok((
