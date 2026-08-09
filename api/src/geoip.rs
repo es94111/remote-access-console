@@ -8,6 +8,7 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use chrono::Datelike;
 use maxminddb::Reader;
 use tokio::sync::RwLock;
 
@@ -170,13 +171,42 @@ async fn download_maxmind(db_path: &Path, license_key: &str) -> anyhow::Result<(
 async fn download_dbip(db_path: &Path) -> anyhow::Result<()> {
     ensure_parent(db_path)?;
     // DB-IP lite 國家級 mmdb，每月更新、CC-BY 4.0 授權、免註冊。
-    let url = "https://download.db-ip.com/free/dbip-country-lite.mmdb.gz";
-    let bytes = http_get_bytes(url, "DB-IP lite").await?;
-    let mut gz = flate2::read::GzDecoder::new(std::io::Cursor::new(bytes));
-    let mut mmdb_bytes = Vec::new();
-    std::io::Read::read_to_end(&mut gz, &mut mmdb_bytes)?;
-    write_atomic(db_path, &mmdb_bytes)?;
-    Ok(())
+    //
+    // 注意：DB-IP 改版免費庫下載網址，改為含年月檔名
+    // （dbip-country-lite-YYYY-MM.mmdb.gz），舊的無日期網址已回 404。
+    // 這裡依序嘗試：當月 → 上月 → 舊無日期網址，任一成功即用。
+    let now = chrono::Utc::now();
+    let mut candidates = Vec::new();
+    for offset in 0..2u32 {
+        let ym = now
+            .checked_sub_months(chrono::Months::new(offset))
+            .expect("年月計算應在範圍內");
+        candidates.push(format!(
+            "https://download.db-ip.com/free/dbip-country-lite-{:04}-{:02}.mmdb.gz",
+            ym.year(),
+            ym.month()
+        ));
+    }
+    candidates.push("https://download.db-ip.com/free/dbip-country-lite.mmdb.gz".to_string());
+
+    let mut last_err: Option<anyhow::Error> = None;
+    for url in &candidates {
+        match http_get_bytes(url, "DB-IP lite").await {
+            Ok(bytes) => {
+                let mut gz = flate2::read::GzDecoder::new(std::io::Cursor::new(bytes));
+                let mut mmdb_bytes = Vec::new();
+                std::io::Read::read_to_end(&mut gz, &mut mmdb_bytes)?;
+                write_atomic(db_path, &mmdb_bytes)?;
+                tracing::info!("DB-IP lite 下載成功：{url}");
+                return Ok(());
+            }
+            Err(e) => {
+                tracing::warn!("DB-IP lite 下載失敗（{url}）：{e}");
+                last_err = Some(e);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("DB-IP lite 所有候選網址皆下載失敗")))
 }
 
 async fn http_get_bytes(url: &str, label: &str) -> anyhow::Result<Vec<u8>> {
