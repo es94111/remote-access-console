@@ -1,6 +1,22 @@
 {
-  "currentVersion": "0.9.1",
+  "currentVersion": "0.9.2",
   "releases": [
+    {
+      "version": "0.9.2",
+      "date": "2026-08-09",
+      "title": "修補 SAML 登入冒用與審計日誌肥大漏洞",
+      "type": "fixed",
+      "changes": [
+        {
+          "tag": "fixed",
+          "text": "修補 SAML 單一登入的簽章包裝漏洞，防止攻擊者在合法登入資訊前插入偽造身分資料，冒用他人身分登入。"
+        },
+        {
+          "tag": "fixed",
+          "text": "審計日誌的事件內容與備註新增長度上限，防止惡意上傳超大內容拖垮資料庫。"
+        }
+      ]
+    },
     {
       "version": "0.9.1",
       "date": "2026-08-09",
