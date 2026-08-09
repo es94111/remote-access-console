@@ -1251,12 +1251,18 @@ async fn insert_audit(state: &AppState, kind: &str, body: &Value) -> Result<(), 
             _ => "client_upload".to_owned(),
         });
     let action: String = action.chars().take(64).collect();
-    let detail = body.to_string();
+    // 安全：detail/note 為未認證上傳的可控內容，限制長度避免攻擊者
+    // 以超大事件灌爆資料庫（disk DoS）。非ce 去重僅在提供 nonce 時生效。
+    const DETAIL_MAX: usize = 4000;
+    let detail: String = body.to_string().chars().take(DETAIL_MAX).collect();
+    let note = body
+        .get("note")
+        .and_then(Value::as_str)
+        .map(|s| s.chars().take(500).collect::<String>());
     let nonce = body
         .get("nonce")
         .and_then(Value::as_str)
         .filter(|nonce| !nonce.is_empty());
-    let note = body.get("note").and_then(Value::as_str);
     sqlx::query(
         "INSERT INTO audit_logs (user_id, device_id, kind, action, detail, nonce, note)
          VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -1787,14 +1793,21 @@ pub async fn saml_acs(
 
     // 驗簽：用 IdP cert 驗證 Response/Assertion 的 XMLDSig 簽章。
     // 安全關鍵：未驗簽的 SAML Response 可偽造登入任一帳號。
-    if let Err(e) = verify_saml_signature(&xml, &saml.cert) {
-        return Err(ApiError::bad_request(format!(
-            "SAML 簽章驗證失敗，拒絕登入: {e}"
-        )));
-    }
+    // 回傳被 digest 驗證的 Assertion 元素 ID，供後續解析只信任該元素。
+    let verified_id = match verify_saml_signature(&xml, &saml.cert) {
+        Ok(id) => id,
+        Err(e) => {
+            return Err(ApiError::bad_request(format!(
+                "SAML 簽章驗證失敗，拒絕登入: {e}"
+            )))
+        }
+    };
 
-    // 解析 NameID 與 email attribute
-    let (nameid, email) = parse_saml_assertion(&xml);
+    // 解析 NameID 與 email attribute。
+    // 安全關鍵：只從「被 digest 驗證的 Assertion」取值，避免 signature wrapping
+    // 攻擊——攻擊者可在合法已簽章 Assertion 前後插入未簽章的偽造 Assertion，
+    // 若解析整份文件會取到偽造內容而冒用他人身分。
+    let (nameid, email) = parse_saml_assertion(&xml, &verified_id);
     let email = email.trim().to_string();
     let nameid = nameid.trim().to_string();
     if email.is_empty() && nameid.is_empty() {
@@ -1892,7 +1905,9 @@ async fn create_saml_user(state: &AppState, name: &str, email: &str) -> Result<U
 }
 
 /// 從 SAML Response XML 解析 NameID 與 email attribute（簡易事件掃描）。
-fn parse_saml_assertion(xml: &str) -> (String, String) {
+/// `only_element_id`：只解析該 ID 元素內的 NameID/email（即被 digest 驗證的
+/// Assertion），忽略文件其他位置的內容，防 signature wrapping 冒用。
+fn parse_saml_assertion(xml: &str, only_element_id: &str) -> (String, String) {
     use quick_xml::events::Event;
     use quick_xml::Reader;
     let mut reader = Reader::from_str(xml);
@@ -1902,6 +1917,10 @@ fn parse_saml_assertion(xml: &str) -> (String, String) {
     let mut email = String::new();
     let mut in_nameid = false;
     let mut in_attr_email = false;
+    // 目標元素深度追蹤：進入 only_element_id 元素後才開始收集，離開即停止。
+    let mut depth: usize = 0;
+    let mut in_target = false;
+    let mut target_depth: usize = 0;
     loop {
         match reader.read_event_into(&mut buf) {
             Err(_) => break,
@@ -1909,6 +1928,14 @@ fn parse_saml_assertion(xml: &str) -> (String, String) {
             Ok(Event::Start(e)) => {
                 let name = e.name();
                 let name_bytes = name.as_ref();
+                if !in_target && element_has_id(&e, only_element_id) {
+                    in_target = true;
+                    target_depth = depth;
+                }
+                depth += 1;
+                if !in_target {
+                    continue;
+                }
                 if name_bytes.ends_with(b"NameID") {
                     in_nameid = true;
                 } else if name_bytes.ends_with(b"Attribute") {
@@ -1926,6 +1953,13 @@ fn parse_saml_assertion(xml: &str) -> (String, String) {
             Ok(Event::End(e)) => {
                 let name = e.name();
                 let name_bytes = name.as_ref();
+                if in_target && depth == target_depth {
+                    in_target = false;
+                }
+                depth = depth.saturating_sub(1);
+                if !in_target {
+                    continue;
+                }
                 if name_bytes.ends_with(b"NameID") {
                     in_nameid = false;
                 } else if name_bytes.ends_with(b"Attribute") {
@@ -1938,19 +1972,19 @@ fn parse_saml_assertion(xml: &str) -> (String, String) {
             // 兩者都要累加，才能還原含實體的值（如 AT&amp;T → AT&T）。
             Ok(Event::Text(t)) => {
                 let text = t.decode().unwrap_or_default().into_owned();
-                if in_nameid {
+                if in_target && in_nameid {
                     nameid.push_str(&text);
                 }
-                if in_attr_email {
+                if in_target && in_attr_email {
                     email.push_str(&text);
                 }
             }
             Ok(Event::GeneralRef(r)) => {
                 let resolved = resolve_general_ref(&r);
-                if in_nameid {
+                if in_target && in_nameid {
                     nameid.push_str(&resolved);
                 }
-                if in_attr_email {
+                if in_target && in_attr_email {
                     email.push_str(&resolved);
                 }
             }
@@ -1959,6 +1993,15 @@ fn parse_saml_assertion(xml: &str) -> (String, String) {
         buf.clear();
     }
     (nameid, email)
+}
+
+/// 檢查元素是否帶有指定的 ID 屬性（ID/Id/id 任一）。
+fn element_has_id(e: &quick_xml::events::BytesStart, id: &str) -> bool {
+    e.attributes().flatten().any(|attr| {
+        let key = attr.key.as_ref();
+        (key.ends_with(b"ID") || key.ends_with(b"Id") || key.ends_with(b"id"))
+            && attr.value.as_ref() == id.as_bytes()
+    })
 }
 
 /// 解析 quick-xml 0.41 的實體參照事件：字元參照（&#xNN; / &#NN;）或預定義實體（amp/lt/gt/quot/apos）。
@@ -1981,7 +2024,9 @@ fn resolve_general_ref(r: &quick_xml::events::BytesRef) -> String {
 /// 取 `<ds:SignatureValue>` 與 `<ds:SignedInfo>` 內容，做最小正規化後驗簽。
 /// 注意：完整 XMLDSig 需精確 C14N；此實作為務簡版，多數 IdP 的簽章可通過，
 /// 但部署時務必以真實 IdP 實測。若驗簽失敗一律拒絕登入（fail-closed）。
-fn verify_saml_signature(xml: &str, cert_pem: &str) -> anyhow::Result<()> {
+/// 成功時回傳被 digest 驗證的 Assertion 元素 ID（Reference URI 去掉 `#`），
+/// 供呼叫端只從該元素解析 NameID/email，防 signature wrapping。
+fn verify_saml_signature(xml: &str, cert_pem: &str) -> anyhow::Result<String> {
     if cert_pem.trim().is_empty() {
         anyhow::bail!("未設定 IdP 公鑰");
     }
@@ -2012,14 +2057,15 @@ fn verify_saml_signature(xml: &str, cert_pem: &str) -> anyhow::Result<()> {
     // 安全關鍵：驗證 SignedInfo 中 Reference 的 digest，確保被參照的 Assertion
     // 內容未被竄改。若只驗簽章而不驗 digest，攻擊者可用自己帳號的有效 Response
     // 修改 NameID/email 偽裝成其他使用者登入（SAML 內容竄改 / signature wrapping）。
-    verify_saml_digest(xml, &signed_info)?;
-    Ok(())
+    let verified_id = verify_saml_digest(xml, &signed_info)?;
+    Ok(verified_id)
 }
 
 /// 驗證 SignedInfo 中 `<ds:Reference>` 的 digest：取出被參照元素，依 Signature 的
 /// CanonicalizationMethod（含 Exclusive C14N 的 InclusiveNamespaces PrefixList）
 /// 正規化後計算 SHA-256，與 `<ds:DigestValue>` 比對。不符即拒絕（fail-closed）。
-fn verify_saml_digest(xml: &str, signed_info: &str) -> anyhow::Result<()> {
+/// 成功時回傳被參照元素的 ID（Reference URI 去掉 `#`）。
+fn verify_saml_digest(xml: &str, signed_info: &str) -> anyhow::Result<String> {
     use base64::Engine;
     // 1. 從 SignedInfo 取出 Reference URI 與 DigestValue
     let ref_uri = extract_attr_from_tag(signed_info, "Reference", "URI")
@@ -2056,7 +2102,7 @@ fn verify_saml_digest(xml: &str, signed_info: &str) -> anyhow::Result<()> {
     if digest.as_slice() != expected.as_slice() {
         anyhow::bail!("SAML Assertion digest 驗證失敗，內容可能被竄改");
     }
-    Ok(())
+    Ok(id.to_string())
 }
 
 /// 依 ID 屬性（ID/Id/id）在文件中找元素。
@@ -2309,5 +2355,41 @@ mod saml_tests {
         xml = xml.replace("URI=\"#a1b2c3\"", "URI=\"#does-not-exist\"");
         let signed_info = extract_tag_block(&xml, "SignedInfo").expect("SignedInfo");
         assert!(verify_saml_digest(&xml, &signed_info).is_err());
+    }
+
+    #[test]
+    fn saml_parse_only_reads_verified_assertion() {
+        // 合法 Response（digest 指向 #a1b2c3，email=alice@example.com）
+        let xml = response_with_digest("alice@example.com");
+        let signed_info = extract_tag_block(&xml, "SignedInfo").expect("SignedInfo");
+        let verified_id = verify_saml_digest(&xml, &signed_info).expect("digest 應通過");
+        assert_eq!(verified_id, "a1b2c3");
+
+        // 正常情況：只解析被驗證的 Assertion
+        let (nameid, email) = parse_saml_assertion(&xml, &verified_id);
+        assert_eq!(nameid, "user");
+        assert_eq!(email, "alice@example.com");
+
+        // 攻擊情境：在合法 Assertion 前插入未簽章的偽造 Assertion（含 victim email）
+        let fake = r##"<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="FAKE" IssueInstant="2026-01-01T00:00:00Z" Version="2.0">
+  <saml:Subject><saml:NameID>victim</saml:NameID></saml:Subject>
+  <saml:AttributeStatement>
+    <saml:Attribute Name="email"><saml:AttributeValue>victim@example.com</saml:AttributeValue></saml:Attribute>
+  </saml:AttributeStatement>
+</saml:Assertion>
+"##;
+        // 在 <samlp:Response ...> 開頭標籤後插入偽造 Assertion
+        let resp_tag = xml.find("<samlp:Response").expect("Response 開頭標籤");
+        let resp_open_end = xml[resp_tag..].find('>').expect("Response 開頭標籤結束") + resp_tag;
+        let mut wrapped = xml.clone();
+        wrapped.insert_str(resp_open_end + 1, fake);
+        // 驗證：digest 仍指向合法 Assertion（#a1b2c3），簽章驗證不受偽造元素影響
+        let signed_info_w = extract_tag_block(&wrapped, "SignedInfo").expect("SignedInfo");
+        let verified_id_w = verify_saml_digest(&wrapped, &signed_info_w).expect("digest 應通過");
+        assert_eq!(verified_id_w, "a1b2c3");
+        // 關鍵：解析只取被驗證的 Assertion，偽造的 victim email 必須被忽略
+        let (nameid_w, email_w) = parse_saml_assertion(&wrapped, &verified_id_w);
+        assert_eq!(nameid_w, "user", "不得取到偽造 Assertion 的 NameID");
+        assert_eq!(email_w, "alice@example.com", "不得取到偽造 Assertion 的 email");
     }
 }
