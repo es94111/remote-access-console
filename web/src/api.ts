@@ -553,6 +553,14 @@ export const api = {
     return res.blob();
   },
 
+  // 用戶端配置字串（剪貼簿匯入 / --config）與 hbbs 公鑰
+  getClientConfig() {
+    return request<ClientConfigPayload>('/admin/settings/client-config');
+  },
+  setHbbsKey(hbbs_key: string) {
+    return request<{ hbbs_key: string }>('/admin/settings/hbbs-key', { method: 'POST', body: JSON.stringify({ hbbs_key }) });
+  },
+
   // 自訂品牌（白標）— 公開端點（無需登入）
   getBranding() {
     return request<BrandingPublic>('/branding');
@@ -686,6 +694,16 @@ export interface RelayGeoipStatus {
   db_age_days: number | null;
   db_path: string;
   has_maxmind_key: boolean;
+}
+
+// 用戶端配置字串（剪貼簿匯入 / --config）
+export interface ClientConfigPayload {
+  relay_host: string;
+  api_server: string;
+  hbbs_key: string;
+  config_string: string;
+  config_plain: string;
+  config_json: Record<string, unknown>;
 }
 
 export interface OidcConfig {

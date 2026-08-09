@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
-  api, ApiToken, DeploymentPreset, EmailLog, LdapConfig, LoginPolicy, OidcConfig, OtherSwitches, RelayGeoipStatus, RelayServer, SamlConfig, SmtpConfig,
+  api, ApiToken, ClientConfigPayload, DeploymentPreset, EmailLog, LdapConfig, LoginPolicy, OidcConfig, OtherSwitches, RelayGeoipStatus, RelayServer, SamlConfig, SmtpConfig,
 } from '../api';
 import Icon from '../components/Icon';
 import { Alert, ErrorState } from '../components/Feedback';
@@ -9,7 +9,8 @@ import { Card, PageHeader, StatusBadge } from '../components/Page';
 
 type SectionKey =
   | 'audit' | 'tfa' | 'policy' | 'smtp' | 'smtpTest' | 'emails' | 'relay' | 'relayGeoip' | 'oidc' | 'oidcTest'
-  | 'saml' | 'samlTest' | 'branding' | 'backup' | 'ldap' | 'ldapTest' | 'other' | 'preset' | 'apiToken';
+  | 'saml' | 'samlTest' | 'branding' | 'backup' | 'ldap' | 'ldapTest' | 'other' | 'preset' | 'apiToken'
+  | 'hbbsKey' | 'clientConfig';
 
 const EMPTY_OTHER: OtherSwitches = {
   only_admin_can_view_logs: false,
@@ -59,6 +60,10 @@ export default function Settings() {
   const [tokenName, setTokenName] = useState('');
   const [newToken, setNewToken] = useState('');
   const [copied, setCopied] = useState(false);
+  // 用戶端配置字串與 hbbs 公鑰
+  const [hbbsKey, setHbbsKey] = useState('');
+  const [clientConfig, setClientConfig] = useState<ClientConfigPayload | null>(null);
+  const [configCopied, setConfigCopied] = useState(false);
   const [loadError, setLoadError] = useState('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -70,7 +75,7 @@ export default function Settings() {
     setLoading(true);
     setLoadError('');
     try {
-      const [ret, tf, pol, sm, oi, sa, br, ld, ot, pr, tk, el, rl, rg] = await Promise.all([
+      const [ret, tf, pol, sm, oi, sa, br, ld, ot, pr, tk, el, rl, rg, cc] = await Promise.all([
         api.getAuditRetention(), api.getTfaEnforced(), api.getLoginPolicy(), api.getSmtpConfig(),
         api.getOidcConfig(), api.getSamlConfig().catch(() => ({
           saml_enabled: false, saml_entity_id: '', saml_idp_metadata_url: '', saml_idp_sso_url: '', saml_acs_url: '', saml_display_name: 'SAML SSO', has_cert: false,
@@ -79,6 +84,7 @@ export default function Settings() {
         api.getDeploymentPreset(), api.listApiTokens(), api.listEmailLogs().catch(() => ({ logs: [] })),
         api.getRelayConfig().catch(() => ({ servers: [], hbbs_command: '' })),
         api.getRelayGeoipStatus().catch(() => null),
+        api.getClientConfig().catch(() => null),
       ]);
       setDays(ret.audit_retention_days);
       setTfaEnforced(tf.tfa_enforced);
@@ -95,6 +101,10 @@ export default function Settings() {
       setRelayServers(rl.servers);
       setRelayHbbsCommand(rl.hbbs_command);
       setRelayGeoip(rg);
+      if (cc) {
+        setClientConfig(cc);
+        setHbbsKey(cc.hbbs_key || '');
+      }
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : '無法讀取伺服器設定');
     } finally {
@@ -214,6 +224,19 @@ export default function Settings() {
   const savePreset = submitter('preset', async () => {
     setPreset(await api.setDeploymentPreset(preset));
     return '部署預設已更新';
+  });
+  const saveHbbsKey = submitter('hbbsKey', async () => {
+    const resp = await api.setHbbsKey(hbbsKey);
+    setHbbsKey(resp.hbbs_key);
+    const cc = await api.getClientConfig();
+    setClientConfig(cc);
+    return 'hbbs 公開金鑰已更新';
+  });
+  const refreshClientConfig = submitter('clientConfig', async () => {
+    const cc = await api.getClientConfig();
+    setClientConfig(cc);
+    setHbbsKey(cc.hbbs_key || '');
+    return '配置字串已重新產生';
   });
   const createToken = submitter('apiToken', async () => {
     if (!tokenName.trim()) throw new Error('請輸入 Token 名稱');
@@ -464,31 +487,84 @@ export default function Settings() {
           </div>{actions('preset')}</form>
         </Card>
 
-        <Card title="自訂用戶端設定" description="一鍵下載 config.json，套用到 RustDesk 用戶端即可連線，不必手動填寫 ID 伺服器 / Relay。">
-          <p className="text-muted text-sm" style={{ marginBottom: 'var(--space-3)' }}>
-            下載後將檔案放到用戶端設定目錄（Windows：<code>%APPDATA%\RustDesk\config</code>；Linux：<code>~/.config/rustdesk/config</code>），或使用「設定 → 網路」手動填入。需先在環境變數設定 <code>RELAY_HOST</code>。
-          </p>
-          <div className="form-actions">
-            <button
-              type="button"
-              className="btn"
-              onClick={async () => {
-                setError('');
-                try {
-                  const blob = await api.downloadClientConfig();
-                  const url = URL.createObjectURL(blob);
-                  const a = document.createElement('a');
-                  a.href = url;
-                  a.download = 'config.json';
-                  a.click();
-                  URL.revokeObjectURL(url);
-                } catch (err) {
-                  setError(err instanceof Error ? err.message : '下載用戶端設定失敗');
-                }
-              }}
-            >
-              <Icon name="download" size={16} />下載 config.json
-            </button>
+        <Card title="自訂用戶端設定" description="產生 config.json 或配置字串，套用到 RustDesk 用戶端即可連線，不必手動填寫 ID 伺服器 / Relay / Key。">
+          <div className="stack">
+            <form onSubmit={saveHbbsKey} className="field">
+              <span className="field__label">hbbs 公開金鑰</span>
+              <textarea
+                className="input"
+                rows={2}
+                value={hbbsKey}
+                onChange={(e) => setHbbsKey(e.target.value)}
+                placeholder="貼上 data/hbbs/id_ed25519.pub 的內容（如 hbbs.example.com:1234567890abcdef...）"
+                spellCheck={false}
+                style={{ fontFamily: 'var(--font-mono, monospace)' }}
+              />
+              <p className="field__hint">
+                填入 hbbs 首次啟動產生的公鑰（<code>data/hbbs/id_ed25519.pub</code> 內容），會寫入 config.json 與配置字串，用戶端套用後即可加密連線。也可用環境變數 <code>HBBS_PUBLIC_KEY</code> 設定（優先）。
+              </p>
+              <div className="form-actions">
+                <SubmitButton loading={busy === 'hbbsKey'} loadingText="儲存中…">儲存金鑰</SubmitButton>
+                {saved === 'hbbsKey' && <span className="badge badge--success"><Icon name="check" size={13} />{savedText}</span>}
+              </div>
+            </form>
+
+            {clientConfig ? (
+              <>
+                <div className="field">
+                  <span className="field__label">配置字串（剪貼簿匯入 / --config）</span>
+                  <div className="secret-block" style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>{clientConfig.config_string}</div>
+                  <p className="field__hint">
+                    將此字串複製後，在用戶端「設定 → 網路 → 匯入伺服器配置」貼上；或於命令列執行 <code>rustdesk.exe --config &quot;&lt;配置字串&gt;&quot;</code>。
+                  </p>
+                  <div className="form-actions">
+                    <button type="button" className="btn" onClick={async () => { setError(''); try { await navigator.clipboard.writeText(clientConfig.config_string); setConfigCopied(true); setTimeout(() => setConfigCopied(false), 2000); } catch { setError('複製失敗，請手動選取文字複製'); } }}>
+                      <Icon name="copy" size={16} />{configCopied ? '已複製' : '複製配置字串'}
+                    </button>
+                    <button type="button" className="btn" onClick={refreshClientConfig} disabled={busy === 'clientConfig'}><Icon name="refresh" size={16} />重新產生</button>
+                    {saved === 'clientConfig' && <span className="badge badge--success"><Icon name="check" size={13} />{savedText}</span>}
+                  </div>
+                </div>
+
+                <div className="field">
+                  <span className="field__label">config.json（放置於用戶端設定目錄）</span>
+                  <p className="text-muted text-sm">
+                    下載後將檔案放到用戶端設定目錄（Windows：<code>%APPDATA%\RustDesk\config</code>；Linux：<code>~/.config/rustdesk/config</code>），或使用「設定 → 網路」手動填入。目前指向中繼 <code>{clientConfig.relay_host}</code>、API <code>{clientConfig.api_server}</code>。
+                  </p>
+                  <div className="form-actions">
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={async () => {
+                        setError('');
+                        try {
+                          const blob = await api.downloadClientConfig();
+                          const url = URL.createObjectURL(blob);
+                          const a = document.createElement('a');
+                          a.href = url;
+                          a.download = 'config.json';
+                          a.click();
+                          URL.revokeObjectURL(url);
+                        } catch (err) {
+                          setError(err instanceof Error ? err.message : '下載用戶端設定失敗');
+                        }
+                      }}
+                    >
+                      <Icon name="download" size={16} />下載 config.json
+                    </button>
+                  </div>
+                </div>
+
+                <div className="field" style={{ borderTop: '1px solid var(--color-border)', paddingTop: 'var(--space-3)' }}>
+                  <span className="field__label">手動配置</span>
+                  <p className="text-muted text-sm">
+                    在用戶端主畫面點 ID 旁的 <code>[ ⋮ ]</code> → 網路，解鎖後填入：<strong>ID 伺服器</strong> = <code>{clientConfig.relay_host}</code>（hbbs 主機）、<strong>Key</strong> = hbbs 公鑰（上方）、<strong>API 伺服器</strong> = <code>{clientConfig.api_server}</code>、<strong>Relay</strong> 可留空（自動推導）。
+                  </p>
+                </div>
+              </>
+            ) : (
+              <Alert tone="warning">無法讀取用戶端配置：尚未設定中繼伺服器（「中繼伺服器」卡片），或 API 尚未就緒。設定中繼伺服器後即可產生 config.json 與配置字串。</Alert>
+            )}
           </div>
         </Card>
 

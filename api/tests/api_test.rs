@@ -23,6 +23,7 @@ async fn test_app() -> axum::Router {
         admin_pass: "adminpass".into(),
         cors_origin: "*".into(),
         relay_host: "".into(),
+        hbbs_public_key: "".into(),
         geoip_db_path: "/tmp/test-geolite.mmdb".into(),
         maxmind_license_key: "".into(),
         geoip_source: "auto".into(),
@@ -2124,6 +2125,123 @@ async fn branding_config_json_custom_app_name() {
     assert_eq!(cfg["relay-server"], "relay.example.com");
 }
 
+/// 配置字串：設定中繼＋hbbs 公鑰後，管理端點回傳的 config_string 可被官方用戶端
+/// 的 decode（反轉 → base64url 解碼 → JSON）解析，欄位 host/relay/api/key 正確；
+/// config.json 使用官方鍵 api-server / key。
+#[tokio::test]
+async fn client_config_string_roundtrip() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+
+    // 設定一台中繼
+    let (s1, _) = post_json(
+        &app,
+        "/api/admin/settings/relay",
+        Some(&admin),
+        json!({ "servers": [{ "host": "relay.example.com", "port": 21117, "region": "TW" }] }),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK);
+
+    // 設定 hbbs 公鑰
+    let hbbs_key = "test-hbbs-public-key";
+    let (s2, v2) = post_json(
+        &app,
+        "/api/admin/settings/hbbs-key",
+        Some(&admin),
+        json!({ "hbbs_key": hbbs_key }),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK, "{v2}");
+    assert_eq!(v2["hbbs_key"], hbbs_key);
+
+    // 讀取管理端 client-config
+    let (s3, out) = get_json(&app, "/api/admin/settings/client-config", Some(&admin)).await;
+    assert_eq!(s3, StatusCode::OK, "{out}");
+    assert_eq!(out["relay_host"], "relay.example.com");
+    assert_eq!(out["api_server"], "http://relay.example.com:21114");
+    assert_eq!(out["hbbs_key"], hbbs_key);
+
+    // 解碼 config_string：反轉 → base64url 解碼 → JSON
+    let encoded = out["config_string"].as_str().unwrap().to_string();
+    let reversed: String = encoded.chars().rev().collect();
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(reversed)
+        .expect("config_string base64url 解碼失敗");
+    let json_str = String::from_utf8(bytes).expect("config_string 非 UTF-8");
+    let parsed: Value = serde_json::from_str(&json_str).expect("config_string 非 JSON");
+    assert_eq!(parsed["host"], "relay.example.com");
+    assert_eq!(parsed["relay"], "relay.example.com");
+    assert_eq!(parsed["api"], "http://relay.example.com:21114");
+    assert_eq!(parsed["key"], hbbs_key);
+
+    // config_plain 為純文字格式（--config 亦接受）
+    assert_eq!(
+        out["config_plain"],
+        "host=relay.example.com,key=test-hbbs-public-key,api=http://relay.example.com:21114,relay=relay.example.com"
+    );
+
+    // config_json 使用官方鍵 api-server / key
+    assert_eq!(
+        out["config_json"]["api-server"],
+        "http://relay.example.com:21114"
+    );
+    assert_eq!(out["config_json"]["key"], hbbs_key);
+
+    // 既有下載端點 /api/client-config 也應帶 key 與 api-server
+    let (s4, cfg) = get_json(&app, "/api/client-config", Some(&admin)).await;
+    assert_eq!(s4, StatusCode::OK, "{cfg}");
+    assert_eq!(cfg["key"], hbbs_key);
+    assert_eq!(cfg["api-server"], "http://relay.example.com:21114");
+    assert_eq!(cfg["custom-rendezvous-server"], "relay.example.com");
+}
+
+/// 清除 hbbs 公鑰後，配置字串與 config.json 的 key 回到空字串。
+#[tokio::test]
+async fn hbbs_key_clear() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+
+    let (s1, _) = post_json(
+        &app,
+        "/api/admin/settings/relay",
+        Some(&admin),
+        json!({ "servers": [{ "host": "relay.example.com", "port": 21117 }] }),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK);
+
+    // 先設再清
+    let (_, _) = post_json(
+        &app,
+        "/api/admin/settings/hbbs-key",
+        Some(&admin),
+        json!({ "hbbs_key": "k1" }),
+    )
+    .await;
+    let (s2, _) = post_json(
+        &app,
+        "/api/admin/settings/hbbs-key",
+        Some(&admin),
+        json!({ "hbbs_key": "" }),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK);
+
+    let (s3, out) = get_json(&app, "/api/admin/settings/client-config", Some(&admin)).await;
+    assert_eq!(s3, StatusCode::OK, "{out}");
+    assert_eq!(out["hbbs_key"], "");
+    let encoded = out["config_string"].as_str().unwrap().to_string();
+    let reversed: String = encoded.chars().rev().collect();
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(reversed)
+        .unwrap();
+    let parsed: Value = serde_json::from_str(&String::from_utf8(bytes).unwrap()).unwrap();
+    assert_eq!(parsed["key"], "");
+}
+
 /// SAML 設定往返 + cert 留空保留原值。
 #[tokio::test]
 async fn saml_config_roundtrip() {
@@ -2333,7 +2451,7 @@ async fn settings_export_import_roundtrip() {
     let backup: Value = serde_json::from_slice(&bytes).unwrap();
     assert!(backup["settings"].is_array());
     assert!(!backup["alarm_rules"].as_array().unwrap().is_empty());
-    assert_eq!(backup["version"], "0.9.1");
+    assert_eq!(backup["version"], "0.11.0");
 
     // 清掉規則（模擬遺失）
     // 透過 API 刪除告警規則
