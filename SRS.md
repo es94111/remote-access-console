@@ -4,6 +4,7 @@
 
 | 版本 | 日期 | 簡短說明 |
 |---|---|---|
+| 0.13.0 | 2026-08-10 | 設定頁重構為分類導覽（外觀與系統／安全與存取／登入整合／通知／伺服器與部署／資料與維護），左側 sidebar（桌面）／下拉選單（≤900px），以 `?section=` query param 深連結，切換分類時各表單 DOM 與未儲存輸入值以 `hidden` 屬性保留不卸載 |
 | 0.12.0 | 2026-08-10 | 新增自訂用戶端部署封裝（config.json、配置字串與 Windows／Linux／macOS 套用指令），支援分離 ID（hbbs）、Relay（hbbr）與 API 端點；修正 GeoIP 非同步重載時的 blocking_write panic 與下載檔驗證 |
 | 0.11.1 | 2026-08-10 | 修正 DB-IP 免費 GeoIP 庫下載網址改版（改為含年月檔名）導致 HTTP 404、GeoIP 更新失敗的問題 |
 | 0.11.0 | 2026-08-09 | 新增用戶端配置字串（剪貼簿匯入／`--config`）與 hbbs 公開金鑰設定；修正 config.json 的 api→api-server 鍵名 |

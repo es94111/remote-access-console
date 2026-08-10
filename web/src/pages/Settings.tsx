@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
   api, ApiToken, ClientBundleRequest, ClientConfigPayload, DeploymentPreset, EmailLog, LdapConfig, LoginPolicy, OidcConfig, OtherSwitches, RelayGeoipStatus, RelayServer, SamlConfig, SmtpConfig,
 } from '../api';
-import Icon from '../components/Icon';
+import Icon, { type IconName } from '../components/Icon';
 import { Alert, ErrorState } from '../components/Feedback';
 import { CheckField, Field, SelectField, SubmitButton } from '../components/Form';
 import { Card, PageHeader, StatusBadge } from '../components/Page';
@@ -11,6 +12,38 @@ type SectionKey =
   | 'audit' | 'tfa' | 'policy' | 'smtp' | 'smtpTest' | 'emails' | 'relay' | 'relayGeoip' | 'oidc' | 'oidcTest'
   | 'saml' | 'samlTest' | 'branding' | 'backup' | 'ldap' | 'ldapTest' | 'other' | 'preset' | 'apiToken'
   | 'hbbsKey' | 'clientConfig' | 'clientBundle';
+
+type SettingsCategory = 'general' | 'security' | 'identity' | 'notifications' | 'deployment' | 'maintenance';
+
+interface SettingsCategoryInfo {
+  id: SettingsCategory;
+  label: string;
+  description: string;
+  icon: IconName;
+}
+
+const SETTINGS_CATEGORIES: SettingsCategoryInfo[] = [
+  { id: 'general', label: '外觀與系統', description: '品牌與全域使用規則。', icon: 'settings' },
+  { id: 'security', label: '安全與存取', description: '帳戶防護、登入規則與 API 存取。', icon: 'shield' },
+  { id: 'identity', label: '登入整合', description: 'OIDC、SAML 與 LDAP / AD。', icon: 'key' },
+  { id: 'notifications', label: '通知', description: '寄信設定、測試與紀錄。', icon: 'mail' },
+  { id: 'deployment', label: '伺服器與部署', description: '中繼、用戶端設定與部署封裝。', icon: 'system' },
+  { id: 'maintenance', label: '資料與維護', description: '日誌保存與設定備份。', icon: 'logs' },
+];
+
+function isSettingsCategory(value: string | null): value is SettingsCategory {
+  return SETTINGS_CATEGORIES.some((category) => category.id === value);
+}
+
+interface SettingsCategoryGroupProps {
+  active: boolean;
+  children: ReactNode;
+}
+
+/** 保留各表單的 DOM 與未儲存輸入值，只隱藏非目前分類。 */
+function SettingsCategoryGroup({ active, children }: SettingsCategoryGroupProps) {
+  return <div className="stack settings-category-group" hidden={!active}>{children}</div>;
+}
 
 const EMPTY_OTHER: OtherSwitches = {
   only_admin_can_view_logs: false,
@@ -22,6 +55,12 @@ const EMPTY_PRESET: DeploymentPreset = {
 };
 
 export default function Settings() {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const requestedCategory = searchParams.get('section');
+  const activeCategory = isSettingsCategory(requestedCategory) ? requestedCategory : 'general';
+  const activeCategoryInfo = SETTINGS_CATEGORIES.find((category) => category.id === activeCategory) ?? SETTINGS_CATEGORIES[0];
+  const categoryHeadingRef = useRef<HTMLHeadingElement>(null);
+  const previousCategoryRef = useRef<SettingsCategory | null>(null);
   const [days, setDays] = useState(90);
   const [tfaEnforced, setTfaEnforced] = useState(false);
   const [policy, setPolicy] = useState<LoginPolicy>({
@@ -123,6 +162,28 @@ export default function Settings() {
   }, []);
 
   useEffect(() => { load(); }, [load]);
+
+  useEffect(() => {
+    if (loading) return;
+    if (previousCategoryRef.current === null) {
+      previousCategoryRef.current = activeCategory;
+      return;
+    }
+    if (previousCategoryRef.current === activeCategory) return;
+    previousCategoryRef.current = activeCategory;
+
+    const heading = categoryHeadingRef.current;
+    if (!heading) return;
+    heading.focus({ preventScroll: true });
+    heading.scrollIntoView({ block: 'start' });
+  }, [activeCategory, loading]);
+
+  function selectCategory(category: SettingsCategory) {
+    const next = new URLSearchParams(searchParams.toString());
+    if (category === 'general') next.delete('section');
+    else next.set('section', category);
+    setSearchParams(next);
+  }
 
   function submitter(key: SectionKey, fn: () => Promise<string>) {
     return async (e: React.FormEvent) => {
@@ -313,7 +374,41 @@ export default function Settings() {
     <>
       <PageHeader title="設定" description="伺服器層級的安全性與通知設定，變更後立即生效。" />
       {error && <Alert tone="error">{error}</Alert>}
-      <div className="stack" style={{ maxWidth: 720 }}>
+      <div className="settings-layout">
+        <nav className="settings-nav" aria-label="設定分類">
+          <p className="settings-nav__title">設定分類</p>
+          <div className="settings-nav__list">
+            {SETTINGS_CATEGORIES.map((category) => (
+              <Link
+                key={category.id}
+                to={category.id === 'general' ? '/settings' : `/settings?section=${category.id}`}
+                className="settings-nav__item"
+                aria-current={activeCategory === category.id ? 'page' : undefined}
+              >
+                <Icon name={category.icon} size={18} />
+                <span className="settings-nav__item-copy">
+                  <span className="settings-nav__item-label">{category.label}</span>
+                  <span className="settings-nav__item-hint">{category.description}</span>
+                </span>
+              </Link>
+            ))}
+          </div>
+          <div className="settings-nav__mobile">
+            <SelectField label="設定分類" value={activeCategory} onChange={(e) => {
+              if (isSettingsCategory(e.target.value)) selectCategory(e.target.value);
+            }}>
+              {SETTINGS_CATEGORIES.map((category) => <option key={category.id} value={category.id}>{category.label}</option>)}
+            </SelectField>
+          </div>
+        </nav>
+
+        <section className="settings-panel" aria-labelledby="settings-category-title">
+          <header className="settings-panel__header">
+            <h2 className="settings-panel__title" id="settings-category-title" ref={categoryHeadingRef} tabIndex={-1}>{activeCategoryInfo.label}</h2>
+            <p className="settings-panel__desc">{activeCategoryInfo.description}</p>
+          </header>
+
+          <SettingsCategoryGroup active={activeCategory === 'general'}>
         <Card title="自訂品牌" description="設定應用名稱、logo、主題色與登入頁副標題，套用到登入頁與管理主控台。">
           <form onSubmit={saveBranding}><div className="stack">
             <Field label="應用名稱" value={branding.app_name} onChange={(e) => setBranding({ ...branding, app_name: e.target.value })} placeholder="RustDesk Server" hint="留空則顯示預設名稱。會套用到登入頁、側邊欄標題、config.json 與通知信件標題。" />
@@ -358,11 +453,15 @@ export default function Settings() {
             <Field label="登入頁副標題" value={branding.login_subtitle} onChange={(e) => setBranding({ ...branding, login_subtitle: e.target.value })} placeholder="請以管理員帳號登入以管理使用者與設備" />
           </div>{actions('branding')}</form>
         </Card>
+          </SettingsCategoryGroup>
 
+          <SettingsCategoryGroup active={activeCategory === 'maintenance'}>
         <Card title="審計日誌輪替" description="超過指定天數的審計日誌會由背景任務自動刪除。">
           <form onSubmit={saveAudit}><Field label="保留天數" type="number" min={1} max={3650} value={days} onChange={(e) => setDays(Number(e.target.value))} hint="範圍 1–3650 天。設得越長，資料庫佔用越大。" required />{actions('audit')}</form>
         </Card>
+          </SettingsCategoryGroup>
 
+          <SettingsCategoryGroup active={activeCategory === 'security'}>
         <Card title="兩步驟驗證" description="提高帳號安全性的全域開關。">
           <form onSubmit={saveTfa}><CheckField label="強制所有使用者啟用 2FA" hint="開啟後，尚未設定 2FA 的使用者將無法登入，直到完成綁定。" checked={tfaEnforced} onChange={(e) => setTfaEnforced(e.target.checked)} />{actions('tfa')}</form>
         </Card>
@@ -374,7 +473,9 @@ export default function Settings() {
             <Field label="5 分鐘內最大失敗登入次數" type="number" min={1} max={100} value={policy.login_max_attempts} onChange={(e) => setPolicy({ ...policy, login_max_attempts: Number(e.target.value) })} hint="超過此次數後，該來源會被暫時封鎖。" required />
           </div>{actions('policy')}</form>
         </Card>
+          </SettingsCategoryGroup>
 
+          <SettingsCategoryGroup active={activeCategory === 'notifications'}>
         <Card title="寄信設定" description="用於寄送 Email 登入驗證碼與系統通知。" actions={<StatusBadge tone={smtp.configured ? 'success' : 'warning'}>{smtp.configured ? '已設定' : '未設定'}</StatusBadge>}>
           {!smtp.configured && <Alert tone="warning">尚未設定寄信，Email 登入驗證碼功能無法使用。</Alert>}
           <form onSubmit={saveSmtp}><div className="stack">
@@ -408,7 +509,9 @@ export default function Settings() {
             {emailLogs.map((log) => <tr key={log.id}><td className="table__time">{new Date(log.created_at).toLocaleString('zh-TW')}</td><td>{log.recipient}</td><td className="table__truncate" style={{ maxWidth: 200 }}>{log.subject}</td><td>{log.provider === 'zeabur' ? 'Zeabur' : 'SMTP'}</td><td><StatusBadge tone={log.status === 'sent' ? 'success' : 'warning'}>{log.status}</StatusBadge></td><td className="table__actions">{log.provider === 'zeabur' && log.email_id ? <button type="button" className="btn btn--sm" onClick={async () => { setError(''); try { const r = await api.emailLogStatus(log.id); setError(`Zeabur 狀態：${JSON.stringify(r.detail)}`); } catch (err) { setError(err instanceof Error ? err.message : '查詢狀態失敗'); } }}><Icon name="refresh" size={14} />查詢狀態</button> : <span className="text-muted text-sm">—</span>}</td></tr>)}
           </tbody></table></div>}
         </Card>
+          </SettingsCategoryGroup>
 
+          <SettingsCategoryGroup active={activeCategory === 'deployment'}>
         <Card title="中繼伺服器" description="設定一台或多台中繼伺服器（hbbr），供用戶端設定下載使用。">
           <form onSubmit={saveRelay}><div className="stack">
             {relayServers.length === 0 && <Alert tone="warning">尚未設定中繼伺服器，「自訂用戶端設定」下載將無法使用。</Alert>}
@@ -456,7 +559,9 @@ export default function Settings() {
             </div>
           </div></form>
         </Card>
+          </SettingsCategoryGroup>
 
+          <SettingsCategoryGroup active={activeCategory === 'identity'}>
         <Card title="OIDC（SSO）" description="連接 OpenID Connect 身分供應商（Azure AD / Google / Keycloak 等）。" actions={<StatusBadge tone={oidc.oidc_enabled ? 'success' : 'warning'}>{oidc.oidc_enabled ? '已啟用' : '未啟用'}</StatusBadge>}>
           <form onSubmit={saveOidc}><div className="stack">
             <CheckField label="啟用 OIDC 登入" checked={oidc.oidc_enabled} onChange={(e) => setOidc({ ...oidc, oidc_enabled: e.target.checked })} />
@@ -498,7 +603,9 @@ export default function Settings() {
           </div>{actions('ldap')}</form>
           <div className="form-actions"><button type="button" className="btn" onClick={testLdap} disabled={busy === 'ldapTest'}><Icon name="wifi" size={16} />測試連線</button>{saved === 'ldapTest' && <span className="badge badge--success"><Icon name="check" size={13} />{savedText}</span>}</div>
         </Card>
+          </SettingsCategoryGroup>
 
+          <SettingsCategoryGroup active={activeCategory === 'general'}>
         <Card title="其他" description="日誌可見性、裝置清單與跨群組通訊錄共享規則。">
           <form onSubmit={saveOther}><div className="stack">
             <CheckField label="只有管理員可檢視日誌" hint="開啟後，具備日誌權限的一般管理角色也無法檢視或匯出日誌。" checked={other.only_admin_can_view_logs} onChange={(e) => setOther({ ...other, only_admin_can_view_logs: e.target.checked })} />
@@ -506,7 +613,9 @@ export default function Settings() {
             <CheckField label="允許跨群組共享通訊錄" hint="關閉後，非管理員不能將通訊錄共享給其他使用者群組。" checked={other.allow_share_ab_cross_group} onChange={(e) => setOther({ ...other, allow_share_ab_cross_group: e.target.checked })} />
           </div>{actions('other')}</form>
         </Card>
+          </SettingsCategoryGroup>
 
+          <SettingsCategoryGroup active={activeCategory === 'deployment'}>
         <Card title="部署預設" description="透過部署 Token 註冊的新裝置會自動套用這些通訊錄資料；通訊錄名稱留空可停用。">
           <form onSubmit={savePreset}><div className="stack">
             <Field label="通訊錄名稱" value={preset.address_book_name} onChange={(e) => setPreset({ ...preset, address_book_name: e.target.value })} placeholder="公司裝置" />
@@ -618,7 +727,9 @@ export default function Settings() {
             </div>
           </div>
         </Card>
+          </SettingsCategoryGroup>
 
+          <SettingsCategoryGroup active={activeCategory === 'security'}>
         <Card title="API Token" description="提供外部系統以唯讀方式查詢審計日誌。明文只在建立後顯示一次。">
           {newToken && <Alert tone="warning"><div className="stack"><strong>請立即複製 Token，關閉或重新整理後無法再次查看。</strong><div className="secret-block">{newToken}</div><button type="button" className="btn btn--sm" onClick={async () => { await navigator.clipboard.writeText(newToken); setCopied(true); }}><Icon name="copy" size={14} />{copied ? '已複製' : '複製 Token'}</button></div></Alert>}
           <form onSubmit={createToken} className="row" style={{ marginBottom: 'var(--space-4)' }}>
@@ -629,7 +740,9 @@ export default function Settings() {
             {tokens.map((token) => <tr key={token.guid}><td>{token.name}</td><td className="table__time">{new Date(token.created_at).toLocaleString('zh-TW')}</td><td className="table__time">{token.last_used_at ? new Date(token.last_used_at).toLocaleString('zh-TW') : '尚未使用'}</td><td className="table__actions"><button type="button" className="btn btn--sm btn--danger" onClick={() => deleteToken(token)}><Icon name="trash" size={14} />刪除</button></td></tr>)}
           </tbody></table></div>}
         </Card>
+          </SettingsCategoryGroup>
 
+          <SettingsCategoryGroup active={activeCategory === 'maintenance'}>
         <Card title="設定備份 / 還原" description="匯出所有「設定層」（settings、管理角色、策略、控制角色、告警規則）為 JSON；還原採冪等 upsert，不刪既有資料，不含使用者/設備/通訊錄等業務資料。">
           <div className="stack">
             <div className="form-actions">
@@ -687,6 +800,8 @@ export default function Settings() {
             {saved === 'backup' && <span className="badge badge--success"><Icon name="check" size={13} />{savedText}</span>}
           </div>
         </Card>
+          </SettingsCategoryGroup>
+        </section>
       </div>
     </>
   );
