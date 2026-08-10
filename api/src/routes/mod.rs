@@ -468,6 +468,10 @@ pub fn build_router(state: AppState) -> axum::Router {
             post(admin_client_config::generate_client_bundle),
         )
         .route(
+            "/api/admin/settings/client-installer/windows",
+            post(admin_client_config::generate_windows_installer_bundle),
+        )
+        .route(
             "/api/admin/settings/hbbs-key",
             post(admin_client_config::set_hbbs_key),
         )

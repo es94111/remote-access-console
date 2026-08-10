@@ -4,6 +4,7 @@
 
 | 版本 | 日期 | 簡短說明 |
 |---|---|---|
+| 0.14.0 | 2026-08-10 | 新增 Windows 一鍵安裝包產生端點（`POST /api/admin/settings/client-installer/windows`）：伺服器下載釘選版本的官方 RustDesk Windows x64 MSI 並驗證 SHA-256 後打包為 ZIP，內含自我提權的 PowerShell 啟動器（驗證 MSI 雜湊與 Authenticode 簽章、`msiexec` 靜默安裝、套用 `--config` 連線設定並啟動用戶端）；自訂用戶端部署封裝與新端點改為預設讀取目前伺服器設定，僅在偵測失敗或手動覆寫時才需要填寫連線欄位 |
 | 0.13.0 | 2026-08-10 | 設定頁重構為分類導覽（外觀與系統／安全與存取／登入整合／通知／伺服器與部署／資料與維護），左側 sidebar（桌面）／下拉選單（≤900px），以 `?section=` query param 深連結，切換分類時各表單 DOM 與未儲存輸入值以 `hidden` 屬性保留不卸載 |
 | 0.12.0 | 2026-08-10 | 新增自訂用戶端部署封裝（config.json、配置字串與 Windows／Linux／macOS 套用指令），支援分離 ID（hbbs）、Relay（hbbr）與 API 端點；修正 GeoIP 非同步重載時的 blocking_write panic 與下載檔驗證 |
 | 0.11.1 | 2026-08-10 | 修正 DB-IP 免費 GeoIP 庫下載網址改版（改為含年月檔名）導致 HTTP 404、GeoIP 更新失敗的問題 |
