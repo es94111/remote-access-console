@@ -27,7 +27,7 @@ async fn main() -> anyhow::Result<()> {
             // 先試載入現有檔
             let age = geoip::db_age_days(&db_path);
             if db_path.exists() && age.is_some() {
-                if let Err(e) = resolver.load(&db_path) {
+                if let Err(e) = resolver.load(&db_path).await {
                     tracing::warn!("載入現有 GeoIP 庫失敗：{e}");
                 } else {
                     let src = if prefer_dbip || license_key.trim().is_empty() {

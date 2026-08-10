@@ -1,6 +1,6 @@
-# RustDesk Server Pro（自架版）
+# RustDesk 管理伺服器（自架版）
 
-自架一套模仿 RustDesk Server Pro 的伺服器，供個人使用（無授權機制，視為免費版）。
+以官方開源 RustDesk Server 為連線層，搭配自架 API 與管理後台的部署方案。它不是 RustDesk Server Pro，也不包含官方授權、官方簽章或官方建置服務。
 
 採用**官方 hbbs/hbbr + 自製 Rust API 伺服器 + TypeScript 管理後台 + MySQL** 的架構。
 
@@ -51,7 +51,7 @@
 ```bash
 # 1. 複製環境變數並修改
 cp .env.example .env
-#    編輯 .env：設定 RELAY_HOST、JWT_SECRET、ADMIN_PASS 等
+#    編輯 .env：設定 ID_SERVER、API_SERVER、RELAY_HOST、JWT_SECRET、ADMIN_PASS 等
 
 # 2. 啟動所有服務（直接 pull 現成映像檔）
 docker compose up -d
@@ -93,7 +93,7 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 
 - **ID 伺服器**：hbbs 主機（如 `hbbs.example.com`）。
 - **Key**：hbbs 公鑰（`data/hbbs/id_ed25519.pub` 內容）。
-- **API 伺服器**：`http://<hbbs 主機>:21114`（若 API 不在預設埠，需明確指定）。
+- **API 伺服器**：預設為 `http://<hbbs 主機>:21114`；若 API 經 HTTPS 反向代理或使用不同主機，需明確填入完整 URL（如 `https://api.example.com`）。
 - **Relay**：可留空（自動推導），或填 `hbbr.example.com:21117`。
 
 ### 2. 配置字串（剪貼簿匯入 / 命令列 --config）
@@ -120,12 +120,26 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
   `rustdesk --deploy <token>` 註冊並自動套用「部署預設」（通訊錄名稱、標籤、別名、密碼、備註）。
 - **命令列**：可在部署腳本中直接呼叫 `rustdesk.exe --config "<配置字串>"` 預先寫入伺服器設定。
 
-### 5. 自定義客戶端生成器（Pro-only，本系統不提供）
+### 5. 自訂用戶端設定與部署封裝
 
-官方 Pro 的「自定義客戶端生成器」可打包含品牌名稱、Logo、圖示與簽章的安裝檔（Windows X64、
-Mac Arm64/X64、Linux、Android Arm64）。此功能需要官方建置管線與簽章私鑰，**OSS 架構無法實作**；
-本系統以「配置字串 + config.json + 自訂品牌（`custom-app-name`）」作為對等做法，用戶端套用後
-即連到你的伺服器並顯示自訂名稱。
+管理後台「設定 → 自訂用戶端設定與部署封裝」可以產生跨平台部署封裝，內容包含：
+
+- `config.json` 與可匯入的伺服器配置字串。
+- Windows、Linux、macOS 的設定套用指令。
+- 獨立指定的 **ID（hbbs）**、**Relay（hbbr）**、**API** 與 **公開金鑰**；API 經 HTTPS 反向代理時可直接填完整 `https://` URL。
+- 選填的用戶端顯示名稱，寫入 RustDesk 支援的 `custom-app-name` 設定。
+
+封裝**不含 RustDesk 執行檔**；請先安裝官方公開版 RustDesk，再執行其中的設定指令。它不會重新編譯、重簽或改變執行檔的名稱、圖示、套件識別與官方簽章，因此不是 RustDesk Server Pro 的二進位「自定義客戶端生成器」。
+
+### 6. 與 RustDesk Server Pro 的功能對照
+
+完整對照、可用範圍與刻意未提供的官方功能請見[功能對照表](docs/PRO_FEATURE_GAPS.md)。重點如下：
+
+| 類別 | 本專案狀態 |
+|---|---|
+| 管理後台、帳號整合、通訊錄、設備與審計 | 已提供 |
+| 中繼區域選擇、策略／控制角色、API 權杖 | 部分提供；詳見功能對照表中的限制 |
+| 官方簽章的二進位生成器、rendezvous 層 ACL／中斷連線、Web Client／WSS | 未提供 |
 
 ## 本機開發
 
@@ -180,7 +194,9 @@ npm run build # 產出 dist/
 | `LDAP_USER_BASE` | - | LDAP 使用者搜尋基準（後台未設定時作為 fallback） |
 | `LDAP_USER_FILTER` | (uid={}) | LDAP 使用者篩選器（後台未設定時作為 fallback） |
 | `LDAP_DISPLAY_NAME_ATTR` | cn | LDAP 顯示名稱屬性（後台未設定時作為 fallback） |
-| `RELAY_HOST` | - | 中繼主機（給 hbbs 用） |
+| `ID_SERVER` | - | 用戶端連線用的 ID／rendezvous（hbbs）主機；未設時沿用 `RELAY_HOST` |
+| `API_SERVER` | - | 用戶端連線用的完整 API URL；未設時從 ID 主機推導 `http://<host>:21114` |
+| `RELAY_HOST` | - | 單一 Relay（hbbr）主機 fallback |
 | `RELAY_SERVERS` | - | 中繼伺服器清單（JSON 陣列，後台未設定時作為 fallback） |
 | `HBBS_PUBLIC_KEY` | - | hbbs 公開金鑰（`data/hbbs/id_ed25519.pub` 內容，後台未設定時作為 fallback；寫入 config.json 與配置字串） |
 | `MAXMIND_LICENSE_KEY` | - | MaxMind 免費 license key；未設則用 DB-IP 免費庫（地理位置 relay 用） |
@@ -316,11 +332,11 @@ OSS hbbs 對多台中繼只做**輪詢**，且只推單一 relay-server 給用�
 
 GeoIP 庫由 API 容器啟動時自動下載、每週更新：
 
-- 有設定 `MAXMIND_LICENSE_KEY` → 使用 **MaxMind GeoLite2-Country**（準確度最高，免費註冊）。
-- 未設定 key → 自動 fallback 到 **DB-IP lite**（CC-BY 授權、免註冊）。
+- 有設定 `MAXMIND_LICENSE_KEY` → 使用 **MaxMind GeoLite2-Country**（需免費註冊）。
+- 未設定 key → 自動 fallback 到 **DB-IP lite**（CC-BY 授權、免註冊）。若網路的 DNS／廣告攔截封鎖 `download.db-ip.com`，請 allowlist 該網域，或改用 MaxMind。
 - 庫未就緒時降級為「僅用群組手動指派」，功能不會中斷。
 
-「設定 → 中繼伺服器」卡片可查看 GeoIP 庫來源、天齡並手動更新；「設備群組」頁可設定各群組的中繼區域。
+「設定 → 中繼伺服器」卡片可查看 GeoIP 庫來源、天齡並手動更新；下載完成後會先驗證資料庫再替換現有資料，更新失敗不影響已在使用的資料庫。「設備群組」頁可設定各群組的中繼區域。
 
 > 已安裝的用戶端需重新套用 config.json 才會改用選定的新中繼。
 

@@ -4,13 +4,13 @@
 //! mmdb 由啟動背景 task（main.rs）下載與更新；本模組負責「讀取」與「下載/更新」，
 //! 庫不存在或讀失敗時一律回 `None`，呼叫端自行 fallback。
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::Datelike;
 use maxminddb::Reader;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 /// GeoIP 資料庫來源。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -37,6 +37,8 @@ pub struct GeoIpResolver {
     inner: Arc<RwLock<Option<Reader<Vec<u8>>>>>,
     /// 目前實際載入的來源（供狀態端點回報）。
     source: Arc<RwLock<GeoIpSource>>,
+    /// 序列化背景與手動更新，避免兩個下載程序競爭同一個暫存檔。
+    refresh_lock: Arc<Mutex<()>>,
 }
 
 impl GeoIpResolver {
@@ -44,12 +46,23 @@ impl GeoIpResolver {
         Self::default()
     }
 
-    /// 載入或重新載入 mmdb；路徑不存在或格式錯誤時清空並回 Err。
-    pub fn load(&self, path: &Path) -> anyhow::Result<()> {
-        let reader = Reader::open_readfile(path)
-            .map_err(|e| anyhow::anyhow!("讀取 mmdb 失敗 {}: {e}", path.display()))?;
-        let mut guard = self.inner.blocking_write();
+    /// 載入或重新載入 mmdb；路徑不存在或格式錯誤時回 Err。
+    ///
+    /// 檔案讀取在 blocking worker 執行，鎖則使用 async `write().await`。不可在
+    /// Axum/Tokio runtime 內使用 `blocking_write()`，否則手動更新 GeoIP 時會 panic，
+    /// 進而讓反向代理回報 502。
+    pub async fn load(&self, path: &Path) -> anyhow::Result<()> {
+        let path = path.to_path_buf();
+        let display_path = path.display().to_string();
+        let reader: Reader<Vec<u8>> = tokio::task::spawn_blocking(move || {
+            Reader::open_readfile(&path)
+                .map_err(|e| anyhow::anyhow!("讀取 mmdb 失敗 {}: {e}", path.display()))
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("載入 GeoIP 資料庫工作失敗：{e}"))??;
+        let mut guard = self.inner.write().await;
         *guard = Some(reader);
+        tracing::debug!(path = %display_path, "GeoIP mmdb 已載入");
         Ok(())
     }
 
@@ -99,10 +112,25 @@ pub async fn refresh_geoip(
     db_path: &Path,
     license_key: Option<&str>,
 ) -> anyhow::Result<GeoIpSource> {
+    // 管理後台透過反向代理呼叫這個函式。設定總時限，避免上游網路失效時請求
+    // 長時間卡住而被 proxy 轉成 502/504；背景更新迴圈下次仍會自動重試。
+    tokio::time::timeout(std::time::Duration::from_secs(45), async {
+        let _guard = resolver.refresh_lock.lock().await;
+        refresh_geoip_inner(resolver, db_path, license_key).await
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("GeoIP 庫更新逾時，請檢查網路或 DNS 設定"))?
+}
+
+async fn refresh_geoip_inner(
+    resolver: &GeoIpResolver,
+    db_path: &Path,
+    license_key: Option<&str>,
+) -> anyhow::Result<GeoIpSource> {
     if let Some(key) = license_key.filter(|k| !k.trim().is_empty()) {
         match download_maxmind(db_path, key).await {
             Ok(()) => {
-                resolver.load(db_path)?;
+                resolver.load(db_path).await?;
                 resolver.set_source(GeoIpSource::Maxmind).await;
                 tracing::info!("GeoIP 庫已更新（MaxMind GeoLite2）");
                 return Ok(GeoIpSource::Maxmind);
@@ -113,7 +141,7 @@ pub async fn refresh_geoip(
         }
     }
     download_dbip(db_path).await?;
-    resolver.load(db_path)?;
+    resolver.load(db_path).await?;
     resolver.set_source(GeoIpSource::Dbip).await;
     tracing::info!("GeoIP 庫已更新（DB-IP lite）");
     Ok(GeoIpSource::Dbip)
@@ -175,8 +203,10 @@ async fn download_dbip(db_path: &Path) -> anyhow::Result<()> {
     // 注意：DB-IP 改版免費庫下載網址，改為含年月檔名
     // （dbip-country-lite-YYYY-MM.mmdb.gz），舊的無日期網址已回 404。
     // 這裡依序嘗試：當月 → 上月 → 舊無日期網址，任一成功即用。
+    // 不自動改從第三方 mirror 下載，避免把未驗證、可變動的供應鏈資料帶入正式環境；
+    // 若 DB-IP 網域被 DNS/廣告攔截，請 allowlist 該網域，或設定 MaxMind license key。
     let now = chrono::Utc::now();
-    let mut candidates = Vec::new();
+    let mut candidates: Vec<String> = Vec::new();
     for offset in 0..2u32 {
         let ym = now
             .checked_sub_months(chrono::Months::new(offset))
@@ -195,10 +225,25 @@ async fn download_dbip(db_path: &Path) -> anyhow::Result<()> {
             Ok(bytes) => {
                 let mut gz = flate2::read::GzDecoder::new(std::io::Cursor::new(bytes));
                 let mut mmdb_bytes = Vec::new();
-                std::io::Read::read_to_end(&mut gz, &mut mmdb_bytes)?;
-                write_atomic(db_path, &mmdb_bytes)?;
-                tracing::info!("DB-IP lite 下載成功：{url}");
-                return Ok(());
+                let mmdb_bytes = match std::io::Read::read_to_end(&mut gz, &mut mmdb_bytes) {
+                    Ok(_) => mmdb_bytes,
+                    Err(e) => {
+                        let err = anyhow::anyhow!("DB-IP lite 解壓失敗：{e}");
+                        tracing::warn!("DB-IP lite 下載內容無法解壓（{url}）：{err}");
+                        last_err = Some(err);
+                        continue;
+                    }
+                };
+                match write_atomic(db_path, &mmdb_bytes) {
+                    Ok(()) => {
+                        tracing::info!("DB-IP lite 下載成功：{url}");
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        tracing::warn!("DB-IP lite 資料庫驗證或寫入失敗（{url}）：{e}");
+                        last_err = Some(e);
+                    }
+                }
             }
             Err(e) => {
                 tracing::warn!("DB-IP lite 下載失敗（{url}）：{e}");
@@ -210,28 +255,109 @@ async fn download_dbip(db_path: &Path) -> anyhow::Result<()> {
 }
 
 async fn http_get_bytes(url: &str, label: &str) -> anyhow::Result<Vec<u8>> {
+    reject_dns_sinkhole(url, label).await?;
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(120))
+        .connect_timeout(std::time::Duration::from_secs(20))
+        .user_agent(concat!("rustdesk-server-oss/", env!("CARGO_PKG_VERSION")))
+        .redirect(reqwest::redirect::Policy::limited(5))
         .build()?;
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| anyhow::anyhow!("{label} 下載失敗: {e}"))?;
-    if !resp.status().is_success() {
-        anyhow::bail!("{label} 下載 HTTP {}", resp.status());
+    const MAX_ATTEMPTS: u32 = 3;
+    let mut last_err: Option<anyhow::Error> = None;
+    for attempt in 1..=MAX_ATTEMPTS {
+        match client.get(url).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                return resp
+                    .bytes()
+                    .await
+                    .map(|bytes| bytes.to_vec())
+                    .map_err(|_| anyhow::anyhow!("{label} 讀取回應失敗"));
+            }
+            Ok(resp) => {
+                let status = resp.status();
+                let err = anyhow::anyhow!("{label} 下載 HTTP {status}");
+                // 4xx 通常是網址、授權或配額問題，重試不會改善。
+                if !status.is_server_error() {
+                    return Err(err);
+                }
+                last_err = Some(err);
+            }
+            Err(e) => {
+                // reqwest 的錯誤字串可能帶完整 URL；MaxMind URL 含 license key，
+                // 因此只回報可行動的分類，不把原始錯誤回傳給 Web 或寫入日誌。
+                let reason = if e.is_timeout() {
+                    "連線逾時"
+                } else if e.is_connect() {
+                    "無法連線"
+                } else {
+                    "網路錯誤"
+                };
+                last_err = Some(anyhow::anyhow!("{label} 下載失敗：{reason}"));
+            }
+        }
+        if attempt < MAX_ATTEMPTS {
+            tokio::time::sleep(std::time::Duration::from_millis(250 * u64::from(attempt))).await;
+        }
     }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| anyhow::anyhow!("{label} 讀取回應失敗: {e}"))?;
-    Ok(bytes.to_vec())
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("{label} 下載失敗")))
 }
 
-/// 先寫暫存檔再 rename，避免下載到一半留下半截檔。
+/// 企業 DNS／廣告攔截器常以 `0.0.0.0` 或 `::` 回應被封鎖的下載網域。
+/// 先辨識這個情況，讓管理後台得到可處理的錯誤，而非等到連線失敗或 proxy 逾時。
+async fn reject_dns_sinkhole(url: &str, label: &str) -> anyhow::Result<()> {
+    let parsed =
+        reqwest::Url::parse(url).map_err(|_| anyhow::anyhow!("{label} 下載網址格式無效"))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("{label} 下載網址缺少主機名稱"))?
+        .to_owned();
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+        .await
+        .map_err(|_| anyhow::anyhow!("{label} DNS 解析失敗（{host}）"))?
+        .collect();
+    if dns_resolves_only_to_unspecified(&addresses) {
+        anyhow::bail!(
+            "{label} DNS 將 {host} 解析為 0.0.0.0／::；請在 DNS 或廣告攔截器 allowlist 此網域，或改用備援來源"
+        );
+    }
+    Ok(())
+}
+
+fn dns_resolves_only_to_unspecified(addresses: &[SocketAddr]) -> bool {
+    !addresses.is_empty()
+        && addresses
+            .iter()
+            .all(|address| address.ip().is_unspecified())
+}
+
+/// 先寫暫存檔、驗證為可讀 mmdb，再 rename，避免下載到一半或壞檔覆蓋既有資料庫。
 fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     let tmp = path.with_extension("mmdb.tmp");
     std::fs::write(&tmp, bytes).map_err(|e| anyhow::anyhow!("寫入 mmdb 暫存檔失敗: {e}"))?;
+    if let Err(e) = Reader::open_readfile(&tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(anyhow::anyhow!("下載的 GeoIP mmdb 格式無效: {e}"));
+    }
     std::fs::rename(&tmp, path).map_err(|e| anyhow::anyhow!("搬移 mmdb 暫存檔失敗: {e}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dns_resolves_only_to_unspecified;
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    #[test]
+    fn detects_dns_sinkhole_only_when_all_answers_are_unspecified() {
+        assert!(dns_resolves_only_to_unspecified(&[
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 443)),
+            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 443)),
+        ]));
+        assert!(!dns_resolves_only_to_unspecified(&[SocketAddr::from((
+            Ipv4Addr::new(203, 0, 113, 10),
+            443,
+        ))]));
+        assert!(!dns_resolves_only_to_unspecified(&[]));
+    }
 }

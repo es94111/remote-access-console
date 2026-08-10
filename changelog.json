@@ -1,6 +1,26 @@
 {
-  "currentVersion": "0.11.1",
+  "currentVersion": "0.12.0",
   "releases": [
+    {
+      "version": "0.12.0",
+      "date": "2026-08-10",
+      "title": "新增跨平台用戶端部署封裝",
+      "type": "new",
+      "changes": [
+        {
+          "tag": "new",
+          "text": "管理後台新增自訂用戶端部署封裝，可分別指定 ID、Relay、API 與公開金鑰，並下載 Windows、Linux、macOS 的設定套用指令。"
+        },
+        {
+          "tag": "improved",
+          "text": "用戶端連線設定現在能分開使用 ID、Relay 與 API 主機，支援 API 經 HTTPS 反向代理或多主機部署的情境。"
+        },
+        {
+          "tag": "fixed",
+          "text": "修正手動更新地理位置資料時可能造成管理後台服務中斷的問題，更新失敗時會保留既有可用資料。"
+        }
+      ]
+    },
     {
       "version": "0.11.1",
       "date": "2026-08-10",

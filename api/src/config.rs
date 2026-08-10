@@ -15,8 +15,12 @@ pub struct Config {
     pub admin_pass: String,
     /// CORS 允許的來源 (e.g. "*" 或特定網域)
     pub cors_origin: String,
-    /// ID 伺服器主機（供用戶端設定下載與後台顯示）
+    /// Relay 伺服器主機（舊版 `RELAY_HOST` fallback，供用戶端設定下載使用）
     pub relay_host: String,
+    /// ID / rendezvous 伺服器（hbbs）主機；未設定時沿用 relay_host 以相容單機部署。
+    pub id_server: String,
+    /// 用戶端 API 伺服器完整 URL；未設定時由 ID 伺服器推導 `http://<host>:21114`。
+    pub api_server: String,
     /// hbbs 公開金鑰（`data/hbbs/id_ed25519.pub` 內容，選填；寫入 config.json 與配置字串）
     pub hbbs_public_key: String,
     /// GeoIP mmdb 檔路徑（容器內，預設 /data/geoip/GeoLite2-Country.mmdb）
@@ -45,6 +49,8 @@ impl Config {
         if admin_pass.trim().is_empty() {
             anyhow::bail!("ADMIN_PASS 不可為空，請設定一組強密碼");
         }
+        let relay_host = env::var("RELAY_HOST").unwrap_or_default();
+        let id_server = env::var("ID_SERVER").unwrap_or_else(|_| relay_host.clone());
         Ok(Self {
             listen_addr: env::var("LISTEN_ADDR").unwrap_or_else(|_| "0.0.0.0:21114".into()),
             database_url: env::var("DATABASE_URL")
@@ -53,7 +59,9 @@ impl Config {
             admin_user: env::var("ADMIN_USER").unwrap_or_else(|_| "admin".into()),
             admin_pass,
             cors_origin: env::var("CORS_ORIGIN").unwrap_or_else(|_| "*".into()),
-            relay_host: env::var("RELAY_HOST").unwrap_or_default(),
+            relay_host,
+            id_server,
+            api_server: env::var("API_SERVER").unwrap_or_default(),
             hbbs_public_key: env::var("HBBS_PUBLIC_KEY").unwrap_or_default(),
             geoip_db_path: env::var("GEOIP_DB_PATH")
                 .unwrap_or_else(|_| "/data/geoip/GeoLite2-Country.mmdb".into()),

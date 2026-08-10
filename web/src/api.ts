@@ -74,7 +74,9 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const data = await res.json().catch(() => null);
 
   if (!res.ok) {
-    const msg = data?.error || `HTTP ${res.status}`;
+    const msg = data?.error || (res.status === 502
+      ? '服務暫時無法回應（HTTP 502）。請確認 API 服務已更新並查看伺服器日誌。'
+      : `HTTP ${res.status}`);
     if (res.status === 401) clearSession(); // token 失效
     throw new Error(msg);
   }
@@ -553,6 +555,26 @@ export const api = {
     return res.blob();
   },
 
+  // 自訂用戶端部署封裝（config.json + 跨平台套用指令）
+  async downloadClientBundle(body: ClientBundleRequest) {
+    const token = getToken();
+    const res = await fetch('/api/admin/settings/client-bundle', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) {
+      const data = await res.json().catch(() => null);
+      throw new Error(data?.error || (res.status === 502
+        ? '服務暫時無法回應（HTTP 502）。請確認 API 服務已更新並查看伺服器日誌。'
+        : `HTTP ${res.status}`));
+    }
+    return res.blob();
+  },
+
   // 用戶端配置字串（剪貼簿匯入 / --config）與 hbbs 公鑰
   getClientConfig() {
     return request<ClientConfigPayload>('/admin/settings/client-config');
@@ -698,12 +720,22 @@ export interface RelayGeoipStatus {
 
 // 用戶端配置字串（剪貼簿匯入 / --config）
 export interface ClientConfigPayload {
+  id_server: string;
   relay_host: string;
   api_server: string;
   hbbs_key: string;
   config_string: string;
   config_plain: string;
   config_json: Record<string, unknown>;
+}
+
+/** 自訂用戶端部署封裝的連線與顯示名稱。 */
+export interface ClientBundleRequest {
+  app_name: string;
+  id_server: string;
+  relay_server: string;
+  api_server: string;
+  hbbs_key: string;
 }
 
 export interface OidcConfig {
