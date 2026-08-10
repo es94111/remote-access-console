@@ -1001,14 +1001,26 @@ pub(crate) async fn build_client_config(
             "尚未設定中繼伺服器，無法產生用戶端設定",
         ));
     }
+    // ID（hbbs）、Relay（hbbr）、API 可以是不同的主機。舊版部署若未指定
+    // ID_SERVER，維持使用 relay host，確保單一主機安裝不受影響。
+    let id_server = if state.cfg.id_server.trim().is_empty() {
+        relay_host.clone()
+    } else {
+        state.cfg.id_server.trim().to_string()
+    };
+    let api_server = if state.cfg.api_server.trim().is_empty() {
+        default_api_server(&id_server)
+    } else {
+        state.cfg.api_server.trim().to_string()
+    };
     // 自訂品牌名稱：非空時寫入 config，讓用戶端顯示自訂名稱。
     let branding_name = super::admin_branding::app_name(&state.pool).await;
     let key = hbbs_public_key(state).await;
     // RustDesk 用戶端設定格式（對應官方 custom client generator 的 config）
     let mut config = json!({
-        "custom-rendezvous-server": relay_host,
+        "custom-rendezvous-server": id_server,
         "relay-server": relay_host,
-        "api-server": format!("http://{}:21114", relay_host),
+        "api-server": api_server,
         "key": key,
         "no-pin": false,
     });
@@ -1016,6 +1028,43 @@ pub(crate) async fn build_client_config(
         config["custom-app-name"] = json!(branding_name);
     }
     Ok((config, relay_host))
+}
+
+/// 由 ID server 推導預設 API URL。ID server 可帶 RustDesk 的非預設 TCP port；
+/// API 仍使用其預設 21114，不能直接在既有 `host:port` 後再串接一個 port。
+pub(crate) fn default_api_server(id_server: &str) -> String {
+    let value = id_server.trim();
+    let host = if value.starts_with('[') {
+        // IPv6 `[2001:db8::1]:21116` → `[2001:db8::1]`
+        value.find(']').map(|end| &value[..=end]).unwrap_or(value)
+    } else if value.matches(':').count() == 1 {
+        let (host, port) = value.rsplit_once(':').unwrap_or((value, ""));
+        if port.parse::<u16>().is_ok() {
+            host
+        } else {
+            value
+        }
+    } else {
+        value
+    };
+    format!("http://{host}:21114")
+}
+
+#[cfg(test)]
+mod client_config_tests {
+    use super::default_api_server;
+
+    #[test]
+    fn default_api_server_replaces_an_id_server_port() {
+        assert_eq!(
+            default_api_server("hbbs.example.com:21116"),
+            "http://hbbs.example.com:21114"
+        );
+        assert_eq!(
+            default_api_server("[2001:db8::1]:21116"),
+            "http://[2001:db8::1]:21114"
+        );
+    }
 }
 
 /// 產生用戶端設定（config.json 內容）。

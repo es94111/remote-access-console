@@ -23,6 +23,8 @@ async fn test_app() -> axum::Router {
         admin_pass: "adminpass".into(),
         cors_origin: "*".into(),
         relay_host: "".into(),
+        id_server: "".into(),
+        api_server: "".into(),
         hbbs_public_key: "".into(),
         geoip_db_path: "/tmp/test-geolite.mmdb".into(),
         maxmind_license_key: "".into(),
@@ -2451,7 +2453,7 @@ async fn settings_export_import_roundtrip() {
     let backup: Value = serde_json::from_slice(&bytes).unwrap();
     assert!(backup["settings"].is_array());
     assert!(!backup["alarm_rules"].as_array().unwrap().is_empty());
-    assert_eq!(backup["version"], "0.11.1");
+    assert_eq!(backup["version"], "0.12.0");
 
     // 清掉規則（模擬遺失）
     // 透過 API 刪除告警規則

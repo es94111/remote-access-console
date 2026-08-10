@@ -65,6 +65,10 @@ services:
       SMTP_FROM: ${SMTP_FROM:-}
       ZEABUR_API_KEY: ${ZEABUR_API_KEY:-}
       ZEABUR_FROM: ${ZEABUR_FROM:-}
+      # 用戶端可見的 ID（hbbs）、Relay（hbbr）、API 端點；三者可分開部署。
+      ID_SERVER: ${ID_SERVER:-}
+      API_SERVER: ${API_SERVER:-}
+      RELAY_HOST: ${RELAY_HOST:-}
       RELAY_SERVERS: ${RELAY_SERVERS:-}
       # hbbs 公開金鑰（data/hbbs/id_ed25519.pub 內容，選填；寫入 config.json 與配置字串）
       HBBS_PUBLIC_KEY: ${HBBS_PUBLIC_KEY:-}

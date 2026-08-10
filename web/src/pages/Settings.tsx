@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
-  api, ApiToken, ClientConfigPayload, DeploymentPreset, EmailLog, LdapConfig, LoginPolicy, OidcConfig, OtherSwitches, RelayGeoipStatus, RelayServer, SamlConfig, SmtpConfig,
+  api, ApiToken, ClientBundleRequest, ClientConfigPayload, DeploymentPreset, EmailLog, LdapConfig, LoginPolicy, OidcConfig, OtherSwitches, RelayGeoipStatus, RelayServer, SamlConfig, SmtpConfig,
 } from '../api';
 import Icon from '../components/Icon';
 import { Alert, ErrorState } from '../components/Feedback';
@@ -10,7 +10,7 @@ import { Card, PageHeader, StatusBadge } from '../components/Page';
 type SectionKey =
   | 'audit' | 'tfa' | 'policy' | 'smtp' | 'smtpTest' | 'emails' | 'relay' | 'relayGeoip' | 'oidc' | 'oidcTest'
   | 'saml' | 'samlTest' | 'branding' | 'backup' | 'ldap' | 'ldapTest' | 'other' | 'preset' | 'apiToken'
-  | 'hbbsKey' | 'clientConfig';
+  | 'hbbsKey' | 'clientConfig' | 'clientBundle';
 
 const EMPTY_OTHER: OtherSwitches = {
   only_admin_can_view_logs: false,
@@ -64,6 +64,9 @@ export default function Settings() {
   const [hbbsKey, setHbbsKey] = useState('');
   const [clientConfig, setClientConfig] = useState<ClientConfigPayload | null>(null);
   const [configCopied, setConfigCopied] = useState(false);
+  const [clientBundle, setClientBundle] = useState<ClientBundleRequest>({
+    app_name: '', id_server: '', relay_server: '', api_server: '', hbbs_key: '',
+  });
   const [loadError, setLoadError] = useState('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -104,6 +107,13 @@ export default function Settings() {
       if (cc) {
         setClientConfig(cc);
         setHbbsKey(cc.hbbs_key || '');
+        setClientBundle({
+          app_name: br.app_name || '',
+          id_server: cc.id_server || cc.relay_host,
+          relay_server: cc.relay_host,
+          api_server: cc.api_server,
+          hbbs_key: cc.hbbs_key || '',
+        });
       }
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : '無法讀取伺服器設定');
@@ -236,7 +246,24 @@ export default function Settings() {
     const cc = await api.getClientConfig();
     setClientConfig(cc);
     setHbbsKey(cc.hbbs_key || '');
+    setClientBundle((current) => ({
+      ...current,
+      id_server: cc.id_server || cc.relay_host,
+      relay_server: cc.relay_host,
+      api_server: cc.api_server,
+      hbbs_key: cc.hbbs_key || '',
+    }));
     return '配置字串已重新產生';
+  });
+  const downloadClientBundle = submitter('clientBundle', async () => {
+    const blob = await api.downloadClientBundle(clientBundle);
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'rustdesk-deployment.tar.gz';
+    a.click();
+    URL.revokeObjectURL(url);
+    return '自訂用戶端部署封裝已下載';
   });
   const createToken = submitter('apiToken', async () => {
     if (!tokenName.trim()) throw new Error('請輸入 Token 名稱');
@@ -417,6 +444,9 @@ export default function Settings() {
                       : '尚未就緒（下載中或未設定）'}
                     ；{relayGeoip.has_maxmind_key ? '已設定 MaxMind license key' : '未設定 key（使用 DB-IP 免費庫）'}
                   </p>
+                  {relayGeoip.source === 'dbip' && (
+                    <p className="field__hint">地理資料由 <a href="https://db-ip.com/" target="_blank" rel="noreferrer">DB-IP</a> 提供。</p>
+                  )}
                   <div className="form-actions">
                     <button type="button" className="btn" onClick={refreshGeoip} disabled={busy === 'relayGeoip'}><Icon name="refresh" size={16} />立即更新</button>
                     {saved === 'relayGeoip' && <span className="badge badge--success"><Icon name="check" size={13} />{savedText}</span>}
@@ -487,7 +517,7 @@ export default function Settings() {
           </div>{actions('preset')}</form>
         </Card>
 
-        <Card title="自訂用戶端設定" description="產生 config.json 或配置字串，套用到 RustDesk 用戶端即可連線，不必手動填寫 ID 伺服器 / Relay / Key。">
+        <Card title="自訂用戶端設定與部署封裝" description="產生 config.json、配置字串或跨平台部署封裝，讓官方 RustDesk 用戶端套用 ID、Relay、API 與公開金鑰。">
           <div className="stack">
             <form onSubmit={saveHbbsKey} className="field">
               <span className="field__label">hbbs 公開金鑰</span>
@@ -529,7 +559,7 @@ export default function Settings() {
                 <div className="field">
                   <span className="field__label">config.json（放置於用戶端設定目錄）</span>
                   <p className="text-muted text-sm">
-                    下載後將檔案放到用戶端設定目錄（Windows：<code>%APPDATA%\RustDesk\config</code>；Linux：<code>~/.config/rustdesk/config</code>），或使用「設定 → 網路」手動填入。目前指向中繼 <code>{clientConfig.relay_host}</code>、API <code>{clientConfig.api_server}</code>。
+                    下載後將檔案放到用戶端設定目錄（Windows：<code>%APPDATA%\RustDesk\config</code>；Linux：<code>~/.config/rustdesk/config</code>），或使用「設定 → 網路」手動填入。目前指向 ID <code>{clientConfig.id_server}</code>、Relay <code>{clientConfig.relay_host}</code>、API <code>{clientConfig.api_server}</code>。
                   </p>
                   <div className="form-actions">
                     <button
@@ -558,13 +588,34 @@ export default function Settings() {
                 <div className="field" style={{ borderTop: '1px solid var(--color-border)', paddingTop: 'var(--space-3)' }}>
                   <span className="field__label">手動配置</span>
                   <p className="text-muted text-sm">
-                    在用戶端主畫面點 ID 旁的 <code>[ ⋮ ]</code> → 網路，解鎖後填入：<strong>ID 伺服器</strong> = <code>{clientConfig.relay_host}</code>（hbbs 主機）、<strong>Key</strong> = hbbs 公鑰（上方）、<strong>API 伺服器</strong> = <code>{clientConfig.api_server}</code>、<strong>Relay</strong> 可留空（自動推導）。
+                    在用戶端主畫面點 ID 旁的 <code>[ ⋮ ]</code> → 網路，解鎖後填入：<strong>ID 伺服器</strong> = <code>{clientConfig.id_server}</code>（hbbs 主機）、<strong>Relay</strong> = <code>{clientConfig.relay_host}</code>（hbbr 主機）、<strong>Key</strong> = hbbs 公鑰（上方）、<strong>API 伺服器</strong> = <code>{clientConfig.api_server}</code>。
                   </p>
                 </div>
               </>
             ) : (
               <Alert tone="warning">無法讀取用戶端配置：尚未設定中繼伺服器（「中繼伺服器」卡片），或 API 尚未就緒。設定中繼伺服器後即可產生 config.json 與配置字串。</Alert>
             )}
+
+            <div className="field" style={{ borderTop: '1px solid var(--color-border)', paddingTop: 'var(--space-3)' }}>
+              <span className="field__label">自訂用戶端生成器（部署封裝）</span>
+              <p className="text-muted text-sm">
+                產生一份跨平台部署封裝，內含 <code>config.json</code>、伺服器配置字串，以及 Windows、Linux、macOS 的套用指令。ID、Relay 與 API 可使用不同主機；API 經 HTTPS 反向代理時，請填完整的 <code>https://</code> 位址。
+              </p>
+              <form onSubmit={downloadClientBundle} className="stack" style={{ marginTop: 'var(--space-3)' }}>
+                <Field label="用戶端顯示名稱" value={clientBundle.app_name} onChange={(e) => setClientBundle({ ...clientBundle, app_name: e.target.value })} placeholder="例如：Acme Remote" hint="寫入設定中的 custom app name；留空時沿用目前品牌名稱。" />
+                <Field label="ID 伺服器（hbbs）" value={clientBundle.id_server} onChange={(e) => setClientBundle({ ...clientBundle, id_server: e.target.value })} placeholder="hbbs.example.com 或 hbbs.example.com:21116" required mono />
+                <Field label="Relay 伺服器（hbbr）" value={clientBundle.relay_server} onChange={(e) => setClientBundle({ ...clientBundle, relay_server: e.target.value })} placeholder="hbbr.example.com:21117" required mono />
+                <Field label="API 伺服器" value={clientBundle.api_server} onChange={(e) => setClientBundle({ ...clientBundle, api_server: e.target.value })} placeholder="https://api.example.com（留空時依 ID 伺服器推導）" mono />
+                <Field label="hbbs 公開金鑰" value={clientBundle.hbbs_key} onChange={(e) => setClientBundle({ ...clientBundle, hbbs_key: e.target.value })} placeholder="留空時沿用上方已儲存的金鑰" mono />
+                <div className="form-actions">
+                  <SubmitButton loading={busy === 'clientBundle'} loadingText="產生中…"><Icon name="download" size={16} />下載部署封裝（.tar.gz）</SubmitButton>
+                  {saved === 'clientBundle' && <span className="badge badge--success"><Icon name="check" size={13} />{savedText}</span>}
+                </div>
+              </form>
+              <Alert tone="info">
+                此封裝需要先安裝官方 RustDesk 用戶端；它不會重新編譯、重簽或變更 RustDesk 執行檔的圖示、套件識別與官方簽章，因此不是 RustDesk Server Pro 的二進位客戶端生成器。
+              </Alert>
+            </div>
           </div>
         </Card>
 

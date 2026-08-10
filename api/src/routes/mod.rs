@@ -464,6 +464,10 @@ pub fn build_router(state: AppState) -> axum::Router {
             get(admin_client_config::get_client_config),
         )
         .route(
+            "/api/admin/settings/client-bundle",
+            post(admin_client_config::generate_client_bundle),
+        )
+        .route(
             "/api/admin/settings/hbbs-key",
             post(admin_client_config::set_hbbs_key),
         )
