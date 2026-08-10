@@ -54,6 +54,23 @@ const EMPTY_PRESET: DeploymentPreset = {
   address_book_name: '', tag: '', alias: '', password: '', note: '',
 };
 
+function emailStatusTone(status: string): 'success' | 'danger' | 'warning' | 'info' | 'neutral' {
+  switch (status.toLowerCase()) {
+    case 'delivered':
+    case 'sent':
+      return 'success';
+    case 'bounced':
+    case 'failed':
+    case 'rejected':
+      return 'danger';
+    case 'queued':
+    case 'pending':
+      return 'warning';
+    default:
+      return 'neutral';
+  }
+}
+
 export default function Settings() {
   const [searchParams, setSearchParams] = useSearchParams();
   const requestedCategory = searchParams.get('section');
@@ -241,6 +258,22 @@ export default function Settings() {
     setEmailLogs((await api.listEmailLogs()).logs);
     return '寄信紀錄已更新';
   });
+  const checkEmailLogStatus = async (log: EmailLog) => {
+    setError('');
+    setBusy('emails');
+    try {
+      const response = await api.emailLogStatus(log.id);
+      const status = response.detail?.status ?? response.status;
+      if (!status) throw new Error('Zeabur 未回傳寄送狀態');
+      setEmailLogs((logs) => logs.map((entry) => (
+        entry.id === log.id ? { ...entry, status } : entry
+      )));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '查詢狀態失敗');
+    } finally {
+      setBusy(null);
+    }
+  };
   const saveRelay = submitter('relay', async () => {
     const resp = await api.setRelayConfig(relayServers);
     setRelayServers(resp.servers);
@@ -526,7 +559,7 @@ export default function Settings() {
 
         <Card title="寄信紀錄" description="最近寄出的信件與狀態；Zeabur 提供者可查詢即時狀態。" actions={<button type="button" className="btn" onClick={refreshEmails} disabled={busy === 'emails'}><Icon name="refresh" size={16} />重新整理</button>}>
           {emailLogs.length === 0 ? <p className="text-muted text-sm">尚未有寄信紀錄。</p> : <div className="table-wrap"><table className="table"><caption className="sr-only">寄信紀錄</caption><thead><tr><th scope="col">時間</th><th scope="col">收件人</th><th scope="col">主旨</th><th scope="col">提供者</th><th scope="col">狀態</th><th scope="col" className="table__actions">操作</th></tr></thead><tbody>
-            {emailLogs.map((log) => <tr key={log.id}><td className="table__time">{new Date(log.created_at).toLocaleString('zh-TW')}</td><td>{log.recipient}</td><td className="table__truncate" style={{ maxWidth: 200 }}>{log.subject}</td><td>{log.provider === 'zeabur' ? 'Zeabur' : 'SMTP'}</td><td><StatusBadge tone={log.status === 'sent' ? 'success' : 'warning'}>{log.status}</StatusBadge></td><td className="table__actions">{log.provider === 'zeabur' && log.email_id ? <button type="button" className="btn btn--sm" onClick={async () => { setError(''); try { const r = await api.emailLogStatus(log.id); setError(`Zeabur 狀態：${JSON.stringify(r.detail)}`); } catch (err) { setError(err instanceof Error ? err.message : '查詢狀態失敗'); } }}><Icon name="refresh" size={14} />查詢狀態</button> : <span className="text-muted text-sm">—</span>}</td></tr>)}
+            {emailLogs.map((log) => <tr key={log.id}><td className="table__time">{new Date(log.created_at).toLocaleString('zh-TW')}</td><td>{log.recipient}</td><td className="table__truncate" style={{ maxWidth: 200 }}>{log.subject}</td><td>{log.provider === 'zeabur' ? 'Zeabur' : 'SMTP'}</td><td><StatusBadge tone={emailStatusTone(log.status)}>{log.status}</StatusBadge></td><td className="table__actions">{log.provider === 'zeabur' && log.email_id ? <button type="button" className="btn btn--sm" onClick={() => checkEmailLogStatus(log)} disabled={busy === 'emails'}><Icon name="refresh" size={14} />查詢狀態</button> : <span className="text-muted text-sm">—</span>}</td></tr>)}
           </tbody></table></div>}
         </Card>
           </SettingsCategoryGroup>

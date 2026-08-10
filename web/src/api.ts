@@ -374,7 +374,7 @@ export const api = {
     return request<{ logs: EmailLog[] }>('/admin/settings/emails');
   },
   emailLogStatus(id: number) {
-    return request<{ id: number; provider: string; email_id?: string; status?: string; detail?: unknown }>(`/admin/settings/emails/${id}/status`);
+    return request<EmailLogStatus>(`/admin/settings/emails/${id}/status`);
   },
 
   // 中繼伺服器設定
@@ -718,6 +718,16 @@ export interface EmailLog {
   subject: string;
   status: string;
   created_at: string;
+}
+
+export interface EmailLogStatus {
+  id: number;
+  provider: string;
+  email_id?: string;
+  /** SMTP 的既有狀態，或 Zeabur 即時查詢後的正規化狀態。 */
+  status?: string;
+  /** Zeabur 回傳的信件明細；目前只需使用可供顯示的寄送狀態。 */
+  detail?: { status?: string };
 }
 
 export interface RelayServer {
