@@ -336,6 +336,7 @@ GeoIP 庫由 API 容器啟動時自動下載、每週更新：
 
 - 有設定 `MAXMIND_LICENSE_KEY` → 使用 **MaxMind GeoLite2-Country**（需免費註冊）。
 - 未設定 key → 自動 fallback 到 **DB-IP lite**（CC-BY 授權、免註冊）。若網路的 DNS／廣告攔截封鎖 `download.db-ip.com`，請 allowlist 該網域，或改用 MaxMind。
+- Docker Compose 會把資料庫保存在主機的 `data/geoip`；正常更新或重建 **API** 容器會重用既有檔案，更新 Web 不會影響此資料。API 只有在資料不存在或已超過一週時才會下載更新；更新部署檔時請保留此目錄。
 - 庫未就緒時降級為「僅用群組手動指派」，功能不會中斷。
 
 「設定 → 中繼伺服器」卡片可查看 GeoIP 庫來源、天齡並手動更新；下載完成後會先驗證資料庫再替換現有資料，更新失敗不影響已在使用的資料庫。「設備群組」頁可設定各群組的中繼區域。

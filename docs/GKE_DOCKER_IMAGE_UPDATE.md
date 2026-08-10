@@ -16,7 +16,7 @@
 ## 1. 更新原則
 
 - 更新 Deployment 不會改變 `desk.shao.one`、固定 IP 或 LoadBalancer Service。
-- MySQL、RustDesk 金鑰及 Caddy 憑證都有 PersistentVolumeClaim；正常更新 Pod 不會刪除資料。
+- MySQL、RustDesk 金鑰、GeoIP 資料庫及 Caddy 憑證都有 PersistentVolumeClaim；正常更新 Pod 不會刪除資料。
 - 一次只更新一項服務，確認健康後再更新下一項。
 - 正式環境應使用不可變的版本標籤或 image digest，不建議長期使用 `latest`。
 - `kubectl set image` 只修改叢集內的 Deployment；成功後也要同步修改 Git 內的 YAML，否則下次 `kubectl apply` 可能還原成舊版本。
@@ -76,14 +76,15 @@ ls -lh backups/
 
 請把備份另外下載或存入安全的雲端儲存空間，不要只留在 Cloud Shell。
 
-## 4. API／Web 的 `latest` Image 已被更新
+## 4. API／Web Image 更新
 
-目前 API 與 Web 使用 `latest`，而且 `imagePullPolicy` 是 `Always`。Docker Registry 推送新版後，重新建立 Pod 即會下載最新 Image。
+目前部署檔以已驗證的 image digest 鎖定 API 與 Web 版本（目前為 `v0.14.1`）。更新時請先找出目標 tag 對應的 digest，再更新 `deploy/gke/workloads.yaml`，避免 `latest` 在重新建立 Pod 時不知不覺換版。
 
-先更新 API：
+先更新 API（以下為目前 `v0.14.1` 的已驗證 digest；升級時替換成目標版本的 digest）：
 
 ```bash
-kubectl -n rustdesk rollout restart deployment/api
+kubectl -n rustdesk set image deployment/api \
+  api="es94111/rustdesk-api@sha256:eba98144194eaa1a68c83e8af1173ebd25b39d49fc64a724148d6d253f28f6bb"
 kubectl -n rustdesk rollout status deployment/api --timeout=10m
 
 curl --fail --show-error \
@@ -93,12 +94,22 @@ curl --fail --show-error \
 API 驗證成功後再更新 Web：
 
 ```bash
-kubectl -n rustdesk rollout restart deployment/web
+kubectl -n rustdesk set image deployment/web \
+  web="es94111/rustdesk-web@sha256:3d77b7407cbc9d1dd1907d62d37ed7254c0e0c8ed8ef27ccb34e0752fd393f5e"
 kubectl -n rustdesk rollout status deployment/web --timeout=10m
 
 curl --fail --show-error --head \
   https://desk.shao.one/
 ```
+
+GeoIP 資料庫儲存在 API 專用的 `geoip-data` PVC。首次下載完成後，在更新前後各執行一次下列指令；checksum 相同代表沒有重新下載：
+
+```bash
+kubectl -n rustdesk exec deployment/api -- \
+  sha256sum /data/geoip/GeoLite2-Country.mmdb
+```
+
+API 使用 `Recreate` 策略，避免兩個 Pod 同時掛載 ReadWriteOnce 的 GeoIP 磁碟，因此更新 API 時會有短暫服務中斷。
 
 確認新 Pod 實際使用的 Image digest：
 
@@ -226,7 +237,7 @@ curl --fail --show-error \
 預期結果：
 
 - 五個 Deployment 均為 Ready。
-- 三個 PVC 均為 `Bound`。
+- 四個 PVC（含 GeoIP）均為 `Bound`。
 - 四個 LoadBalancer Service 仍共用 `35.201.224.30`。
 - `desk.shao.one` 的 HTTPS 憑證有效。
 - API 與管理後台正常回應。

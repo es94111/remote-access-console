@@ -196,7 +196,9 @@ kubectl -n rustdesk get pods
 kubectl -n rustdesk get pvc
 ```
 
-預期四個 Deployment 都是 `AVAILABLE 1`，兩個 PVC 都是 `Bound`。`standard-rwo` 在 Autopilot 會使用 Compute Engine balanced Persistent Disk，相關行為可參考 [GKE Persistent Volume](https://cloud.google.com/kubernetes-engine/docs/concepts/persistent-volumes)。
+預期四個 Deployment 都是 `AVAILABLE 1`，三個工作負載 PVC（`mysql-data`、`rustdesk-data`、`geoip-data`）都是 `Bound`。`standard-rwo` 在 Autopilot 會使用 Compute Engine balanced Persistent Disk，相關行為可參考 [GKE Persistent Volume](https://cloud.google.com/kubernetes-engine/docs/concepts/persistent-volumes)。
+
+`geoip-data` 只掛載到 API 的 `/data/geoip`。首次啟動完成下載後，更新 API 時會直接重載既有 GeoIP 資料庫；更新 Web 不會碰觸這顆磁碟。API 只有在資料不存在或超過一週時才會下載更新。請勿把它改掛到 `rustdesk-data`，避免兩個 ReadWriteOnce 工作負載競爭同一顆磁碟。
 
 ## 9. 對外開放 RustDesk TCP/UDP
 
@@ -293,7 +295,7 @@ kubectl -n rustdesk get service
 ```
 
 - 五個 Deployment 均為 `READY 1/1`。
-- 三個 PVC 均為 `Bound`。
+- 四個 PVC（含 Caddy 與 GeoIP）均為 `Bound`。
 - 四個 L4 Service 共用 `$RUSTDESK_IP`。
 - 後台能透過 HTTPS 登入。
 - 兩台 RustDesk 用戶端都顯示已連線到自架伺服器。
@@ -307,7 +309,7 @@ kubectl -n rustdesk get service
 |---|---|---|
 | GKE 叢集管理費 | 1 個 Autopilot 叢集 | 官方目前列示 US$0.10／叢集小時；每個帳單帳戶每月有 US$74.40 GKE free tier credit，可抵一個 Autopilot 或 zonal Standard 叢集的管理費。 |
 | Autopilot 運算 | 約 1.75 vCPU、2.75 GiB 記憶體的 requests | 依區域、Autopilot 計價模式與實際執行時間收費；免費叢集管理額度不會抵掉 Pod 運算費。 |
-| Persistent Disk | 10 GiB MySQL + 1 GiB RustDesk + 1 GiB Caddy | 依配置容量持續計費，不是只算已使用空間。 |
+| Persistent Disk | 10 GiB MySQL + 1 GiB RustDesk + 1 GiB GeoIP + 1 GiB Caddy | 依配置容量持續計費，不是只算已使用空間。 |
 | L4 Load Balancer | 4 組 forwarding rules，共用 1 個 regional IP | 有 forwarding rule、資料處理與外部 IPv4 等費用。 |
 | 網路輸出 | 直接連線失敗時的 Relay 流量 | 通常是最需要監控的變動成本；遠端畫面經 hbbr 中繼時會產生較多網路輸出。 |
 
@@ -359,6 +361,15 @@ kubectl -n rustdesk rollout status deployment/rustdesk-core --timeout=10m
 ```
 
 更新 RustDesk core 時，只需更新 s6 all-in-one 映像，內含的 `hbbs` 與 `hbbr` 會保持同版。`Recreate` 策略會產生短暫中斷，但可避免兩個 Pod 同時寫同一個 ReadWriteOnce 磁碟。
+
+API 因 `geoip-data` 使用 ReadWriteOnce，也採用 `Recreate` 策略；更新 API 時會有短暫的 API／後台資料請求中斷，Web 靜態頁本身仍可載入。
+
+API 的 GeoIP 資料庫保存在獨立的 `geoip-data` PVC。更新後可用下列指令確認檔案仍在；正常情況 API 會載入既有檔案，只有資料不存在或超過一週才會更新下載：
+
+```bash
+kubectl -n rustdesk exec deployment/api -- \
+  sha256sum /data/geoip/GeoLite2-Country.mmdb
+```
 
 若新版應用有問題，可回復前一版 Deployment：
 
@@ -435,7 +446,7 @@ kubectl -n rustdesk logs deployment/rustdesk-core \
 
 ## 17. 完整移除
 
-> **警告：以下操作會刪除服務與資料。** 若刪除 `rustdesk` Namespace，MySQL 與 RustDesk PVC 對應的磁碟預設也會被回收。請先完成備份。
+> **警告：以下操作會刪除服務與資料。** 若刪除 `rustdesk` Namespace，MySQL、RustDesk 與 GeoIP PVC 對應的磁碟預設也會被回收。請先完成備份。
 
 先刪除對外資源，讓 GKE 清除 Load Balancer：
 

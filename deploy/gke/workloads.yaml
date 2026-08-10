@@ -25,6 +25,20 @@ spec:
       storage: 1Gi
 ---
 apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: geoip-data
+  namespace: rustdesk
+spec:
+  # GeoIP 只由 API 使用；獨立磁碟可避免和 RustDesk core 的 RWO 磁碟競爭掛載。
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: standard-rwo
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: v1
 kind: Service
 metadata:
   name: mysql
@@ -152,6 +166,9 @@ metadata:
   namespace: rustdesk
 spec:
   replicas: 1
+  # 搭配 RWO GeoIP 磁碟，避免滾動更新時兩個 API Pod 同時掛載同一顆磁碟。
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: api
@@ -162,7 +179,8 @@ spec:
     spec:
       containers:
         - name: api
-          image: es94111/rustdesk-api@sha256:a6cee6278a9f53dc8bed764aed5d90881545de06666c96e4bbe3eec59591e308
+          # v0.14.1（含 GeoIP 載入／更新支援）；以 manifest digest 鎖定發布內容。
+          image: es94111/rustdesk-api@sha256:eba98144194eaa1a68c83e8af1173ebd25b39d49fc64a724148d6d253f28f6bb
           imagePullPolicy: Always
           env:
             - name: DATABASE_URL
@@ -194,6 +212,9 @@ spec:
                   key: CORS_ORIGIN
             - name: RUST_LOG
               value: info
+            # GeoIP mmdb 存在 PVC；更新 API image 時會直接重新載入既有檔案。
+            - name: GEOIP_DB_PATH
+              value: /data/geoip/GeoLite2-Country.mmdb
             - name: OIDC_REDIRECT_URI
               valueFrom:
                 configMapKeyRef:
@@ -266,6 +287,13 @@ spec:
             limits:
               cpu: 250m
               memory: 512Mi
+          volumeMounts:
+            - name: geoip-data
+              mountPath: /data/geoip
+      volumes:
+        - name: geoip-data
+          persistentVolumeClaim:
+            claimName: geoip-data
 ---
 apiVersion: v1
 kind: Service
@@ -297,7 +325,8 @@ spec:
     spec:
       containers:
         - name: web
-          image: es94111/rustdesk-web@sha256:b104816e6448520373821cb8cd93529a5e60a0c09aed1c96af852bfd05ee8f4e
+          # 與 API 同步使用 v0.14.1 的已驗證 manifest digest。
+          image: es94111/rustdesk-web@sha256:3d77b7407cbc9d1dd1907d62d37ed7254c0e0c8ed8ef27ccb34e0752fd393f5e
           imagePullPolicy: Always
           ports:
             - name: http
