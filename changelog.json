@@ -1,6 +1,22 @@
 {
-  "currentVersion": "0.14.1",
+  "currentVersion": "0.14.2",
   "releases": [
+    {
+      "version": "0.14.2",
+      "date": "2026-08-10",
+      "title": "修正 GeoIP 資料庫部署後重複下載問題",
+      "type": "fixed",
+      "changes": [
+        {
+          "tag": "fixed",
+          "text": "GKE 部署新增 GeoIP 資料庫專用磁碟，更新 API 或 Web 服務時會沿用既有的地理位置資料庫，不必每次重新下載，避免命中下載來源的暫時限制。"
+        },
+        {
+          "tag": "fixed",
+          "text": "Zeabur 部署新增 GeoIP 資料庫專用資料卷，更新服務時會沿用既有資料庫，不必每次重新下載。"
+        }
+      ]
+    },
     {
       "version": "0.14.1",
       "date": "2026-08-10",

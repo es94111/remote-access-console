@@ -208,7 +208,7 @@ spec:
       template: PREBUILT_V2
       spec:
         source:
-          image: es94111/rustdesk-api:6c462e0
+          image: es94111/rustdesk-api:v0.14.1
         ports:
           - id: api
             port: 21114
@@ -216,6 +216,13 @@ spec:
         healthCheck:
           type: TCP
           port: api
+        # GeoIP mmdb 由 API 首次啟動下載；保存在此資料卷後，更新 image 不必重新下載。
+        volumes:
+          - id: geoip
+            dir: /data/geoip
+        instructions:
+          - title: GeoIP database
+            content: The API stores the GeoIP database in this volume. Existing services need this volume attached at /data/geoip (or a redeploy); the first migration downloads the database once.
         env:
           LISTEN_ADDR:
             default: 0.0.0.0:21114
@@ -231,6 +238,8 @@ spec:
             expose: true
           CORS_ORIGIN:
             default: "*"
+          GEOIP_DB_PATH:
+            default: /data/geoip/GeoLite2-Country.mmdb
 
     - name: web
       icon: https://raw.githubusercontent.com/rustdesk/rustdesk/master/res/logo.svg
@@ -240,7 +249,7 @@ spec:
       template: PREBUILT_V2
       spec:
         source:
-          image: es94111/rustdesk-web:6c462e0
+          image: es94111/rustdesk-web:v0.14.1
         ports:
           - id: web
             port: 80
