@@ -43,6 +43,8 @@ maxminddb = "0.30"
 # GeoIP 庫下載/解壓（MaxMind tar.gz、DB-IP gz）
 flate2 = "1"
 tar = "0.4"
+# Windows 一鍵安裝包（ZIP，保留官方 MSI 原始位元）
+zip = { version = "2.4.2", default-features = false }
 oxixml-c14n = "0.1.1"
 oxixml-dom = "0.1.1"
 

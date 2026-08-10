@@ -10,17 +10,31 @@
 //! 皆可解析此格式（未簽章 JSON 直接可用）。
 
 use std::io::{Cursor, Write};
+use std::time::Duration;
 
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipWriter};
 
 use super::{require_perm, AppState, ConsoleUser};
 use crate::error::ApiError;
 use crate::routes::admin_settings::set_setting;
 use crate::routes::client::{build_client_config, hbbs_public_key};
+
+/// 下載時固定的官方 Windows x64 MSI。封裝會核對 SHA-256，避免將 GitHub 的錯誤頁或
+/// 被替換的檔案交付給使用者。升級 RustDesk 時必須一併更新四個常數。
+const RUSTDESK_WINDOWS_X64_MSI_VERSION: &str = "1.4.9";
+const RUSTDESK_WINDOWS_X64_MSI_FILENAME: &str = "rustdesk-1.4.9-x86_64.msi";
+const RUSTDESK_WINDOWS_X64_MSI_URL: &str =
+    "https://github.com/rustdesk/rustdesk/releases/download/1.4.9/rustdesk-1.4.9-x86_64.msi";
+const RUSTDESK_WINDOWS_X64_MSI_SHA256: &str =
+    "c87d2f4cef2a5acd6003b6507dcfbf5d5168a256db082cd90b54d35193224aaa";
+const MAX_WINDOWS_INSTALLER_BYTES: usize = 128 * 1024 * 1024;
 
 /// 配置字串編碼：反轉的 URL_SAFE_NO_PAD base64url(JSON{host,relay,api,key})。
 /// 與官方用戶端 `ServerConfig.encode()` 一致；欄位序 host,relay,api,key。
@@ -41,7 +55,7 @@ pub fn encode_config_string(host: &str, relay: &str, api: &str, key: &str) -> St
 /// 不會重新編譯、重簽或修改 RustDesk 的二進位檔。
 #[derive(Debug, Deserialize)]
 pub struct ClientBundleReq {
-    /// 顯示在 RustDesk 用戶端的名稱（選填，空白時沿用品牌設定）。
+    /// 封裝顯示名稱（選填，空白時沿用品牌設定）。
     #[serde(default)]
     pub app_name: String,
     /// ID / rendezvous server（hbbs）。
@@ -113,12 +127,123 @@ pub async fn generate_client_bundle(
     Json(body): Json<ClientBundleReq>,
 ) -> Result<Response, ApiError> {
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "settings:view").await?;
+    let resolved = resolve_client_bundle(&state, &body).await?;
+    let package = build_client_bundle(
+        &resolved.app_name,
+        &resolved.config,
+        &resolved.config_string,
+    )
+    .map_err(|e| ApiError::internal(format!("產生用戶端部署封裝失敗: {e}")))?;
+    let filename = format!(
+        "{}-rustdesk-deployment.tar.gz",
+        package_slug(&resolved.app_name)
+    );
 
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "settings_client_bundle",
+        &format!(
+            "產生用戶端部署封裝（{}）",
+            if resolved.app_name.is_empty() {
+                "預設名稱"
+            } else {
+                &resolved.app_name
+            }
+        ),
+    )
+    .await;
+
+    Ok((
+        [
+            (
+                axum::http::header::CONTENT_TYPE,
+                "application/gzip".to_string(),
+            ),
+            (
+                axum::http::header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{filename}\""),
+            ),
+        ],
+        package,
+    )
+        .into_response())
+}
+
+/// POST /api/admin/settings/client-installer/windows — 產生可直接交付的 Windows 安裝包。
+///
+/// ZIP 內含未改寫的官方 RustDesk MSI，以及會提升權限並在安裝後套用伺服器設定的
+/// 啟動器。這不是重新簽署的自訂 MSI，因此官方 MSI 的簽章仍可由 Windows 驗證。
+pub async fn generate_windows_installer_bundle(
+    State(state): State<AppState>,
+    user: ConsoleUser,
+    Json(body): Json<ClientBundleReq>,
+) -> Result<Response, ApiError> {
+    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "settings:view").await?;
+    let resolved = resolve_client_bundle(&state, &body).await?;
+    let installer = download_official_windows_installer().await?;
+    let package = build_windows_installer_bundle(
+        &resolved.app_name,
+        &resolved.config,
+        &resolved.config_string,
+        &installer,
+    )
+    .map_err(|e| ApiError::internal(format!("產生 Windows 安裝包失敗: {e}")))?;
+    let filename = format!(
+        "{}-rustdesk-windows-installer.zip",
+        package_slug(&resolved.app_name)
+    );
+
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "settings_client_windows_installer",
+        &format!(
+            "產生 Windows 一鍵安裝包（{}，RustDesk {} x64）",
+            if resolved.app_name.is_empty() {
+                "預設名稱"
+            } else {
+                &resolved.app_name
+            },
+            installer.version
+        ),
+    )
+    .await;
+
+    Ok((
+        [
+            (
+                axum::http::header::CONTENT_TYPE,
+                "application/zip".to_string(),
+            ),
+            (
+                axum::http::header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{filename}\""),
+            ),
+        ],
+        package,
+    )
+        .into_response())
+}
+
+struct ResolvedClientBundle {
+    app_name: String,
+    config: Value,
+    config_string: String,
+}
+
+async fn resolve_client_bundle(
+    state: &AppState,
+    body: &ClientBundleReq,
+) -> Result<ResolvedClientBundle, ApiError> {
     // 先讀取已儲存的預設值；若尚未設定中繼，仍允許管理員在本次請求完整填入。
-    let defaults = build_client_config(&state, "", "")
-        .await
-        .ok()
-        .map(|(config, _)| config);
+    let defaults = match build_client_config(state, "", "").await {
+        Ok((config, _)) => Some(config),
+        // 自動模式應保留原始原因（例如尚未設定中繼），而不是回覆較籠統的欄位錯誤。
+        Err(error) if !has_manual_connection_value(body) => return Err(error),
+        // 管理員正在手動覆寫時，允許用請求內提供的值完成封裝。
+        Err(_) => None,
+    };
     let default_value = |key: &str| {
         defaults
             .as_ref()
@@ -162,7 +287,7 @@ pub async fn generate_client_bundle(
         "no-pin": false,
     });
     if !app_name.is_empty() && app_name != "RustDesk Server" {
-        config["custom-app-name"] = json!(app_name);
+        config["custom-app-name"] = json!(app_name.clone());
     }
     let config_string = encode_config_string(
         config["custom-rendezvous-server"]
@@ -172,39 +297,23 @@ pub async fn generate_client_bundle(
         config["api-server"].as_str().unwrap_or_default(),
         config["key"].as_str().unwrap_or_default(),
     );
-    let package = build_client_bundle(&app_name, &config, &config_string)
-        .map_err(|e| ApiError::internal(format!("產生用戶端部署封裝失敗: {e}")))?;
-    let filename = format!("{}-rustdesk-deployment.tar.gz", package_slug(&app_name));
 
-    super::log_console(
-        &state.pool,
-        user.0.sub,
-        "settings_client_bundle",
-        &format!(
-            "產生用戶端部署封裝（{}）",
-            if app_name.is_empty() {
-                "預設名稱"
-            } else {
-                &app_name
-            }
-        ),
-    )
-    .await;
+    Ok(ResolvedClientBundle {
+        app_name,
+        config,
+        config_string,
+    })
+}
 
-    Ok((
-        [
-            (
-                axum::http::header::CONTENT_TYPE,
-                "application/gzip".to_string(),
-            ),
-            (
-                axum::http::header::CONTENT_DISPOSITION,
-                format!("attachment; filename=\"{filename}\""),
-            ),
-        ],
-        package,
-    )
-        .into_response())
+fn has_manual_connection_value(body: &ClientBundleReq) -> bool {
+    [
+        &body.id_server,
+        &body.relay_server,
+        &body.api_server,
+        &body.hbbs_key,
+    ]
+    .into_iter()
+    .any(|value| !value.trim().is_empty())
 }
 
 fn choose_value<'a>(requested: &'a str, fallback: &'a str) -> &'a str {
@@ -268,6 +377,296 @@ fn package_slug(app_name: &str) -> String {
     } else {
         slug.chars().take(48).collect()
     }
+}
+
+struct OfficialWindowsInstaller {
+    version: &'static str,
+    filename: &'static str,
+    source_url: &'static str,
+    sha256: &'static str,
+    bytes: Vec<u8>,
+}
+
+/// 下載官方發行檔並比對釘選的 SHA-256。使用者輸入完全不參與 URL，因此這不是 proxy
+/// 或任意 URL 下載端點；若 GitHub 無法提供預期檔案，寧可拒絕產生封裝。
+async fn download_official_windows_installer() -> Result<OfficialWindowsInstaller, ApiError> {
+    let url = reqwest::Url::parse(RUSTDESK_WINDOWS_X64_MSI_URL).map_err(|error| {
+        tracing::error!(error = %error, "invalid pinned RustDesk Windows installer URL");
+        ApiError::internal("Windows 安裝包來源設定無效")
+    })?;
+    if url.scheme() != "https"
+        || url.host_str() != Some("github.com")
+        || url.path()
+            != format!(
+                "/rustdesk/rustdesk/releases/download/{RUSTDESK_WINDOWS_X64_MSI_VERSION}/{RUSTDESK_WINDOWS_X64_MSI_FILENAME}"
+            )
+    {
+        tracing::error!("untrusted pinned RustDesk Windows installer URL");
+        return Err(ApiError::internal("Windows 安裝包來源設定不受信任"));
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .connect_timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .user_agent(concat!("rustdesk-server/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|error| {
+            tracing::error!(error = %error, "failed to build RustDesk installer HTTP client");
+            ApiError::internal("無法建立 Windows 安裝包下載連線")
+        })?;
+    let mut response = client.get(url).send().await.map_err(|error| {
+        tracing::warn!(error = %error, "failed to download pinned RustDesk Windows installer");
+        ApiError::bad_gateway("無法從 RustDesk 官方取得 Windows 安裝程式，請稍後再試")
+    })?;
+    if !response.status().is_success() {
+        tracing::warn!(status = %response.status(), "RustDesk Windows installer download failed");
+        return Err(ApiError::bad_gateway(
+            "RustDesk 官方 Windows 安裝程式暫時無法下載，請稍後再試",
+        ));
+    }
+    if response.content_length().unwrap_or(0) > MAX_WINDOWS_INSTALLER_BYTES as u64 {
+        tracing::warn!(
+            content_length = response.content_length(),
+            "RustDesk Windows installer exceeds the configured download limit"
+        );
+        return Err(ApiError::bad_gateway(
+            "RustDesk 官方安裝程式大小超出允許範圍",
+        ));
+    }
+
+    let capacity = response
+        .content_length()
+        .unwrap_or(0)
+        .min(MAX_WINDOWS_INSTALLER_BYTES as u64) as usize;
+    let mut bytes = Vec::with_capacity(capacity);
+    while let Some(chunk) = response.chunk().await.map_err(|error| {
+        tracing::warn!(error = %error, "failed while downloading RustDesk Windows installer");
+        ApiError::bad_gateway("下載 RustDesk 官方 Windows 安裝程式時中斷，請稍後再試")
+    })? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_WINDOWS_INSTALLER_BYTES {
+            tracing::warn!("RustDesk Windows installer exceeded the configured download limit");
+            return Err(ApiError::bad_gateway(
+                "RustDesk 官方安裝程式大小超出允許範圍",
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+
+    let actual_sha256 = format!("{:x}", Sha256::digest(&bytes));
+    if !actual_sha256.eq_ignore_ascii_case(RUSTDESK_WINDOWS_X64_MSI_SHA256) {
+        tracing::error!(
+            expected_sha256 = RUSTDESK_WINDOWS_X64_MSI_SHA256,
+            actual_sha256,
+            "downloaded RustDesk Windows installer digest does not match"
+        );
+        return Err(ApiError::bad_gateway(
+            "RustDesk 官方 Windows 安裝程式完整性驗證失敗，請稍後再試",
+        ));
+    }
+
+    Ok(OfficialWindowsInstaller {
+        version: RUSTDESK_WINDOWS_X64_MSI_VERSION,
+        filename: RUSTDESK_WINDOWS_X64_MSI_FILENAME,
+        source_url: RUSTDESK_WINDOWS_X64_MSI_URL,
+        sha256: RUSTDESK_WINDOWS_X64_MSI_SHA256,
+        bytes,
+    })
+}
+
+fn build_windows_installer_bundle(
+    app_name: &str,
+    config: &Value,
+    config_string: &str,
+    installer: &OfficialWindowsInstaller,
+) -> anyhow::Result<Vec<u8>> {
+    let config_json = serde_json::to_vec_pretty(config)?;
+    let manifest = serde_json::to_vec_pretty(&json!({
+        "format": 1,
+        "generated_at": chrono::Utc::now().to_rfc3339(),
+        "app_name": app_name,
+        "platform": "windows",
+        "architecture": "x86_64",
+        "official_installer": {
+            "file_name": installer.filename,
+            "version": installer.version,
+            "source_url": installer.source_url,
+            "sha256": installer.sha256,
+        },
+        "files": [
+            "Install-RustDesk.cmd",
+            "Install-RustDesk.ps1",
+            installer.filename,
+            "server-config.txt",
+            "config.json",
+            "README.txt"
+        ]
+    }))?;
+    let installer_script = windows_bootstrap_install_script(installer);
+    let mut archive = ZipWriter::new(Cursor::new(Vec::new()));
+    append_windows_zip_file(
+        &mut archive,
+        "Install-RustDesk.cmd",
+        windows_bootstrap_cmd().as_bytes(),
+    )?;
+    append_windows_zip_file(
+        &mut archive,
+        "Install-RustDesk.ps1",
+        installer_script.as_bytes(),
+    )?;
+    append_windows_zip_file(&mut archive, installer.filename, &installer.bytes)?;
+    append_windows_zip_file(
+        &mut archive,
+        "server-config.txt",
+        format!("{config_string}\n").as_bytes(),
+    )?;
+    append_windows_zip_file(&mut archive, "config.json", &config_json)?;
+    append_windows_zip_file(
+        &mut archive,
+        "README.txt",
+        windows_installer_readme(app_name, installer).as_bytes(),
+    )?;
+    append_windows_zip_file(&mut archive, "manifest.json", &manifest)?;
+    let output = archive.finish()?;
+    Ok(output.into_inner())
+}
+
+fn append_windows_zip_file<W: Write + std::io::Seek>(
+    archive: &mut ZipWriter<W>,
+    path: &str,
+    data: &[u8],
+) -> anyhow::Result<()> {
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    archive.start_file(path, options)?;
+    archive.write_all(data)?;
+    Ok(())
+}
+
+fn windows_bootstrap_cmd() -> &'static str {
+    "@echo off\r\nsetlocal\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%~dp0Install-RustDesk.ps1\"\r\nset \"exit_code=%ERRORLEVEL%\"\r\nif not \"%exit_code%\"==\"0\" (\r\n  echo.\r\n  echo RustDesk installation did not complete. See the message above.\r\n  pause\r\n)\r\nexit /b %exit_code%\r\n"
+}
+
+fn windows_bootstrap_install_script(installer: &OfficialWindowsInstaller) -> String {
+    r#"# Requires PowerShell 5.1 or later.
+[CmdletBinding()]
+param([switch]$Elevated)
+
+$ErrorActionPreference = 'Stop'
+
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$principal = New-Object Security.Principal.WindowsPrincipal($identity)
+if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+  $escapedScriptPath = $PSCommandPath.Replace('"', '""')
+  $arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$escapedScriptPath`" -Elevated"
+  $process = Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList $arguments -Wait -PassThru
+  exit $process.ExitCode
+}
+
+function Find-RustDeskExe {
+  $candidates = @((Join-Path $env:ProgramFiles 'RustDesk\RustDesk.exe'))
+  if (${env:ProgramFiles(x86)}) {
+    $candidates += Join-Path ${env:ProgramFiles(x86)} 'RustDesk\RustDesk.exe'
+  }
+  foreach ($candidate in $candidates) {
+    if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) { return $candidate }
+  }
+  foreach ($root in @(
+    'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+    'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+  )) {
+    $entry = Get-ItemProperty -Path $root -ErrorAction SilentlyContinue |
+      Where-Object { $_.DisplayName -like 'RustDesk*' -and $_.InstallLocation } |
+      Select-Object -First 1
+    if ($entry) {
+      $candidate = Join-Path $entry.InstallLocation 'RustDesk.exe'
+      if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+    }
+  }
+  return $null
+}
+
+$installerPath = Join-Path $PSScriptRoot '__INSTALLER_FILENAME__'
+$expectedInstallerSha256 = '__INSTALLER_SHA256__'
+$serverConfigPath = Join-Path $PSScriptRoot 'server-config.txt'
+
+if (-not (Test-Path -LiteralPath $installerPath -PathType Leaf)) {
+  throw "Missing bundled installer: $installerPath"
+}
+$actualInstallerSha256 = (Get-FileHash -LiteralPath $installerPath -Algorithm SHA256).Hash.ToLowerInvariant()
+if ($actualInstallerSha256 -ne $expectedInstallerSha256) {
+  throw 'The bundled RustDesk installer failed its SHA-256 integrity check.'
+}
+$signature = Get-AuthenticodeSignature -LiteralPath $installerPath
+if ($signature.Status -ne 'Valid') {
+  throw "The bundled RustDesk installer does not have a valid Authenticode signature: $($signature.Status)"
+}
+
+$rustDeskPath = Find-RustDeskExe
+if (-not $rustDeskPath) {
+  $install = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', "`"$installerPath`"", '/qn', '/norestart') -Wait -PassThru
+  if ($install.ExitCode -notin @(0, 3010)) {
+    throw "RustDesk MSI installation failed with exit code $($install.ExitCode)."
+  }
+  $deadline = (Get-Date).AddSeconds(60)
+  do {
+    Start-Sleep -Seconds 2
+    $rustDeskPath = Find-RustDeskExe
+  } while (-not $rustDeskPath -and (Get-Date) -lt $deadline)
+}
+if (-not $rustDeskPath) {
+  throw 'RustDesk.exe was not found after installation.'
+}
+
+$service = Get-Service -Name 'RustDesk' -ErrorAction SilentlyContinue
+if (-not $service) {
+  & $rustDeskPath '--install-service'
+  if ($LASTEXITCODE -ne 0) { throw "RustDesk service installation failed with exit code $LASTEXITCODE." }
+  $service = Get-Service -Name 'RustDesk' -ErrorAction SilentlyContinue
+}
+if ($service -and $service.Status -ne 'Running') {
+  Start-Service -Name $service.Name
+  $service.WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
+}
+
+$serverConfig = (Get-Content -LiteralPath $serverConfigPath -Raw).Trim()
+if ([string]::IsNullOrWhiteSpace($serverConfig)) {
+  throw 'The bundled server configuration is empty.'
+}
+& $rustDeskPath '--config' $serverConfig
+if ($LASTEXITCODE -ne 0) { throw "RustDesk configuration failed with exit code $LASTEXITCODE." }
+
+Start-Process -FilePath $rustDeskPath
+Write-Host 'RustDesk was installed and configured successfully.'
+"#
+    .replace("__INSTALLER_FILENAME__", installer.filename)
+    .replace("__INSTALLER_SHA256__", installer.sha256)
+}
+
+fn windows_installer_readme(app_name: &str, installer: &OfficialWindowsInstaller) -> String {
+    let display_name = if app_name.is_empty() {
+        "RustDesk"
+    } else {
+        app_name
+    };
+    format!(
+        "{display_name} RustDesk Windows 安裝包\n\n\
+使用方式\n\
+1. 解壓縮此 ZIP 檔。\n\
+2. 雙擊 Install-RustDesk.cmd，並在 Windows 提示時允許系統管理員權限。\n\
+3. 啟動器會驗證內附的官方 RustDesk {version} x64 MSI 簽章與 SHA-256，安裝後套用 ID、Relay、API 與 hbbs 公開金鑰，最後開啟 RustDesk。\n\n\
+本封裝內的 {filename} 是 RustDesk 官方原始 MSI，未經重新編譯、改寫或重簽。\n\
+官方來源：{source_url}\n\
+SHA-256：{sha256}\n\n\
+注意\n\
+- 此安裝包僅適用 64 位元 Intel/AMD Windows。\n\
+- 若電腦已有 RustDesk，啟動器會保留現有安裝並直接套用伺服器設定。\n\
+- 不會設定固定遠端密碼、部署 Token 或任何帳密。\n\
+- 請勿只雙擊 MSI；應執行 Install-RustDesk.cmd，才能在安裝後自動套用伺服器設定。\n",
+        version = installer.version,
+        filename = installer.filename,
+        source_url = installer.source_url,
+        sha256 = installer.sha256,
+    )
 }
 
 fn build_client_bundle(
@@ -460,6 +859,7 @@ mod tests {
     use std::io::Read;
 
     use super::*;
+    use zip::ZipArchive;
 
     #[test]
     fn client_bundle_contains_config_and_platform_scripts() {
@@ -515,5 +915,88 @@ mod tests {
     fn package_slug_is_safe_for_download_filename() {
         assert_eq!(package_slug("Acme Remote / 台灣"), "acme-remote");
         assert_eq!(package_slug("台灣遠端"), "rustdesk");
+    }
+
+    #[test]
+    fn empty_connection_fields_select_server_auto_detection() {
+        let auto = ClientBundleReq {
+            app_name: "Acme Remote".to_string(),
+            id_server: String::new(),
+            relay_server: String::new(),
+            api_server: String::new(),
+            hbbs_key: String::new(),
+        };
+        assert!(!has_manual_connection_value(&auto));
+
+        let manual = ClientBundleReq {
+            app_name: String::new(),
+            id_server: "hbbs.example.com".to_string(),
+            relay_server: String::new(),
+            api_server: String::new(),
+            hbbs_key: String::new(),
+        };
+        assert!(has_manual_connection_value(&manual));
+    }
+
+    #[test]
+    fn windows_installer_bundle_contains_official_msi_and_safe_bootstrapper() {
+        let config = json!({
+            "custom-rendezvous-server": "hbbs.example.com",
+            "relay-server": "hbbr.example.com:21117",
+            "api-server": "https://api.example.com",
+            "key": "public-key",
+            "no-pin": false,
+        });
+        let config_string = encode_config_string(
+            "hbbs.example.com",
+            "hbbr.example.com:21117",
+            "https://api.example.com",
+            "public-key",
+        );
+        let installer = OfficialWindowsInstaller {
+            version: "1.4.9",
+            filename: "rustdesk-1.4.9-x86_64.msi",
+            source_url: "https://github.com/rustdesk/rustdesk/releases/download/1.4.9/rustdesk-1.4.9-x86_64.msi",
+            sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            bytes: b"official-msi-bytes".to_vec(),
+        };
+        let bundle =
+            build_windows_installer_bundle("Acme Remote", &config, &config_string, &installer)
+                .unwrap();
+
+        let mut archive = ZipArchive::new(Cursor::new(bundle)).unwrap();
+        let mut files = BTreeMap::new();
+        for index in 0..archive.len() {
+            let mut entry = archive.by_index(index).unwrap();
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).unwrap();
+            files.insert(entry.name().to_string(), data);
+        }
+
+        assert_eq!(
+            files.get(installer.filename).unwrap(),
+            &installer.bytes,
+            "the official installer bytes must be preserved in the ZIP"
+        );
+        assert_eq!(
+            String::from_utf8(files.get("server-config.txt").unwrap().clone())
+                .unwrap()
+                .trim(),
+            config_string
+        );
+        let script = String::from_utf8(files.get("Install-RustDesk.ps1").unwrap().clone()).unwrap();
+        assert!(script.contains("msiexec.exe"));
+        assert!(script.contains("'--config' $serverConfig"));
+        assert!(script.contains(installer.sha256));
+        assert!(!script.contains(&config_string));
+        assert!(files.contains_key("Install-RustDesk.cmd"));
+        assert!(files.contains_key("config.json"));
+        assert!(files.contains_key("README.txt"));
+        let manifest: Value = serde_json::from_slice(files.get("manifest.json").unwrap()).unwrap();
+        assert_eq!(
+            manifest["official_installer"]["file_name"],
+            installer.filename
+        );
+        assert_eq!(manifest["official_installer"]["sha256"], installer.sha256);
     }
 }

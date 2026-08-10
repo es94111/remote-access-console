@@ -11,7 +11,7 @@ import { Card, PageHeader, StatusBadge } from '../components/Page';
 type SectionKey =
   | 'audit' | 'tfa' | 'policy' | 'smtp' | 'smtpTest' | 'emails' | 'relay' | 'relayGeoip' | 'oidc' | 'oidcTest'
   | 'saml' | 'samlTest' | 'branding' | 'backup' | 'ldap' | 'ldapTest' | 'other' | 'preset' | 'apiToken'
-  | 'hbbsKey' | 'clientConfig' | 'clientBundle';
+  | 'hbbsKey' | 'clientConfig' | 'clientBundle' | 'clientWindowsInstaller';
 
 type SettingsCategory = 'general' | 'security' | 'identity' | 'notifications' | 'deployment' | 'maintenance';
 
@@ -106,6 +106,7 @@ export default function Settings() {
   const [clientBundle, setClientBundle] = useState<ClientBundleRequest>({
     app_name: '', id_server: '', relay_server: '', api_server: '', hbbs_key: '',
   });
+  const [clientBundleManualOverride, setClientBundleManualOverride] = useState(false);
   const [loadError, setLoadError] = useState('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -153,6 +154,9 @@ export default function Settings() {
           api_server: cc.api_server,
           hbbs_key: cc.hbbs_key || '',
         });
+      } else {
+        // 無法自動偵測時直接開啟手動覆寫，讓管理員能補齊連線參數。
+        setClientBundleManualOverride(true);
       }
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : '無法讀取伺服器設定');
@@ -185,22 +189,26 @@ export default function Settings() {
     setSearchParams(next);
   }
 
+  async function runSectionAction(key: SectionKey, fn: () => Promise<string>) {
+    setError('');
+    setSaved(null);
+    setBusy(key);
+    try {
+      const message = await fn();
+      setSavedText(message);
+      setSaved(key);
+      setTimeout(() => setSaved((cur) => (cur === key ? null : cur)), 4000);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '儲存失敗，請稍後再試');
+    } finally {
+      setBusy(null);
+    }
+  }
+
   function submitter(key: SectionKey, fn: () => Promise<string>) {
     return async (e: React.FormEvent) => {
       e.preventDefault();
-      setError('');
-      setSaved(null);
-      setBusy(key);
-      try {
-        const message = await fn();
-        setSavedText(message);
-        setSaved(key);
-        setTimeout(() => setSaved((cur) => (cur === key ? null : cur)), 4000);
-      } catch (err) {
-        setError(err instanceof Error ? err.message : '儲存失敗，請稍後再試');
-      } finally {
-        setBusy(null);
-      }
+      await runSectionAction(key, fn);
     };
   }
 
@@ -307,17 +315,19 @@ export default function Settings() {
     const cc = await api.getClientConfig();
     setClientConfig(cc);
     setHbbsKey(cc.hbbs_key || '');
-    setClientBundle((current) => ({
-      ...current,
-      id_server: cc.id_server || cc.relay_host,
-      relay_server: cc.relay_host,
-      api_server: cc.api_server,
-      hbbs_key: cc.hbbs_key || '',
-    }));
+    if (!clientBundleManualOverride) {
+      setClientBundle((current) => ({
+        ...current,
+        id_server: cc.id_server || cc.relay_host,
+        relay_server: cc.relay_host,
+        api_server: cc.api_server,
+        hbbs_key: cc.hbbs_key || '',
+      }));
+    }
     return '配置字串已重新產生';
   });
   const downloadClientBundle = submitter('clientBundle', async () => {
-    const blob = await api.downloadClientBundle(clientBundle);
+    const blob = await api.downloadClientBundle(clientBundleManualOverride ? clientBundle : undefined);
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -325,6 +335,16 @@ export default function Settings() {
     a.click();
     URL.revokeObjectURL(url);
     return '自訂用戶端部署封裝已下載';
+  });
+  const downloadWindowsInstaller = () => runSectionAction('clientWindowsInstaller', async () => {
+    const blob = await api.downloadWindowsInstallerBundle(clientBundleManualOverride ? clientBundle : undefined);
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'rustdesk-windows-installer.zip';
+    a.click();
+    URL.revokeObjectURL(url);
+    return 'Windows 一鍵安裝包已下載';
   });
   const createToken = submitter('apiToken', async () => {
     if (!tokenName.trim()) throw new Error('請輸入 Token 名稱');
@@ -708,21 +728,49 @@ export default function Settings() {
             <div className="field" style={{ borderTop: '1px solid var(--color-border)', paddingTop: 'var(--space-3)' }}>
               <span className="field__label">自訂用戶端生成器（部署封裝）</span>
               <p className="text-muted text-sm">
-                產生一份跨平台部署封裝，內含 <code>config.json</code>、伺服器配置字串，以及 Windows、Linux、macOS 的套用指令。ID、Relay 與 API 可使用不同主機；API 經 HTTPS 反向代理時，請填完整的 <code>https://</code> 位址。
+                預設會直接讀取目前伺服器的設定，產生可交付給使用者的 Windows 一鍵安裝包或跨平台設定套用封裝。Windows 一鍵安裝包內含未改寫的官方 RustDesk x64 MSI 與自動設定啟動器。
               </p>
               <form onSubmit={downloadClientBundle} className="stack" style={{ marginTop: 'var(--space-3)' }}>
-                <Field label="用戶端顯示名稱" value={clientBundle.app_name} onChange={(e) => setClientBundle({ ...clientBundle, app_name: e.target.value })} placeholder="例如：Acme Remote" hint="寫入設定中的 custom app name；留空時沿用目前品牌名稱。" />
-                <Field label="ID 伺服器（hbbs）" value={clientBundle.id_server} onChange={(e) => setClientBundle({ ...clientBundle, id_server: e.target.value })} placeholder="hbbs.example.com 或 hbbs.example.com:21116" required mono />
-                <Field label="Relay 伺服器（hbbr）" value={clientBundle.relay_server} onChange={(e) => setClientBundle({ ...clientBundle, relay_server: e.target.value })} placeholder="hbbr.example.com:21117" required mono />
-                <Field label="API 伺服器" value={clientBundle.api_server} onChange={(e) => setClientBundle({ ...clientBundle, api_server: e.target.value })} placeholder="https://api.example.com（留空時依 ID 伺服器推導）" mono />
-                <Field label="hbbs 公開金鑰" value={clientBundle.hbbs_key} onChange={(e) => setClientBundle({ ...clientBundle, hbbs_key: e.target.value })} placeholder="留空時沿用上方已儲存的金鑰" mono />
+                <div className="field">
+                  <span className="field__label">自動偵測的伺服器設定</span>
+                  {clientConfig ? (
+                    <p className="text-muted text-sm">
+                      ID：<code>{clientConfig.id_server}</code>　Relay：<code>{clientConfig.relay_host}</code>　API：<code>{clientConfig.api_server}</code>　公開金鑰：{clientConfig.hbbs_key ? '已設定' : '未設定'}
+                    </p>
+                  ) : (
+                    <Alert tone="warning">目前無法自動偵測伺服器設定。請先檢查中繼伺服器設定，或改用下方手動覆寫。</Alert>
+                  )}
+                  <div className="form-actions">
+                    <button type="button" className="btn btn--sm" onClick={refreshClientConfig} disabled={busy !== null}><Icon name="refresh" size={14} />重新偵測</button>
+                  </div>
+                  <p className="field__hint">按下下載時，系統會再次從伺服器讀取最新設定，不會依賴此頁面較早的預填資料。</p>
+                </div>
+
+                <CheckField
+                  label="設定不正確時，手動修改參數"
+                  hint="勾選後才會以以下欄位覆寫自動偵測結果；未勾選時不需填寫。"
+                  checked={clientBundleManualOverride}
+                  onChange={(e) => setClientBundleManualOverride(e.target.checked)}
+                />
+
+                {clientBundleManualOverride && <div className="stack" style={{ padding: 'var(--space-3)', border: '1px solid var(--color-border)', borderRadius: 'var(--radius-md)' }}>
+                  <Field label="用戶端顯示名稱" value={clientBundle.app_name} onChange={(e) => setClientBundle({ ...clientBundle, app_name: e.target.value })} placeholder="例如：Acme Remote" hint="用於封裝名稱與 config.json；留空時沿用目前品牌名稱。" />
+                  <Field label="ID 伺服器（hbbs）" value={clientBundle.id_server} onChange={(e) => setClientBundle({ ...clientBundle, id_server: e.target.value })} placeholder="hbbs.example.com 或 hbbs.example.com:21116" required mono />
+                  <Field label="Relay 伺服器（hbbr）" value={clientBundle.relay_server} onChange={(e) => setClientBundle({ ...clientBundle, relay_server: e.target.value })} placeholder="hbbr.example.com:21117" required mono />
+                  <Field label="API 伺服器" value={clientBundle.api_server} onChange={(e) => setClientBundle({ ...clientBundle, api_server: e.target.value })} placeholder="https://api.example.com（留空時依 ID 伺服器推導）" mono />
+                  <Field label="hbbs 公開金鑰" value={clientBundle.hbbs_key} onChange={(e) => setClientBundle({ ...clientBundle, hbbs_key: e.target.value })} placeholder="留空時沿用上方已儲存的金鑰" mono />
+                </div>}
                 <div className="form-actions">
-                  <SubmitButton loading={busy === 'clientBundle'} loadingText="產生中…"><Icon name="download" size={16} />下載部署封裝（.tar.gz）</SubmitButton>
-                  {saved === 'clientBundle' && <span className="badge badge--success"><Icon name="check" size={13} />{savedText}</span>}
+                  <button type="button" className="btn btn--primary" onClick={downloadWindowsInstaller} disabled={busy !== null}>
+                    {busy === 'clientWindowsInstaller' && <span className="btn__spinner" aria-hidden="true" />}
+                    <Icon name="download" size={16} />{busy === 'clientWindowsInstaller' ? '正在取得官方 MSI…' : '下載 Windows 一鍵安裝包（使用目前伺服器設定）'}
+                  </button>
+                  <SubmitButton loading={busy === 'clientBundle' || busy === 'clientWindowsInstaller'} loadingText={busy === 'clientWindowsInstaller' ? '正在取得官方 MSI…' : '產生中…'}><Icon name="download" size={16} />下載部署封裝（使用目前伺服器設定）</SubmitButton>
+                  {(saved === 'clientBundle' || saved === 'clientWindowsInstaller') && <span className="badge badge--success"><Icon name="check" size={13} />{savedText}</span>}
                 </div>
               </form>
               <Alert tone="info">
-                此封裝需要先安裝官方 RustDesk 用戶端；它不會重新編譯、重簽或變更 RustDesk 執行檔的圖示、套件識別與官方簽章，因此不是 RustDesk Server Pro 的二進位客戶端生成器。
+                Windows 包適用於 x64 Windows。請讓使用者先解壓 ZIP，再雙擊 <code>Install-RustDesk.cmd</code> 並接受 UAC；它會驗證官方 MSI、安裝 RustDesk、套用設定並開啟用戶端。它不設定固定遠端密碼，也不會重新編譯、重簽或變更 RustDesk 執行檔。
               </Alert>
             </div>
           </div>

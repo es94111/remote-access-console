@@ -556,7 +556,7 @@ export const api = {
   },
 
   // 自訂用戶端部署封裝（config.json + 跨平台套用指令）
-  async downloadClientBundle(body: ClientBundleRequest) {
+  async downloadClientBundle(body?: ClientBundleRequest) {
     const token = getToken();
     const res = await fetch('/api/admin/settings/client-bundle', {
       method: 'POST',
@@ -564,12 +564,32 @@ export const api = {
         'Content-Type': 'application/json',
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
       },
-      body: JSON.stringify(body),
+      body: JSON.stringify(body ?? {}),
     });
     if (!res.ok) {
       const data = await res.json().catch(() => null);
       throw new Error(data?.error || (res.status === 502
         ? '服務暫時無法回應（HTTP 502）。請確認 API 服務已更新並查看伺服器日誌。'
+        : `HTTP ${res.status}`));
+    }
+    return res.blob();
+  },
+
+  // Windows 一鍵安裝包（官方 MSI + 安裝後套用伺服器設定的啟動器）
+  async downloadWindowsInstallerBundle(body?: ClientBundleRequest) {
+    const token = getToken();
+    const res = await fetch('/api/admin/settings/client-installer/windows', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify(body ?? {}),
+    });
+    if (!res.ok) {
+      const data = await res.json().catch(() => null);
+      throw new Error(data?.error || (res.status === 502
+        ? '暫時無法取得官方 Windows 安裝程式，請稍後再試。'
         : `HTTP ${res.status}`));
     }
     return res.blob();

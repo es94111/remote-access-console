@@ -122,14 +122,16 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 
 ### 5. 自訂用戶端設定與部署封裝
 
-管理後台「設定 → 自訂用戶端設定與部署封裝」可以產生跨平台部署封裝，內容包含：
+管理後台「設定 → 自訂用戶端設定與部署封裝」會在產生時優先讀取目前伺服器的設定；只有偵測結果不正確時，管理員才需要展開手動覆寫。跨平台部署封裝內容包含：
 
 - `config.json` 與可匯入的伺服器配置字串。
 - Windows、Linux、macOS 的設定套用指令。
 - 獨立指定的 **ID（hbbs）**、**Relay（hbbr）**、**API** 與 **公開金鑰**；API 經 HTTPS 反向代理時可直接填完整 `https://` URL。
-- 選填的用戶端顯示名稱，寫入 RustDesk 支援的 `custom-app-name` 設定。
+- 選填的用戶端顯示名稱，保留在 `config.json` 與封裝資訊中。
 
-封裝**不含 RustDesk 執行檔**；請先安裝官方公開版 RustDesk，再執行其中的設定指令。它不會重新編譯、重簽或改變執行檔的名稱、圖示、套件識別與官方簽章，因此不是 RustDesk Server Pro 的二進位「自定義客戶端生成器」。
+除既有的跨平台 `.tar.gz` 設定封裝外，管理後台也可產生 **Windows x64 一鍵安裝包（.zip）**。ZIP 內含未改寫的官方 RustDesk MSI、`Install-RustDesk.cmd` 與設定腳本；使用者解壓後雙擊 CMD、允許 UAC，即會驗證 MSI 的 SHA-256 與 Authenticode 簽章、安裝 RustDesk、套用 ID／Relay／API／公開金鑰並開啟用戶端。這讓管理員可直接把 ZIP 交給使用者，使用者不必先手動安裝再匯入設定。
+
+Windows 包的官方 MSI 由伺服器在產生時從 RustDesk GitHub Release 取得，並以釘選的 SHA-256 驗證後才放入 ZIP；MSI 位元內容、檔名與官方簽章皆不會被修改或重簽。它不設定固定遠端密碼、部署 Token 或其他帳密，也不是 RustDesk Server Pro 的二進位「自定義客戶端生成器」。ARM64 與真正單一、自行簽署的 EXE／MSI 需另建受控 Windows 建置與簽章流程。
 
 ### 6. 與 RustDesk Server Pro 的功能對照
 
