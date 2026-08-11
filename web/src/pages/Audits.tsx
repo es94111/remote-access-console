@@ -4,6 +4,7 @@ import { auditText } from '../auditText';
 import Icon from '../components/Icon';
 import { Alert, AsyncSection, EmptyState } from '../components/Feedback';
 import { Card, PageHeader } from '../components/Page';
+import { formatDateTime, useTimezone } from '../timezone';
 
 type Kind = 'conn' | 'file' | 'alarm' | 'console';
 
@@ -24,6 +25,7 @@ export default function Audits() {
   const [editingId, setEditingId] = useState<number | null>(null);
   const [note, setNote] = useState('');
   const [savingNote, setSavingNote] = useState(false);
+  const timezone = useTimezone();
 
   const load = useCallback(async (k: Kind) => {
     setLoading(true);
@@ -128,7 +130,7 @@ export default function Audits() {
                   const text = auditText(log.kind, log.action, log.detail);
                   return (
                   <tr key={log.id}>
-                    <td className="table__time">{new Date(log.created_at).toLocaleString('zh-TW')}</td>
+                    <td className="table__time">{formatDateTime(log.created_at, timezone)}</td>
                     <td className="table__num">{log.user_id ?? '—'}</td>
                     <td className="table__id">{log.device_id ?? '—'}</td>
                     <td>{text.action}</td>

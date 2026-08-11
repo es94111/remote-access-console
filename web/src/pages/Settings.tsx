@@ -7,11 +7,13 @@ import Icon, { type IconName } from '../components/Icon';
 import { Alert, ErrorState } from '../components/Feedback';
 import { CheckField, Field, SelectField, SubmitButton } from '../components/Form';
 import { Card, PageHeader, StatusBadge } from '../components/Page';
+import { formatDateTime, TIMEZONE_OPTIONS, useTimezone } from '../timezone';
+import { setTimezoneLocal } from '../api';
 
 type SectionKey =
   | 'audit' | 'tfa' | 'policy' | 'smtp' | 'smtpTest' | 'emails' | 'relay' | 'relayGeoip' | 'oidc' | 'oidcTest'
   | 'saml' | 'samlTest' | 'branding' | 'backup' | 'ldap' | 'ldapTest' | 'other' | 'preset' | 'apiToken'
-  | 'hbbsKey' | 'clientConfig' | 'clientBundle' | 'clientWindowsInstaller';
+  | 'hbbsKey' | 'clientConfig' | 'clientBundle' | 'clientWindowsInstaller' | 'timezone';
 
 type SettingsCategory = 'general' | 'security' | 'identity' | 'notifications' | 'deployment' | 'maintenance';
 
@@ -130,6 +132,8 @@ export default function Settings() {
   const [busy, setBusy] = useState<SectionKey | null>(null);
   const [saved, setSaved] = useState<SectionKey | null>(null);
   const [savedText, setSavedText] = useState('');
+  const timezone = useTimezone();
+  const [timezoneBusy, setTimezoneBusy] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -333,6 +337,22 @@ export default function Settings() {
     setOther(await api.setOtherSwitches(other));
     return '其他設定已更新';
   });
+  const changeTimezone = async (tz: string) => {
+    setError('');
+    setSaved(null);
+    setTimezoneBusy(true);
+    try {
+      const resp = await api.setMyTimezone(tz);
+      setTimezoneLocal(resp.timezone);
+      setSavedText('時區設定已更新');
+      setSaved('timezone');
+      setTimeout(() => setSaved((cur) => (cur === 'timezone' ? null : cur)), 4000);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '更新時區失敗');
+    } finally {
+      setTimezoneBusy(false);
+    }
+  };
   const savePreset = submitter('preset', async () => {
     setPreset(await api.setDeploymentPreset(preset));
     return '部署預設已更新';
@@ -559,7 +579,7 @@ export default function Settings() {
 
         <Card title="寄信紀錄" description="最近寄出的信件與狀態；Zeabur 提供者可查詢即時狀態。" actions={<button type="button" className="btn" onClick={refreshEmails} disabled={busy === 'emails'}><Icon name="refresh" size={16} />重新整理</button>}>
           {emailLogs.length === 0 ? <p className="text-muted text-sm">尚未有寄信紀錄。</p> : <div className="table-wrap"><table className="table"><caption className="sr-only">寄信紀錄</caption><thead><tr><th scope="col">時間</th><th scope="col">收件人</th><th scope="col">主旨</th><th scope="col">提供者</th><th scope="col">狀態</th><th scope="col" className="table__actions">操作</th></tr></thead><tbody>
-            {emailLogs.map((log) => <tr key={log.id}><td className="table__time">{new Date(log.created_at).toLocaleString('zh-TW')}</td><td>{log.recipient}</td><td className="table__truncate" style={{ maxWidth: 200 }}>{log.subject}</td><td>{log.provider === 'zeabur' ? 'Zeabur' : 'SMTP'}</td><td><StatusBadge tone={emailStatusTone(log.status)}>{log.status}</StatusBadge></td><td className="table__actions">{log.provider === 'zeabur' && log.email_id ? <button type="button" className="btn btn--sm" onClick={() => checkEmailLogStatus(log)} disabled={busy === 'emails'}><Icon name="refresh" size={14} />查詢狀態</button> : <span className="text-muted text-sm">—</span>}</td></tr>)}
+            {emailLogs.map((log) => <tr key={log.id}><td className="table__time">{formatDateTime(log.created_at, timezone)}</td><td>{log.recipient}</td><td className="table__truncate" style={{ maxWidth: 200 }}>{log.subject}</td><td>{log.provider === 'zeabur' ? 'Zeabur' : 'SMTP'}</td><td><StatusBadge tone={emailStatusTone(log.status)}>{log.status}</StatusBadge></td><td className="table__actions">{log.provider === 'zeabur' && log.email_id ? <button type="button" className="btn btn--sm" onClick={() => checkEmailLogStatus(log)} disabled={busy === 'emails'}><Icon name="refresh" size={14} />查詢狀態</button> : <span className="text-muted text-sm">—</span>}</td></tr>)}
           </tbody></table></div>}
         </Card>
           </SettingsCategoryGroup>
@@ -655,6 +675,26 @@ export default function Settings() {
             <Field label="顯示名稱屬性" value={ldap.ldap_display_name_attr} onChange={(e) => setLdap({ ...ldap, ldap_display_name_attr: e.target.value })} hint="如 cn 或 displayName；email 固定取 mail 屬性。" mono />
           </div>{actions('ldap')}</form>
           <div className="form-actions"><button type="button" className="btn" onClick={testLdap} disabled={busy === 'ldapTest'}><Icon name="wifi" size={16} />測試連線</button>{saved === 'ldapTest' && <span className="badge badge--success"><Icon name="check" size={13} />{savedText}</span>}</div>
+        </Card>
+          </SettingsCategoryGroup>
+
+          <SettingsCategoryGroup active={activeCategory === 'general'}>
+        <Card title="時區顯示" description="主控台各頁的日期時間（審計日誌、設備最後上線、寄信紀錄等）依此時區顯示；此偏好跟隨登入帳號。">
+          <div className="stack">
+            <SelectField
+              label="時區"
+              value={timezone}
+              onChange={(e) => changeTimezone(e.target.value)}
+              hint="選擇「使用瀏覽器預設」以外的時區後，所有日期時間都會換算到該時區顯示。"
+            >
+              <option value="">使用瀏覽器預設</option>
+              {TIMEZONE_OPTIONS.map((opt) => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+            </SelectField>
+            <div className="form-actions">
+              {timezoneBusy && <span className="badge"><span className="btn__spinner" aria-hidden="true" />儲存中…</span>}
+              {saved === 'timezone' && <span className="badge badge--success"><Icon name="check" size={13} />{savedText}</span>}
+            </div>
+          </div>
         </Card>
           </SettingsCategoryGroup>
 
@@ -818,7 +858,7 @@ export default function Settings() {
             <div className="form-actions"><SubmitButton loading={busy === 'apiToken'} loadingText="建立中…">建立 Token</SubmitButton></div>
           </form>
           {tokens.length === 0 ? <p className="text-muted text-sm">尚未建立 API Token。</p> : <div className="table-wrap"><table className="table"><caption className="sr-only">API Token 清單</caption><thead><tr><th scope="col">名稱</th><th scope="col">建立時間</th><th scope="col">上次使用</th><th scope="col" className="table__actions">操作</th></tr></thead><tbody>
-            {tokens.map((token) => <tr key={token.guid}><td>{token.name}</td><td className="table__time">{new Date(token.created_at).toLocaleString('zh-TW')}</td><td className="table__time">{token.last_used_at ? new Date(token.last_used_at).toLocaleString('zh-TW') : '尚未使用'}</td><td className="table__actions"><button type="button" className="btn btn--sm btn--danger" onClick={() => deleteToken(token)}><Icon name="trash" size={14} />刪除</button></td></tr>)}
+            {tokens.map((token) => <tr key={token.guid}><td>{token.name}</td><td className="table__time">{formatDateTime(token.created_at, timezone)}</td><td className="table__time">{token.last_used_at ? formatDateTime(token.last_used_at, timezone) : '尚未使用'}</td><td className="table__actions"><button type="button" className="btn btn--sm btn--danger" onClick={() => deleteToken(token)}><Icon name="trash" size={14} />刪除</button></td></tr>)}
           </tbody></table></div>}
         </Card>
           </SettingsCategoryGroup>

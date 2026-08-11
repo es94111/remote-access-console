@@ -2565,3 +2565,79 @@ async fn admin_login_requires_tfa_when_enabled() {
     assert!(v4["access_token"].is_string());
     assert_eq!(v4["type"], "access_token");
 }
+
+/// 時區偏好（伺服器端，每個帳號）：登入回應帶 timezone，GET/POST /api/admin/me/timezone roundtrip，
+/// 不同使用者互不影響。
+#[tokio::test]
+async fn user_timezone_preference() {
+    let app = test_app().await;
+    let token = get_admin_token(&app).await;
+
+    // 登入回應初始 timezone 為空（使用瀏覽器預設）
+    let (s, v) = post_json(
+        &app,
+        "/api/admin/login",
+        None,
+        json!({"username":"admin","password":"adminpass"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["user"]["timezone"], "");
+
+    // 未設定時 GET 回空字串
+    let (s, v) = get_json(&app, "/api/admin/me/timezone", Some(&token)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["timezone"], "");
+
+    // 設定時區後 GET 回同值
+    let (s, v) = post_json(
+        &app,
+        "/api/admin/me/timezone",
+        Some(&token),
+        json!({"timezone":"Asia/Taipei"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["timezone"], "Asia/Taipei");
+    let (s, v) = get_json(&app, "/api/admin/me/timezone", Some(&token)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["timezone"], "Asia/Taipei");
+
+    // 再次登入回應也帶已設定的時區
+    let (s, v) = post_json(
+        &app,
+        "/api/admin/login",
+        None,
+        json!({"username":"admin","password":"adminpass"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["user"]["timezone"], "Asia/Taipei");
+
+    // 其他使用者不受影響：建立一般使用者並登入，timezone 應為空
+    create_user(&app, &token, "tz-user", "password123").await;
+    let (s, v) = post_json(
+        &app,
+        "/api/admin/login",
+        None,
+        json!({"username":"tz-user","password":"password123"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["user"]["timezone"], "");
+    let tz_user_token = v["access_token"].as_str().unwrap().to_string();
+    let (s, v) = get_json(&app, "/api/admin/me/timezone", Some(&tz_user_token)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["timezone"], "");
+
+    // 清除時區（空字串）
+    let (s, v) = post_json(
+        &app,
+        "/api/admin/me/timezone",
+        Some(&token),
+        json!({"timezone":""}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["timezone"], "");
+}

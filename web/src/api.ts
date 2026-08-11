@@ -4,6 +4,7 @@ const TOKEN_KEY = 'rustdesk_admin_token';
 const PERMS_KEY = 'rustdesk_admin_perms';
 const IS_ADMIN_KEY = 'rustdesk_admin_is_admin';
 const NAME_KEY = 'rustdesk_admin_name';
+const TIMEZONE_KEY = 'rustdesk_admin_timezone';
 const SESSION_CHANGE_EVENT = 'rustdesk-session-change';
 
 function notifySessionChanged() {
@@ -32,6 +33,19 @@ export function subscribeSessionChanged(callback: () => void) {
   };
 }
 
+/** Subscribe to timezone preference changes. */
+export function subscribeTimezone(callback: () => void) {
+  const onStorage = (event: StorageEvent) => {
+    if (event.key === TIMEZONE_KEY) callback();
+  };
+  window.addEventListener(SESSION_CHANGE_EVENT, callback);
+  window.addEventListener('storage', onStorage);
+  return () => {
+    window.removeEventListener(SESSION_CHANGE_EVENT, callback);
+    window.removeEventListener('storage', onStorage);
+  };
+}
+
 export function getSessionSnapshot(): string {
   return getToken() || '';
 }
@@ -50,16 +64,32 @@ export function getIsAdmin(): boolean {
 export function getUserName(): string {
   return localStorage.getItem(NAME_KEY) || '';
 }
-export function setSession(user: { is_admin: boolean; permissions: string[]; name?: string; display_name?: string }) {
+/** 目前登入者的時區偏好（IANA 名稱）；空字串 = 未設定，以瀏覽器預設時區顯示。 */
+export function getTimezone(): string {
+  return localStorage.getItem(TIMEZONE_KEY) || '';
+}
+/** 寫入時區偏好並通知訂閱者（供 useTimezone 重新渲染）。 */
+export function setTimezoneLocal(tz: string) {
+  if (tz) localStorage.setItem(TIMEZONE_KEY, tz);
+  else localStorage.removeItem(TIMEZONE_KEY);
+  notifySessionChanged();
+}
+export function setSession(user: { is_admin: boolean; permissions: string[]; name?: string; display_name?: string; timezone?: string }) {
   localStorage.setItem(IS_ADMIN_KEY, user.is_admin ? '1' : '0');
   localStorage.setItem(PERMS_KEY, JSON.stringify(user.permissions || []));
   localStorage.setItem(NAME_KEY, user.display_name || user.name || '');
+  // 伺服器端偏好為準：有回傳（含空字串）就同步寫入 localStorage；沒回傳（舊版伺服器）則不動。
+  if (user.timezone !== undefined) {
+    if (user.timezone) localStorage.setItem(TIMEZONE_KEY, user.timezone);
+    else localStorage.removeItem(TIMEZONE_KEY);
+  }
 }
 export function clearSession() {
   localStorage.removeItem(TOKEN_KEY);
   localStorage.removeItem(PERMS_KEY);
   localStorage.removeItem(IS_ADMIN_KEY);
   localStorage.removeItem(NAME_KEY);
+  localStorage.removeItem(TIMEZONE_KEY);
   notifySessionChanged();
 }
 
@@ -164,7 +194,7 @@ export interface AuditLog {
 export interface AdminLoginResp {
   access_token?: string;
   type?: string;
-  user?: { name: string; display_name: string; is_admin: boolean; permissions: string[] };
+  user?: { name: string; display_name: string; is_admin: boolean; permissions: string[]; timezone?: string };
 }
 
 // ---------- 管理端點 ----------
@@ -601,6 +631,14 @@ export const api = {
   },
   setHbbsKey(hbbs_key: string) {
     return request<{ hbbs_key: string }>('/admin/settings/hbbs-key', { method: 'POST', body: JSON.stringify({ hbbs_key }) });
+  },
+
+  // 目前登入者的時區偏好
+  getMyTimezone() {
+    return request<{ timezone: string }>('/admin/me/timezone');
+  },
+  setMyTimezone(timezone: string) {
+    return request<{ timezone: string }>('/admin/me/timezone', { method: 'POST', body: JSON.stringify({ timezone }) });
   },
 
   // 自訂品牌（白標）— 公開端點（無需登入）

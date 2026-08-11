@@ -4,6 +4,7 @@ import { auditText, translateKind } from '../auditText';
 import Icon, { type IconName } from '../components/Icon';
 import { AsyncSection, EmptyState, ErrorState } from '../components/Feedback';
 import { Card, PageHeader, StatusBadge } from '../components/Page';
+import { formatDateTime, useTimezone } from '../timezone';
 
 type StatTone = 'default' | 'accent' | 'success';
 
@@ -11,6 +12,7 @@ export default function Dashboard() {
   const [stats, setStats] = useState<DashboardStats | null>(null);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
+  const timezone = useTimezone();
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -117,7 +119,7 @@ export default function Dashboard() {
                   const text = auditText(a.kind, a.action, a.detail);
                   return (
                     <tr key={a.id}>
-                      <td className="table__time">{new Date(a.created_at).toLocaleString('zh-TW')}</td>
+                      <td className="table__time">{formatDateTime(a.created_at, timezone)}</td>
                       <td><StatusBadge tone="info" dot={false}>{translateKind(a.kind)}</StatusBadge></td>
                       <td>{text.action}</td>
                       <td className="table__truncate text-muted" title={text.detail}>
