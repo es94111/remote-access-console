@@ -130,6 +130,26 @@ pub struct ApiTokenQuery {
     pub kind: Option<String>,
 }
 
+/// 比對 API token 明文，回傳對應的 token id；無匹配回 None。
+/// 供 `/api/devices/cli`、`/api/devices/deploy` 等用戶端指令列端點共用。
+pub async fn verify_api_token(pool: &sqlx::MySqlPool, token: &str) -> Option<i64> {
+    let token = token.trim();
+    if token.is_empty() {
+        return None;
+    }
+    let rows: Vec<(i64, String)> =
+        sqlx::query_as("SELECT id, token_hash FROM api_tokens ORDER BY id DESC LIMIT 100")
+            .fetch_all(pool)
+            .await
+            .ok()?;
+    for (id, hash) in rows {
+        if crate::tfa::verify_code(token, &hash) {
+            return Some(id);
+        }
+    }
+    None
+}
+
 /// 以 API token 查詢稽核日誌（程式化存取，不需 Bearer）。
 /// token 改經 `X-API-Token` header 傳遞（不放 query string，
 /// 避免長期 token 洩漏到 Web server access log、瀏覽器歷史或 Referrer）。
@@ -145,22 +165,7 @@ pub async fn query_by_token(
         .unwrap_or("")
         .trim()
         .to_string();
-    if api_token.is_empty() {
-        return Err(ApiError::unauthorized("Invalid token"));
-    }
-    // 比對所有 token hash
-    let rows: Vec<(i64, String)> =
-        sqlx::query_as("SELECT id, token_hash FROM api_tokens ORDER BY id DESC LIMIT 100")
-            .fetch_all(&state.pool)
-            .await?;
-    let mut matched_id: Option<i64> = None;
-    for (id, hash) in rows {
-        if crate::tfa::verify_code(&api_token, &hash) {
-            matched_id = Some(id);
-            break;
-        }
-    }
-    let token_id = match matched_id {
+    let token_id = match verify_api_token(&state.pool, &api_token).await {
         Some(id) => id,
         None => return Err(ApiError::unauthorized("Invalid token")),
     };

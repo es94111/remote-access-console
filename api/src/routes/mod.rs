@@ -35,7 +35,9 @@ use crate::models::User;
 
 /// 管理員登入（給 Web 後台用）。路徑 /api/admin/login。
 /// 2FA 續接：若使用者已啟用 TOTP，第一次登入回 type:"tfa_required"，
-/// 前端帶 tfaCode 再 POST 一次完成登入（與 /api/login 行為一致）。
+/// 前端帶 tfaCode 再 POST 一次完成登入。
+/// 注意：官方 RustDesk 用戶端的 /api/login 續接回 email_check + tfa_type（見 client.rs login），
+/// 此處 tfa_required 僅供 Web 主控台前端（Login.tsx）使用。
 #[derive(Deserialize)]
 #[allow(non_snake_case)]
 pub struct AdminLoginReq {
@@ -43,6 +45,9 @@ pub struct AdminLoginReq {
     pub password: String,
     #[serde(default)]
     pub tfaCode: Option<String>,
+    /// Email 登入驗證碼（email_2fa 續接）
+    #[serde(default)]
+    pub verificationCode: Option<String>,
 }
 
 pub async fn admin_login(
@@ -108,6 +113,33 @@ pub async fn admin_login(
         let backup_ok = client::verify_backup_code(&state, user.id, tfa_code).await;
         if !otp_ok && !backup_ok {
             return Err(ApiError::bad_request("驗證碼錯誤"));
+        }
+    }
+
+    // Email 登入驗證（2FA）：TOTP 啟用後此設定不作用。
+    // 啟用 email_2fa 的使用者，第一次登入回 type:"email_check" 並寄驗證碼；
+    // 帶 verificationCode 再 POST 一次完成登入。
+    let email_2fa = user.email_2fa_enabled
+        && !user.email.is_empty()
+        && user.email_verified
+        && !user.tfa_enabled;
+    if email_2fa {
+        let code = body.verificationCode.as_deref().unwrap_or("");
+        if code.is_empty() {
+            client::send_login_code(&state, &user.email).await?;
+            return Ok(axum::Json(json!({
+                "type": "email_check",
+                "user": {
+                    "name": user.name,
+                    "display_name": user.display_name,
+                    "is_admin": user.is_admin,
+                    "timezone": user.timezone,
+                }
+            })));
+        }
+        let ok = client::verify_login_code(&state, &user.email, code).await?;
+        if !ok {
+            return Err(ApiError::bad_request("驗證碼錯誤或已過期"));
         }
     }
 
@@ -210,6 +242,18 @@ pub fn build_router(state: AppState) -> axum::Router {
             post(admin_users::force_logout),
         )
         .route("/api/users/:guid/role", post(admin_users::assign_user_role))
+        .route(
+            "/api/users/:guid/admin-roles",
+            get(admin_users::list_user_roles).post(admin_users::set_user_roles),
+        )
+        .route(
+            "/api/users/:guid/assign-devices",
+            post(admin_users::assign_devices_to_user),
+        )
+        .route(
+            "/api/users/:guid/email-2fa",
+            post(admin_users::set_email_2fa),
+        )
         .route(
             "/api/users/:guid/ip-whitelist",
             post(admin_users::set_ip_whitelist),
@@ -720,11 +764,11 @@ pub async fn load_perms(pool: &MySqlPool, user_id: i64, is_admin: bool) -> Vec<S
     if is_admin {
         return vec![];
     }
-    // 取該使用者的角色權限（多角色取聯集）
+    // 取該使用者的角色權限（多角色取聯集），經 user_admin_roles join 表。
     let rows: Vec<(String,)> = sqlx::query_as(
         "SELECT r.perms FROM admin_roles r
-         JOIN users u ON u.role_id = r.id
-         WHERE u.id = ?",
+         JOIN user_admin_roles uar ON uar.admin_role_id = r.id
+         WHERE uar.user_id = ?",
     )
     .bind(user_id)
     .fetch_all(pool)
@@ -740,6 +784,90 @@ pub async fn load_perms(pool: &MySqlPool, user_id: i64, is_admin: bool) -> Vec<S
         }
     }
     set
+}
+
+/// 使用者的角色範圍資訊，供 list_users / list_devices / list_audits 依範圍過濾。
+/// - has_global：任一 global 角色 → 可管理該權限的所有資源。
+/// - individual：individual 角色 → 只看自己的設備與日誌。
+/// - group_scoped：user_group_ids / device_group_ids / include_unassigned 聯集。
+pub struct ScopeInfo {
+    pub has_global: bool,
+    pub has_individual: bool,
+    pub user_group_ids: Vec<i64>,
+    pub device_group_ids: Vec<i64>,
+    pub include_unassigned: bool,
+}
+
+/// 讀取使用者的角色範圍（非管理員）。管理員視為 has_global。
+pub async fn load_scope(pool: &MySqlPool, user_id: i64, is_admin: bool) -> ScopeInfo {
+    if is_admin {
+        return ScopeInfo {
+            has_global: true,
+            has_individual: false,
+            user_group_ids: vec![],
+            device_group_ids: vec![],
+            include_unassigned: false,
+        };
+    }
+    let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT r.role_type, r.scope FROM admin_roles r
+         JOIN user_admin_roles uar ON uar.admin_role_id = r.id
+         WHERE uar.user_id = ?",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    let mut info = ScopeInfo {
+        has_global: false,
+        has_individual: false,
+        user_group_ids: vec![],
+        device_group_ids: vec![],
+        include_unassigned: false,
+    };
+    for (role_type, scope) in rows {
+        match role_type.as_str() {
+            "individual" => info.has_individual = true,
+            "global" => info.has_global = true,
+            "group_scoped" => {
+                if let Some(s) = scope.as_deref().and_then(|s| {
+                    serde_json::from_str::<crate::routes::admin_roles::RoleScope>(s).ok()
+                }) {
+                    // 解析群組 guid → id
+                    for g in &s.user_group_guids {
+                        if let Some((id,)) =
+                            sqlx::query_as::<_, (i64,)>("SELECT id FROM user_groups WHERE guid = ?")
+                                .bind(g)
+                                .fetch_optional(pool)
+                                .await
+                                .unwrap_or(None)
+                        {
+                            if !info.user_group_ids.contains(&id) {
+                                info.user_group_ids.push(id);
+                            }
+                        }
+                    }
+                    for g in &s.device_group_guids {
+                        if let Some((id,)) = sqlx::query_as::<_, (i64,)>(
+                            "SELECT id FROM device_groups WHERE guid = ?",
+                        )
+                        .bind(g)
+                        .fetch_optional(pool)
+                        .await
+                        .unwrap_or(None)
+                        {
+                            if !info.device_group_ids.contains(&id) {
+                                info.device_group_ids.push(id);
+                            }
+                        }
+                    }
+                    info.include_unassigned |= s.include_unassigned;
+                }
+            }
+            _ => {}
+        }
+    }
+    info
 }
 
 /// 檢查非管理員是否有指定權限；管理員一律通過。無權限回 Err(forbidden)。

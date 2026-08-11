@@ -63,6 +63,7 @@ async fn run_migrations(pool: &MySqlPool) -> anyhow::Result<()> {
             last_online DATETIME,
             note TEXT,
             status TINYINT NOT NULL DEFAULT 1 COMMENT '0=disabled,1=normal',
+            device_username VARCHAR(128) NOT NULL DEFAULT '',
             created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY (owner_user_id) REFERENCES users(id) ON DELETE SET NULL
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
@@ -148,6 +149,8 @@ async fn run_migrations(pool: &MySqlPool) -> anyhow::Result<()> {
             guid VARCHAR(36) NOT NULL UNIQUE,
             name VARCHAR(128) NOT NULL UNIQUE,
             perms VARCHAR(512) NOT NULL DEFAULT '' COMMENT '逗號分隔的權限鍵，如 users:list,devices:list',
+            role_type VARCHAR(16) NOT NULL DEFAULT 'global' COMMENT 'global/individual/group_scoped',
+            scope TEXT COMMENT 'JSON：{user_group_ids:[],device_group_ids:[],include_unassigned:bool}，僅 group_scoped 用',
             created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
         "#,
@@ -246,9 +249,52 @@ async fn run_migrations(pool: &MySqlPool) -> anyhow::Result<()> {
             "timezone",
             "ADD COLUMN timezone VARCHAR(64) NOT NULL DEFAULT ''",
         ),
+        (
+            "email_2fa_enabled",
+            "ADD COLUMN email_2fa_enabled BOOLEAN NOT NULL DEFAULT FALSE",
+        ),
     ] {
         ensure_column(pool, "users", col, ddl).await?;
     }
+
+    // 管理角色三型態（global/individual/group_scoped）與群組範圍。
+    ensure_column(
+        pool,
+        "admin_roles",
+        "role_type",
+        "ADD COLUMN role_type VARCHAR(16) NOT NULL DEFAULT 'global'",
+    )
+    .await?;
+    ensure_column(
+        pool,
+        "admin_roles",
+        "scope",
+        "ADD COLUMN scope TEXT COMMENT 'JSON：{user_group_ids:[],device_group_ids:[],include_unassigned:bool}'",
+    )
+    .await?;
+
+    // 使用者 ↔ 管理角色多對多（官方：一使用者可多角色，權限聯集）。
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS user_admin_roles (
+            user_id INT NOT NULL,
+            admin_role_id INT NOT NULL,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (user_id, admin_role_id),
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+            FOREIGN KEY (admin_role_id) REFERENCES admin_roles(id) ON DELETE CASCADE
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+        "#,
+    )
+    .execute(pool)
+    .await?;
+    // 遷移：既有 users.role_id（單一角色）複製進 join 表，保持相容。
+    sqlx::query(
+        r#"INSERT IGNORE INTO user_admin_roles (user_id, admin_role_id)
+           SELECT id, role_id FROM users WHERE role_id IS NOT NULL"#,
+    )
+    .execute(pool)
+    .await?;
 
     // 為既有 devices 表補設備群組欄位
     ensure_column(
@@ -265,6 +311,15 @@ async fn run_migrations(pool: &MySqlPool) -> anyhow::Result<()> {
         "devices",
         "last_ip",
         "ADD COLUMN last_ip VARCHAR(45) NOT NULL DEFAULT ''",
+    )
+    .await?;
+
+    // 設備登入的系統使用者名稱（--assign --device_username / 後台 Devices-Edit Info）。
+    ensure_column(
+        pool,
+        "devices",
+        "device_username",
+        "ADD COLUMN device_username VARCHAR(128) NOT NULL DEFAULT ''",
     )
     .await?;
 
@@ -480,27 +535,30 @@ async fn run_migrations(pool: &MySqlPool) -> anyhow::Result<()> {
     .execute(pool)
     .await?;
 
-    // 內建「Default」控制角色（所有權限 = 用戶端設定）
-    let default_exists: (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM control_roles WHERE name = 'Default'")
+    // 內建控制角色：所有權限 = 用戶端設定。
+    // 「Default」給已登入但未指派角色的控制端；「Not Logged」給未登入連線（官方兩者並存）。
+    let default_perms = serde_json::json!({
+        "keyboard": "default", "mouse": "default", "printer": "default",
+        "clipboard": "default", "file_transfer": "default", "audio": "default",
+        "camera": "default", "terminal": "default", "tcp_tunnel": "default",
+        "remote_restart": "default", "record_session": "default",
+        "block_user_input": "default", "remote_config_modification": "default"
+    })
+    .to_string();
+    for name in ["Default", "Not Logged"] {
+        let exists: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM control_roles WHERE name = ?")
+            .bind(name)
             .fetch_one(pool)
             .await?;
-    if default_exists.0 == 0 {
-        let guid = uuid::Uuid::new_v4().to_string();
-        // 預設：每個權限都是 "default"（用戶端設定）
-        let default_perms = serde_json::json!({
-            "keyboard": "default", "mouse": "default", "printer": "default",
-            "clipboard": "default", "file_transfer": "default", "audio": "default",
-            "camera": "default", "terminal": "default", "tcp_tunnel": "default",
-            "remote_restart": "default", "record_session": "default",
-            "block_user_input": "default", "remote_config_modification": "default"
-        })
-        .to_string();
-        sqlx::query("INSERT INTO control_roles (guid, name, perms) VALUES (?, 'Default', ?)")
-            .bind(&guid)
-            .bind(&default_perms)
-            .execute(pool)
-            .await?;
+        if exists.0 == 0 {
+            let guid = uuid::Uuid::new_v4().to_string();
+            sqlx::query("INSERT INTO control_roles (guid, name, perms) VALUES (?, ?, ?)")
+                .bind(&guid)
+                .bind(name)
+                .bind(&default_perms)
+                .execute(pool)
+                .await?;
+        }
     }
 
     // 告警通知規則：alarm 審計事件觸發時，依規則寄 Email 或 POST webhook。

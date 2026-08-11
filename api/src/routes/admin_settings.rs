@@ -406,13 +406,17 @@ pub async fn set_audit_retention(
     Ok(Json(json!({ "audit_retention_days": days })))
 }
 
-/// 「其他」開關設定：只有管理員可存取日誌 / 停用取得可存取裝置 / 允許非管理員共享通訊錄到其他群組。
+/// 「其他」開關設定：只有管理員可存取日誌 / 停用取得可存取裝置 / 允許非管理員共享通訊錄到其他群組 /
+/// 新設備需部署（--deploy）。
 #[derive(Serialize, Deserialize)]
 pub struct OtherSwitches {
     pub only_admin_can_view_logs: bool,
     pub disable_accessible_devices: bool,
     /// 預設 true（與官方一致）
     pub allow_share_ab_cross_group: bool,
+    /// 新設備需部署（官方「Require deployment for new devices」）；預設 false
+    #[serde(default)]
+    pub require_deploy: bool,
 }
 
 pub async fn get_other_switches(
@@ -433,6 +437,10 @@ pub async fn get_other_switches(
             .await
             .and_then(|s| s.parse::<bool>().ok())
             .unwrap_or(true),
+        require_deploy: get_setting(&state.pool, "require_deploy")
+            .await
+            .and_then(|s| s.parse::<bool>().ok())
+            .unwrap_or(false),
     }))
 }
 
@@ -458,6 +466,12 @@ pub async fn set_other_switches(
         &state.pool,
         "allow_share_ab_cross_group",
         &body.allow_share_ab_cross_group.to_string(),
+    )
+    .await?;
+    set_setting(
+        &state.pool,
+        "require_deploy",
+        &body.require_deploy.to_string(),
     )
     .await?;
     super::log_console(

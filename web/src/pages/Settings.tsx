@@ -51,6 +51,7 @@ const EMPTY_OTHER: OtherSwitches = {
   only_admin_can_view_logs: false,
   disable_accessible_devices: false,
   allow_share_ab_cross_group: true,
+  require_deploy: false,
 };
 const EMPTY_PRESET: DeploymentPreset = {
   address_book_name: '', tag: '', alias: '', password: '', note: '',
@@ -704,6 +705,7 @@ export default function Settings() {
             <CheckField label="只有管理員可檢視日誌" hint="開啟後，具備日誌權限的一般管理角色也無法檢視或匯出日誌。" checked={other.only_admin_can_view_logs} onChange={(e) => setOther({ ...other, only_admin_can_view_logs: e.target.checked })} />
             <CheckField label="停用可存取裝置清單" hint="用戶端將無法取得帳號可存取的裝置與群組清單。" checked={other.disable_accessible_devices} onChange={(e) => setOther({ ...other, disable_accessible_devices: e.target.checked })} />
             <CheckField label="允許跨群組共享通訊錄" hint="關閉後，非管理員不能將通訊錄共享給其他使用者群組。" checked={other.allow_share_ab_cross_group} onChange={(e) => setOther({ ...other, allow_share_ab_cross_group: e.target.checked })} />
+            <CheckField label="新設備需部署" hint="開啟後，新設備必須以 --deploy 搭配 API Token 註冊（官方「Require deployment for new devices」）。" checked={other.require_deploy} onChange={(e) => setOther({ ...other, require_deploy: e.target.checked })} />
           </div>{actions('other')}</form>
         </Card>
           </SettingsCategoryGroup>

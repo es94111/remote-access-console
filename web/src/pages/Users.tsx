@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
-import { api, AdminRole, ControlRole, User, UserGroup } from '../api';
+import { api, AdminRole, ControlRole, Device, User, UserGroup } from '../api';
 import Icon from '../components/Icon';
 import Modal from '../components/Modal';
 import ActionMenu, { type MenuAction } from '../components/ActionMenu';
 import { Alert, AsyncSection, EmptyState } from '../components/Feedback';
-import { Field, SelectField, SubmitButton } from '../components/Form';
+import { CheckField, Field, SelectField, SubmitButton } from '../components/Form';
 import { Card, PageHeader, StatusBadge } from '../components/Page';
 import { BackupCodesDialog, TfaDialog, WhitelistDialog } from '../components/UserDialogs';
 
@@ -15,6 +15,8 @@ export default function Users() {
   const [controlRoles, setControlRoles] = useState<ControlRole[]>([]);
   // 每位使用者的控制角色 guid（userGuid → controlRoleGuid）
   const [userControlRoles, setUserControlRoles] = useState<Record<string, string>>({});
+  // 每位使用者的管理角色 guid 清單（userGuid → role guids，多角色聯集）
+  const [userRoles, setUserRoles] = useState<Record<string, string[]>>({});
   const [error, setError] = useState('');
   const [actionError, setActionError] = useState('');
   const [loading, setLoading] = useState(true);
@@ -31,6 +33,10 @@ export default function Users() {
   const [backupUser, setBackupUser] = useState<User | null>(null);
   const [backupCodes, setBackupCodes] = useState<string[]>([]);
   const [whitelistUser, setWhitelistUser] = useState<User | null>(null);
+  // 批次指派設備給使用者
+  const [assignUser, setAssignUser] = useState<User | null>(null);
+  const [devicesForAssign, setDevicesForAssign] = useState<Device[]>([]);
+  const [assignSelected, setAssignSelected] = useState<Set<string>>(new Set());
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -45,6 +51,8 @@ export default function Users() {
       setControlRoles(crList);
       // 取每位使用者的控制角色（非管理員才有意義）
       const crMap: Record<string, string> = {};
+      // 取每位使用者的管理角色（多角色）
+      const roleMap: Record<string, string[]> = {};
       await Promise.all(
         resp.users
           .filter((u) => !u.is_admin)
@@ -53,9 +61,14 @@ export default function Users() {
               const r = await api.getUserControlRole(u.guid);
               if (r.control_role_guid) crMap[u.guid] = r.control_role_guid;
             } catch { /* ignore */ }
+            try {
+              const rr = await api.listUserRoles(u.guid);
+              roleMap[u.guid] = rr.role_guids || [];
+            } catch { /* ignore */ }
           }),
       );
       setUserControlRoles(crMap);
+      setUserRoles(roleMap);
     } catch (err) {
       setError(err instanceof Error ? err.message : '無法取得使用者清單');
     } finally {
@@ -128,6 +141,24 @@ export default function Users() {
     setWhitelistUser(null);
   }
 
+  async function openAssignDevices(u: User) {
+    setAssignUser(u);
+    setAssignSelected(new Set());
+    try {
+      const resp = await api.listDevices();
+      setDevicesForAssign(resp.devices);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : '無法取得設備清單');
+      setAssignUser(null);
+    }
+  }
+
+  async function saveAssignDevices() {
+    if (!assignUser) return;
+    await run(() => api.assignDevicesToUser(assignUser.guid, Array.from(assignSelected)), '指派設備失敗');
+    setAssignUser(null);
+  }
+
   function rowActions(u: User): MenuAction[] {
     const actions: MenuAction[] = [
       { label: u.status === 0 ? '啟用帳號' : '停用帳號', icon: 'power', onSelect: () =>
@@ -146,6 +177,26 @@ export default function Users() {
       });
     }
     actions.push({ label: 'IP 白名單', icon: 'shield', onSelect: () => setWhitelistUser(u) });
+    actions.push({ label: '指派設備', icon: 'monitor', onSelect: () => openAssignDevices(u) });
+    if (!u.tfa_enabled) {
+      actions.push({
+        label: u.email_2fa_enabled ? '停用 Email 登入驗證' : '啟用 Email 登入驗證',
+        icon: 'mail',
+        onSelect: () => {
+          if (u.email_2fa_enabled) {
+            if (!confirm(`確定停用「${u.name}」的 Email 登入驗證？`)) return;
+            run(() => api.setEmail2fa(u.guid, false), '變更 Email 登入驗證失敗');
+          } else {
+            if (!u.email_verified) {
+              setActionError('該使用者尚未驗證 Email，無法啟用 Email 登入驗證');
+              return;
+            }
+            if (!confirm(`確定啟用「${u.name}」的 Email 登入驗證？之後登入主控台需輸入 Email 驗證碼。`)) return;
+            run(() => api.setEmail2fa(u.guid, true), '變更 Email 登入驗證失敗');
+          }
+        },
+      });
+    }
     actions.push({
       label: '強制登出',
       icon: 'logout',
@@ -232,16 +283,23 @@ export default function Users() {
                     <td>{u.display_name || <span className="text-muted">—</span>}</td>
                     <td>{u.email || <span className="text-muted">—</span>}</td>
                     <td>
-                      <SelectField
-                        label={`${u.name} 的管理角色`}
-                        compact
-                        value={u.role_id ?? ''}
-                        disabled={u.is_admin}
-                        onChange={(e) => run(() => api.assignUserRole(u.guid, e.target.value), '指派角色失敗')}
-                      >
-                        <option value="">無角色</option>
-                        {roles.map((r) => <option key={r.guid} value={r.guid}>{r.name}</option>)}
-                      </SelectField>
+                      {u.is_admin ? (
+                        <span className="text-muted">管理員</span>
+                      ) : (
+                        <select
+                          multiple
+                          size={Math.min(3, roles.length + 1)}
+                          className="select select--sm"
+                          aria-label={`${u.name} 的管理角色`}
+                          value={userRoles[u.guid] || []}
+                          onChange={(e) => {
+                            const selected = Array.from(e.target.selectedOptions).map((o) => o.value);
+                            run(() => api.setUserRoles(u.guid, selected), '指派角色失敗');
+                          }}
+                        >
+                          {roles.map((r) => <option key={r.guid} value={r.guid}>{r.name}</option>)}
+                        </select>
+                      )}
                     </td>
                     <td>
                       <SelectField
@@ -350,6 +408,45 @@ export default function Users() {
       )}
       {whitelistUser && (
         <WhitelistDialog user={whitelistUser} onSave={saveWhitelist} onClose={() => setWhitelistUser(null)} />
+      )}
+
+      {assignUser && (
+        <Modal
+          title={`指派設備給 ${assignUser.name}`}
+          description="勾選要指派給此使用者的設備。已指派的設備會改由該使用者擁有。"
+          size="lg"
+          onClose={() => setAssignUser(null)}
+          footer={
+            <>
+              <button type="button" className="btn" onClick={() => setAssignUser(null)}>取消</button>
+              <button type="button" className="btn btn--primary" onClick={saveAssignDevices}>
+                指派 {assignSelected.size} 台設備
+              </button>
+            </>
+          }
+        >
+          {devicesForAssign.length === 0 ? (
+            <p className="text-muted">尚無設備可指派。</p>
+          ) : (
+            <div className="stack">
+              {devicesForAssign.map((d) => (
+                <CheckField
+                  key={d.guid}
+                  label={`${d.name || d.guid}（${d.guid}）`}
+                  checked={assignSelected.has(d.guid)}
+                  onChange={() => {
+                    setAssignSelected((prev) => {
+                      const next = new Set(prev);
+                      if (next.has(d.guid)) next.delete(d.guid);
+                      else next.add(d.guid);
+                      return next;
+                    });
+                  }}
+                />
+              ))}
+            </div>
+          )}
+        </Modal>
       )}
     </>
   );

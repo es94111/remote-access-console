@@ -322,6 +322,14 @@ kubectl -n rustdesk get service
 3. 不需要 Web Client 時，可移除 21118／21119；這不一定減少 forwarding rule 基本費，但會縮小暴露面。
 4. 不再使用時要刪除 Load Balancer、固定 IP、磁碟與叢集，避免空閒資源持續計費。
 
+### WebSocket 反代
+
+`admin-edge`（Caddy）已直接反代 `/ws/id` → `rustdesk-core-ws:21118` 與 `/ws/relay` → `rustdesk-core-ws:21119`（見 `deploy/gke/admin-edge.yaml.example` 與 `workloads.yaml` 新增的 `rustdesk-core-ws` ClusterIP Service）。這讓 Web 用戶端與自訂用戶端（`allow-websocket=Y`）可經 `wss://<domain>/ws/id` 與 `/ws/relay` 連線。
+
+### Web 用戶端自架（/web）
+
+`web` 映像的 nginx 已加入 `/web/` 路由。在 `web/webclient/` 放入建置好的 RustDesk Web 用戶端（執行 `scripts/fetch-web-client.sh`，從 rustdesk 原始碼以 `flutter build web` 產出），重建 web 映像後，瀏覽器可經 `https://<domain>/web` 使用瀏覽器版用戶端。
+
 ## 14. 備份
 
 ### MySQL 邏輯備份

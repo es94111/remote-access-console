@@ -123,17 +123,50 @@ pub async fn list_users(
         token_version: i32,
         ip_whitelist: Option<String>,
         timezone: String,
+        email_2fa_enabled: bool,
     }
-    let rows: Vec<UserListRow> = sqlx::query_as(
+    // 依 Admin Role 範圍過濾：global 全看；individual 只看自己；group_scoped 看所選使用者群組。
+    let scope = super::load_scope(&state.pool, user.0.sub, user.0.is_admin).await;
+    let mut sql = String::from(
         "SELECT u.guid, u.name, u.display_name, u.avatar, u.email, u.note,
                 u.is_admin, u.status, u.tfa_enabled, u.tfa_enabled_at, u.email_verified, u.group_id,
-                g.name AS group_name, u.role_id, u.token_version, u.ip_whitelist, u.timezone
+                g.name AS group_name, u.role_id, u.token_version, u.ip_whitelist, u.timezone,
+                u.email_2fa_enabled
          FROM users u
-         LEFT JOIN user_groups g ON g.id = u.group_id
-         ORDER BY u.id",
-    )
-    .fetch_all(&state.pool)
-    .await?;
+         LEFT JOIN user_groups g ON g.id = u.group_id",
+    );
+    if !scope.has_global {
+        if scope.user_group_ids.is_empty() {
+            // 只有 individual 範圍（或無範圍）→ 只看自己
+            sql.push_str(" WHERE u.id = ?");
+        } else if scope.has_individual {
+            sql.push_str(" WHERE (u.id = ? OR u.group_id IN (");
+            sql.push_str(&vec!["?"; scope.user_group_ids.len()].join(","));
+            sql.push(')');
+            sql.push(')');
+        } else {
+            sql.push_str(" WHERE u.group_id IN (");
+            sql.push_str(&vec!["?"; scope.user_group_ids.len()].join(","));
+            sql.push(')');
+        }
+    }
+    sql.push_str(" ORDER BY u.id");
+    let mut q = sqlx::query_as::<_, UserListRow>(&sql);
+    if !scope.has_global {
+        if scope.user_group_ids.is_empty() {
+            q = q.bind(user.0.sub);
+        } else if scope.has_individual {
+            q = q.bind(user.0.sub);
+            for g in &scope.user_group_ids {
+                q = q.bind(*g);
+            }
+        } else {
+            for g in &scope.user_group_ids {
+                q = q.bind(*g);
+            }
+        }
+    }
+    let rows: Vec<UserListRow> = q.fetch_all(&state.pool).await?;
     let now = chrono::Utc::now().naive_utc();
     let users: Vec<UserOut> = rows
         .into_iter()
@@ -156,6 +189,7 @@ pub async fn list_users(
                  token_version,
                  ip_whitelist,
                  timezone,
+                 email_2fa_enabled,
              }| UserOut {
                 guid,
                 name,
@@ -176,6 +210,7 @@ pub async fn list_users(
                 token_version,
                 ip_whitelist,
                 timezone,
+                email_2fa_enabled,
             },
         )
         .collect();
@@ -396,6 +431,7 @@ pub struct AssignRoleReq {
 }
 
 /// 指派管理角色給使用者（role_guid 為空則移除）。
+/// 相容舊版單一角色：同時寫 users.role_id 與 user_admin_roles join 表。
 pub async fn assign_user_role(
     State(state): State<AppState>,
     user: ConsoleUser,
@@ -409,6 +445,11 @@ pub async fn assign_user_role(
         "users:update_role",
     )
     .await?;
+    let uid: (i64,) = sqlx::query_as("SELECT id FROM users WHERE guid = ?")
+        .bind(&guid)
+        .fetch_optional(&state.pool)
+        .await?
+        .ok_or_else(|| ApiError::not_found("使用者不存在"))?;
     let role_id: Option<i64> = if body.role_guid.is_empty() {
         None
     } else {
@@ -419,6 +460,18 @@ pub async fn assign_user_role(
             .ok_or_else(|| ApiError::not_found("角色不存在"))?;
         Some(r.0)
     };
+    // 同步 join 表：清空後寫入單一角色（與舊版語意一致）
+    sqlx::query("DELETE FROM user_admin_roles WHERE user_id = ?")
+        .bind(uid.0)
+        .execute(&state.pool)
+        .await?;
+    if let Some(rid) = role_id {
+        sqlx::query("INSERT INTO user_admin_roles (user_id, admin_role_id) VALUES (?, ?)")
+            .bind(uid.0)
+            .bind(rid)
+            .execute(&state.pool)
+            .await?;
+    }
     let res = sqlx::query("UPDATE users SET role_id = ? WHERE guid = ?")
         .bind(role_id)
         .bind(&guid)
@@ -435,6 +488,146 @@ pub async fn assign_user_role(
     )
     .await;
     Ok(Json(json!({})))
+}
+
+#[derive(Deserialize)]
+pub struct SetUserRolesReq {
+    /// 多角色 guid 清單（官方：一使用者可多角色，權限聯集）
+    #[serde(default)]
+    pub role_guids: Vec<String>,
+}
+
+/// 列出使用者已指派的管理角色 guid。
+pub async fn list_user_roles(
+    State(state): State<AppState>,
+    user: ConsoleUser,
+    Path(guid): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let _ = require_perm(
+        &state.pool,
+        user.0.sub,
+        user.0.is_admin,
+        "users:update_role",
+    )
+    .await?;
+    let uid: (i64,) = sqlx::query_as("SELECT id FROM users WHERE guid = ?")
+        .bind(&guid)
+        .fetch_optional(&state.pool)
+        .await?
+        .ok_or_else(|| ApiError::not_found("使用者不存在"))?;
+    let rows: Vec<(String,)> = sqlx::query_as(
+        "SELECT r.guid FROM admin_roles r
+         JOIN user_admin_roles uar ON uar.admin_role_id = r.id
+         WHERE uar.user_id = ? ORDER BY r.id",
+    )
+    .bind(uid.0)
+    .fetch_all(&state.pool)
+    .await?;
+    Ok(Json(json!({
+        "role_guids": rows.into_iter().map(|(g,)| g).collect::<Vec<_>>(),
+    })))
+}
+
+/// 設定使用者的多個管理角色（取代既有指派）。
+pub async fn set_user_roles(
+    State(state): State<AppState>,
+    user: ConsoleUser,
+    Path(guid): Path<String>,
+    Json(body): Json<SetUserRolesReq>,
+) -> Result<Json<Value>, ApiError> {
+    let _ = require_perm(
+        &state.pool,
+        user.0.sub,
+        user.0.is_admin,
+        "users:update_role",
+    )
+    .await?;
+    let uid: (i64,) = sqlx::query_as("SELECT id FROM users WHERE guid = ?")
+        .bind(&guid)
+        .fetch_optional(&state.pool)
+        .await?
+        .ok_or_else(|| ApiError::not_found("使用者不存在"))?;
+    // 驗證所有角色存在
+    let mut role_ids: Vec<i64> = Vec::new();
+    for rg in &body.role_guids {
+        let r: (i64,) = sqlx::query_as("SELECT id FROM admin_roles WHERE guid = ?")
+            .bind(rg)
+            .fetch_optional(&state.pool)
+            .await?
+            .ok_or_else(|| ApiError::not_found(format!("角色 {rg} 不存在")))?;
+        role_ids.push(r.0);
+    }
+    sqlx::query("DELETE FROM user_admin_roles WHERE user_id = ?")
+        .bind(uid.0)
+        .execute(&state.pool)
+        .await?;
+    for rid in &role_ids {
+        sqlx::query("INSERT INTO user_admin_roles (user_id, admin_role_id) VALUES (?, ?)")
+            .bind(uid.0)
+            .bind(rid)
+            .execute(&state.pool)
+            .await?;
+    }
+    // 同步 users.role_id（取第一個，相容舊版）
+    let first = role_ids.first().copied();
+    sqlx::query("UPDATE users SET role_id = ? WHERE id = ?")
+        .bind(first)
+        .bind(uid.0)
+        .execute(&state.pool)
+        .await?;
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "user_update_role",
+        &format!("設定使用者 {guid} 的管理角色（{} 個）", role_ids.len()),
+    )
+    .await;
+    Ok(Json(json!({})))
+}
+
+#[derive(Deserialize)]
+pub struct AssignDevicesReq {
+    /// 要指派給該使用者的設備 guid 清單
+    #[serde(default)]
+    pub device_guids: Vec<String>,
+}
+
+/// 批次指派設備給使用者（官方 Users 頁「More → Assign Devices」）。
+pub async fn assign_devices_to_user(
+    State(state): State<AppState>,
+    user: ConsoleUser,
+    Path(guid): Path<String>,
+    Json(body): Json<AssignDevicesReq>,
+) -> Result<Json<Value>, ApiError> {
+    let _ = require_perm(
+        &state.pool,
+        user.0.sub,
+        user.0.is_admin,
+        "devices:update_group",
+    )
+    .await?;
+    let uid: (i64,) = sqlx::query_as("SELECT id FROM users WHERE guid = ?")
+        .bind(&guid)
+        .fetch_optional(&state.pool)
+        .await?
+        .ok_or_else(|| ApiError::not_found("使用者不存在"))?;
+    let mut assigned = 0usize;
+    for dg in &body.device_guids {
+        let res = sqlx::query("UPDATE devices SET owner_user_id = ? WHERE guid = ?")
+            .bind(uid.0)
+            .bind(dg)
+            .execute(&state.pool)
+            .await?;
+        assigned += res.rows_affected() as usize;
+    }
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "user_assign_devices",
+        &format!("指派 {assigned} 台設備給使用者 {guid}"),
+    )
+    .await;
+    Ok(Json(json!({ "assigned": assigned })))
 }
 
 #[derive(Deserialize)]
@@ -473,4 +666,50 @@ pub async fn set_ip_whitelist(
     )
     .await;
     Ok(Json(json!({})))
+}
+
+#[derive(Deserialize)]
+pub struct Email2faReq {
+    pub enabled: bool,
+}
+
+/// 啟用/停用使用者的主控台 Email 登入驗證（2FA）。
+/// 需使用者已設定並驗證 Email；TOTP 啟用後此設定不作用。
+pub async fn set_email_2fa(
+    State(state): State<AppState>,
+    user: ConsoleUser,
+    Path(guid): Path<String>,
+    Json(body): Json<Email2faReq>,
+) -> Result<Json<Value>, ApiError> {
+    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "users:manage_2fa").await?;
+    let row: (String, bool) =
+        sqlx::query_as("SELECT email, email_verified FROM users WHERE guid = ?")
+            .bind(&guid)
+            .fetch_optional(&state.pool)
+            .await?
+            .ok_or_else(|| ApiError::not_found("使用者不存在"))?;
+    if body.enabled && (row.0.trim().is_empty() || !row.1) {
+        return Err(ApiError::bad_request(
+            "使用者需先設定並驗證 Email 才能啟用 Email 登入驗證",
+        ));
+    }
+    let res = sqlx::query("UPDATE users SET email_2fa_enabled = ? WHERE guid = ?")
+        .bind(body.enabled)
+        .bind(&guid)
+        .execute(&state.pool)
+        .await?;
+    if res.rows_affected() == 0 {
+        return Err(ApiError::not_found("使用者不存在"));
+    }
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "user_update_email_2fa",
+        &format!(
+            "{} 使用者的主控台 Email 登入驗證",
+            if body.enabled { "啟用" } else { "停用" }
+        ),
+    )
+    .await;
+    Ok(Json(json!({ "enabled": body.enabled })))
 }

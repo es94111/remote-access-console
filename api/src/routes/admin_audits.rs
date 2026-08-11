@@ -63,7 +63,9 @@ async fn list_audits(
     // - conn/file：自己擁有的設備當被控或主控（device_id 屬於自己），或自己是主控使用者（user_id = 自己）
     // - alarm：自己擁有的設備或自己登入帳號的警報
     // - console：自己執行的操作（user_id = 自己）
-    let logs: Vec<AuditLogOut> = if is_admin {
+    // Global Admin Role（logs:view）→ 可看全部日誌（與管理員同）。
+    let scope = super::load_scope(&state.pool, user_id, is_admin).await;
+    let logs: Vec<AuditLogOut> = if is_admin || scope.has_global {
         sqlx::query_as(
             "SELECT id, DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%s') AS created_at,
                     user_id, device_id, kind, action, detail, note

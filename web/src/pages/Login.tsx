@@ -12,6 +12,8 @@ export default function Login() {
   const [showPassword, setShowPassword] = useState(false);
   const [tfaCode, setTfaCode] = useState('');
   const [tfaRequired, setTfaRequired] = useState(false);
+  const [emailCheck, setEmailCheck] = useState(false);
+  const [verificationCode, setVerificationCode] = useState('');
   const [oauth, setOauth] = useState(false);
   const [saml, setSaml] = useState(false);
   const [brand, setBrand] = useState<{ app_name: string; logo_url: string; login_subtitle: string } | null>(null);
@@ -48,10 +50,20 @@ export default function Login() {
     setError('');
     setLoading(true);
     try {
-      const resp = await api.adminLogin(username, password, tfaRequired ? tfaCode : undefined);
+      const resp = await api.adminLogin(
+        username,
+        password,
+        tfaRequired ? tfaCode : undefined,
+        emailCheck ? verificationCode : undefined,
+      );
       if (resp.type === 'tfa_required') {
         setTfaRequired(true);
         setTfaCode('');
+        return;
+      }
+      if (resp.type === 'email_check') {
+        setEmailCheck(true);
+        setVerificationCode('');
         return;
       }
       setToken(resp.access_token!);
@@ -111,8 +123,8 @@ export default function Login() {
             value={username}
             onChange={(e) => setUsername(e.target.value)}
             autoComplete="username"
-            autoFocus={!ssoAvailable && !tfaRequired}
-            disabled={tfaRequired}
+            autoFocus={!ssoAvailable && !tfaRequired && !emailCheck}
+            disabled={tfaRequired || emailCheck}
             required
           />
           {tfaRequired ? (
@@ -125,6 +137,18 @@ export default function Login() {
               autoFocus
               placeholder="6 位驗證碼"
               hint="請輸入驗證器應用程式（如 Google Authenticator）顯示的 6 位驗證碼"
+              required
+            />
+          ) : emailCheck ? (
+            <Field
+              label="Email 驗證碼"
+              value={verificationCode}
+              onChange={(e) => setVerificationCode(e.target.value)}
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              autoFocus
+              placeholder="6 位驗證碼"
+              hint="已寄送驗證碼到您的 Email，5 分鐘內有效"
               required
             />
           ) : (
@@ -149,7 +173,7 @@ export default function Login() {
             </div>
           )}
           <SubmitButton loading={loading} loadingText="登入中…" block>
-            {tfaRequired ? '驗證並登入' : '登入'}
+            {tfaRequired || emailCheck ? '驗證並登入' : '登入'}
           </SubmitButton>
         </form>
 

@@ -132,6 +132,8 @@ export interface User {
   role_id: number | null;
   token_version: number;
   ip_whitelist: string | null;
+  timezone: string;
+  email_2fa_enabled: boolean;
 }
 
 export interface Device {
@@ -145,6 +147,7 @@ export interface Device {
   status: number;
   device_group_id: number | null;
   device_group_name: string | null;
+  device_username: string;
 }
 
 export interface UserGroup {
@@ -203,10 +206,10 @@ export const api = {
   loginOptions() {
     return request<{ login: string[]; oauth: boolean; email_code: boolean; saml: boolean }>('/login-options');
   },
-  adminLogin(username: string, password: string, tfaCode?: string) {
+  adminLogin(username: string, password: string, tfaCode?: string, verificationCode?: string) {
     return request<AdminLoginResp>('/admin/login', {
       method: 'POST',
-      body: JSON.stringify({ username, password, tfaCode }),
+      body: JSON.stringify({ username, password, tfaCode, verificationCode }),
     });
   },
 
@@ -222,6 +225,9 @@ export const api = {
   setUserStatus(guid: string, action: 'disable' | 'enable') {
     return request<unknown>(`/users/${guid}/${action}`, { method: 'POST', body: '{}' });
   },
+  setEmail2fa(guid: string, enabled: boolean) {
+    return request<{ enabled: boolean }>(`/users/${guid}/email-2fa`, { method: 'POST', body: JSON.stringify({ enabled }) });
+  },
   assignUserGroup(guid: string, group_guid: string) {
     return request<unknown>(`/users/${guid}/group`, { method: 'POST', body: JSON.stringify({ group_guid }) });
   },
@@ -231,12 +237,21 @@ export const api = {
   assignUserRole(guid: string, role_guid: string) {
     return request<unknown>(`/users/${guid}/role`, { method: 'POST', body: JSON.stringify({ role_guid }) });
   },
+  listUserRoles(guid: string) {
+    return request<{ role_guids: string[] }>(`/users/${guid}/admin-roles`);
+  },
+  setUserRoles(guid: string, role_guids: string[]) {
+    return request<unknown>(`/users/${guid}/admin-roles`, { method: 'POST', body: JSON.stringify({ role_guids }) });
+  },
+  assignDevicesToUser(guid: string, device_guids: string[]) {
+    return request<{ assigned: number }>(`/users/${guid}/assign-devices`, { method: 'POST', body: JSON.stringify({ device_guids }) });
+  },
   setIpWhitelist(guid: string, whitelist: string) {
     return request<unknown>(`/users/${guid}/ip-whitelist`, { method: 'POST', body: JSON.stringify({ whitelist }) });
   },
 
-  listDevices() {
-    return request<{ devices: Device[] }>('/devices');
+  listDevices(q?: string) {
+    return request<{ devices: Device[] }>(`/devices${q ? `?q=${encodeURIComponent(q)}` : ''}`);
   },
   deleteDevice(guid: string) {
     return request<unknown>(`/devices/${guid}`, { method: 'DELETE' });
@@ -296,10 +311,10 @@ export const api = {
   listRoles() {
     return request<AdminRole[]>('/admin/roles');
   },
-  createRole(body: { name: string; perms: string }) {
+  createRole(body: { name: string; perms: string; role_type?: string; scope?: RoleScope }) {
     return request<{ guid: string }>('/admin/roles', { method: 'POST', body: JSON.stringify(body) });
   },
-  updateRole(guid: string, body: { name: string; perms: string }) {
+  updateRole(guid: string, body: { name: string; perms: string; role_type?: string; scope?: RoleScope }) {
     return request<unknown>(`/admin/roles/${guid}`, { method: 'POST', body: JSON.stringify(body) });
   },
   deleteRole(guid: string) {
@@ -711,10 +726,18 @@ export interface DashboardStats {
   recent_audits: Array<{ id: number; created_at: string; kind: string; action: string; detail: string | null }>;
 }
 
+export interface RoleScope {
+  user_group_guids: string[];
+  device_group_guids: string[];
+  include_unassigned: boolean;
+}
+
 export interface AdminRole {
   guid: string;
   name: string;
   perms: string;
+  role_type: 'global' | 'individual' | 'group_scoped';
+  scope: RoleScope | null;
 }
 
 export interface PermCatalog {
@@ -873,6 +896,7 @@ export interface OtherSwitches {
   only_admin_can_view_logs: boolean;
   disable_accessible_devices: boolean;
   allow_share_ab_cross_group: boolean;
+  require_deploy: boolean;
 }
 
 export interface ApiToken {

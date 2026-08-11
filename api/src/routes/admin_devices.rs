@@ -1,12 +1,19 @@
 //! 管理端點 — 設備管理。
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::Json;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::{require_perm, AppState, ConsoleUser};
 use crate::error::ApiError;
+
+/// 設備列表查詢參數。`q` 支援 % 萬用字元（官方：名稱/ID 模糊搜尋）。
+#[derive(Deserialize)]
+pub struct DeviceListQuery {
+    #[serde(default)]
+    pub q: Option<String>,
+}
 
 #[derive(Serialize)]
 pub struct DeviceOut {
@@ -20,6 +27,7 @@ pub struct DeviceOut {
     pub status: i8,
     pub device_group_id: Option<i64>,
     pub device_group_name: Option<String>,
+    pub device_username: String,
 }
 
 #[derive(Serialize)]
@@ -30,9 +38,70 @@ pub struct DeviceList {
 pub async fn list_devices(
     State(state): State<AppState>,
     user: ConsoleUser,
+    Query(query): Query<DeviceListQuery>,
 ) -> Result<Json<DeviceList>, ApiError> {
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "devices:list").await?;
-    let rows = sqlx::query_as::<
+    // 依 Admin Role 範圍過濾：global 全看；individual 只看自己的設備；
+    // group_scoped 看所選設備群組 + 所選使用者群組成員的設備 +（若開）未指派設備。
+    let scope = super::load_scope(&state.pool, user.0.sub, user.0.is_admin).await;
+    let mut sql = String::from(
+        "SELECT d.guid, d.name, d.owner_user_id, d.os, d.platform, d.last_online,
+                d.note, d.status, d.device_group_id, g.name AS device_group_name,
+                d.device_username
+         FROM devices d
+         LEFT JOIN device_groups g ON g.id = d.device_group_id",
+    );
+    // 範圍條件彼此是 OR（任一範圍命中即可見）；搜尋條件與範圍是 AND。
+    let mut scope_conds: Vec<String> = Vec::new();
+    let mut binds: Vec<Value> = Vec::new();
+    if !scope.has_global {
+        if scope.has_individual {
+            scope_conds.push("d.owner_user_id = ?".to_string());
+            binds.push(json!(user.0.sub));
+        }
+        if !scope.device_group_ids.is_empty() {
+            scope_conds.push(format!(
+                "d.device_group_id IN ({})",
+                vec!["?"; scope.device_group_ids.len()].join(",")
+            ));
+            for g in &scope.device_group_ids {
+                binds.push(json!(g));
+            }
+        }
+        if !scope.user_group_ids.is_empty() {
+            // 所選使用者群組成員的設備
+            scope_conds.push(format!(
+                "d.owner_user_id IN (SELECT id FROM users WHERE group_id IN ({}))",
+                vec!["?"; scope.user_group_ids.len()].join(",")
+            ));
+            for g in &scope.user_group_ids {
+                binds.push(json!(g));
+            }
+        }
+        if scope.include_unassigned {
+            scope_conds.push("d.owner_user_id IS NULL".to_string());
+        }
+    }
+    let mut where_clause: Option<String> = None;
+    if !scope_conds.is_empty() {
+        where_clause = Some(format!("({})", scope_conds.join(" OR ")));
+    }
+    // 名稱/ID 模糊搜尋（支援 % 萬用字元）
+    if let Some(q) = query.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let search = "(d.name LIKE ? OR d.guid LIKE ?)".to_string();
+        where_clause = Some(match where_clause {
+            Some(w) => format!("{w} AND {search}"),
+            None => search,
+        });
+        binds.push(json!(q));
+        binds.push(json!(q));
+    }
+    if let Some(w) = where_clause {
+        sql.push_str(" WHERE ");
+        sql.push_str(&w);
+    }
+    sql.push_str(" ORDER BY d.id");
+    let mut q = sqlx::query_as::<
         _,
         (
             String,
@@ -45,16 +114,17 @@ pub async fn list_devices(
             i8,
             Option<i64>,
             Option<String>,
+            String,
         ),
-    >(
-        "SELECT d.guid, d.name, d.owner_user_id, d.os, d.platform, d.last_online,
-                d.note, d.status, d.device_group_id, g.name AS device_group_name
-         FROM devices d
-         LEFT JOIN device_groups g ON g.id = d.device_group_id
-         ORDER BY d.id",
-    )
-    .fetch_all(&state.pool)
-    .await?;
+    >(&sql);
+    for b in &binds {
+        if let Some(i) = b.as_i64() {
+            q = q.bind(i);
+        } else {
+            q = q.bind(b.as_str().unwrap_or(""));
+        }
+    }
+    let rows = q.fetch_all(&state.pool).await?;
     let devices: Vec<DeviceOut> = rows
         .into_iter()
         .map(
@@ -69,6 +139,7 @@ pub async fn list_devices(
                 status,
                 device_group_id,
                 device_group_name,
+                device_username,
             )| DeviceOut {
                 guid,
                 name,
@@ -80,6 +151,7 @@ pub async fn list_devices(
                 status,
                 device_group_id,
                 device_group_name,
+                device_username,
             },
         )
         .collect();
