@@ -363,6 +363,37 @@ GeoIP 庫由 API 容器啟動時自動下載、每週更新：
 
 「設定 → 外觀與系統 → 時區顯示」可選擇顯示時區（IANA 名稱，如 `Asia/Taipei`）。選擇後，主控台各頁的日期時間（儀表板近期活動、審計日誌、設備最後上線與連線歷史、寄信紀錄、API Token）都會換算到該時區顯示；偏好跟隨登入帳號儲存於伺服器，換瀏覽器登入也套用。未設定（或選擇「使用瀏覽器預設」）時依瀏覽器本機時區顯示。
 
+### 用戶端指令列管理（--assign / --deploy）
+
+對應官方 `rustdesk.exe --assign` 與 `--deploy` 指令列管理：
+
+- **`--assign`**：`rustdesk.exe --assign --token <API Token> --user_name <name> --strategy_name <name> --address_book_name <name> [--address_book_tag/--alias/--password/--note] --device_group_name <name> --note <note> --device_username <user> --device_name <name>`。伺服器端 `/api/devices/cli` 接受 **API Token**（Bearer）或使用者 JWT，依參數指派使用者/策略/設備群組/通訊錄並更新設備欄位。
+- **`--deploy`**：`rustdesk.exe --deploy --token <API Token> [--id <new-id>]`。伺服器端 `/api/devices/deploy` 依「設定 → 其他 → 新設備需部署」開關回覆 `OK` / `NOT_ENABLED` / `INVALID_INPUT` / `ID_TAKEN`，成功時套用部署預設（通訊錄/標籤/別名/密碼/備註）。
+
+### 管理角色三型態（Global / Individual / Group Scoped）
+
+管理角色支援官方三種型態：
+
+- **全域（Global）**：可管理所有資源。
+- **個人（Individual）**：只能管理自己的設備與日誌。
+- **群組範圍（Group Scoped）**：只能管理所選使用者群組內的使用者、所選設備群組 + 所選使用者群組成員的設備，以及（若勾選）未指派設備。
+
+一位使用者可指派**多個**管理角色，權限取聯集。使用者清單、設備清單與審計日誌會依角色範圍過濾。
+
+### 設備搜尋與批次指派
+
+- 設備清單新增搜尋框，支援 `%` 萬用字元（如 `%server%`、`srch-100%`），依名稱或設備 ID 過濾。
+- 使用者頁「操作 → 指派設備」可批次勾選設備指派給該使用者（對應官方 Users 頁「More → Assign Devices」）。
+
+### 主控台 Email 登入驗證（2FA）
+
+使用者頁可為已驗證 Email 的使用者啟用「Email 登入驗證」。啟用後，該使用者登入主控台時需輸入寄到 Email 的 6 位驗證碼（5 分鐘內有效）。TOTP 啟用後此設定不作用（TOTP 優先）。
+
+### WebSocket 與 Web 用戶端自架
+
+- **WebSocket 反代**：`web/nginx.conf` 已加入 `/ws/id → hbbs:21118` 與 `/ws/relay → hbbr:21119` 的 WebSocket 反代（含 Upgrade headers），讓 Web 用戶端與自訂用戶端（`allow-websocket=Y`）可經 WSS 連線。GKE 部署由 `admin-edge`（Caddy）直接反代 `/ws/id`、`/ws/relay` 到 `rustdesk-core-ws`。
+- **Web 用戶端自架（/web）**：`web/nginx.conf` 已加入 `/web/` 路由。執行 `scripts/fetch-web-client.sh` 從 rustdesk 原始碼建置 Web 用戶端並放到 `web/webclient/`，重新建置 web 映像後，瀏覽器可經 `https://<domain>/web` 使用瀏覽器版 RustDesk。
+
 ### 設定備份 / 還原
 
 「設定 → 設定備份」可一鍵下載所有「設定層」（settings、管理角色、策略、控制角色、告警規則）為 JSON 附件；還原採冪等 upsert，不刪既有資料，不含使用者/設備/通訊錄等業務資料。建議升級前先下載備份。
@@ -378,5 +409,6 @@ GeoIP 庫由 API 容器啟動時自動下載、每週更新：
 - **連線中斷**：官方需 Pro 版 hbbs 接受主控台的斷線指令，OSS hbbs 無此通道。
 - **rendezvous 層存取控制**：官方在 hbbs 層查庫強制存取控制；本專案只能在 API 登入層做，實際打洞/中繼仍由 OSS hbbs 放行。
 - **策略與控制角色執行**：後台 CRUD、指派與資料儲存已完成，但用戶端同步及真正的遠端權限強制需要 Pro 版 hbbs。
+- **Web 用戶端**：`/web` 路由與 WebSocket 反代已就緒，但瀏覽器版用戶端需從 rustdesk 原始碼自行建置（`scripts/fetch-web-client.sh`），官方不提供獨立 release 資產。
 
-OIDC、LDAP、審計 CSV/API Token、連線備註、通訊錄回收站、部署預設，以及**多中繼地理位置自動選擇**（經 config.json 下載路徑實作，不依賴 hbbs）由 API 層處理，可在本專案架構內完整生效。
+OIDC、LDAP、審計 CSV/API Token、連線備註、通訊錄回收站、部署預設、**多中繼地理位置自動選擇**（經 config.json 下載路徑實作，不依賴 hbbs）、用戶端指令列管理（`--assign`/`--deploy`）、管理角色三型態、設備搜尋與批次指派、主控台 Email 登入驗證，由 API 層處理，可在本專案架構內完整生效。

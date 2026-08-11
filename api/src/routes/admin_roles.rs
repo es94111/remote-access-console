@@ -308,11 +308,36 @@ pub async fn permissions_catalog(
     Ok(Json(json!({ "groups": perm_catalog() })))
 }
 
+/// 角色範圍（僅 group_scoped 用）：限定可管理的使用者群組 / 設備群組，以及是否含未指派設備。
+/// 群組以 guid 儲存（前端可直接使用）；`load_scope` 解析成 id 供 SQL 過濾。
+#[derive(Default, Deserialize, Serialize, Clone)]
+#[serde(default)]
+pub struct RoleScope {
+    pub user_group_guids: Vec<String>,
+    pub device_group_guids: Vec<String>,
+    pub include_unassigned: bool,
+}
+
+impl RoleScope {
+    fn to_json_string(&self) -> String {
+        serde_json::to_string(self).unwrap_or_else(|_| "{}".into())
+    }
+}
+
 #[derive(Deserialize)]
 pub struct CreateRoleReq {
     pub name: String,
     #[serde(default)]
     pub perms: String, // 逗號分隔權限鍵
+    /// global / individual / group_scoped
+    #[serde(default = "default_role_type")]
+    pub role_type: String,
+    #[serde(default)]
+    pub scope: Option<RoleScope>,
+}
+
+fn default_role_type() -> String {
+    "global".into()
 }
 
 #[derive(Serialize)]
@@ -320,6 +345,8 @@ pub struct RoleOut {
     pub guid: String,
     pub name: String,
     pub perms: String,
+    pub role_type: String,
+    pub scope: Option<RoleScope>,
 }
 
 impl From<AdminRole> for RoleOut {
@@ -328,6 +355,11 @@ impl From<AdminRole> for RoleOut {
             guid: r.guid,
             name: r.name,
             perms: r.perms,
+            role_type: r.role_type,
+            scope: r
+                .scope
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok()),
         }
     }
 }
@@ -352,13 +384,26 @@ pub async fn create_role(
     if body.name.is_empty() {
         return Err(ApiError::bad_request("name 不能為空"));
     }
+    if !matches!(
+        body.role_type.as_str(),
+        "global" | "individual" | "group_scoped"
+    ) {
+        return Err(ApiError::bad_request(
+            "role_type 須為 global/individual/group_scoped",
+        ));
+    }
     let guid = uuid::Uuid::new_v4().to_string();
-    sqlx::query("INSERT INTO admin_roles (guid, name, perms) VALUES (?, ?, ?)")
-        .bind(&guid)
-        .bind(&body.name)
-        .bind(&body.perms)
-        .execute(&state.pool)
-        .await?;
+    let scope = body.scope.as_ref().map(RoleScope::to_json_string);
+    sqlx::query(
+        "INSERT INTO admin_roles (guid, name, perms, role_type, scope) VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(&guid)
+    .bind(&body.name)
+    .bind(&body.perms)
+    .bind(&body.role_type)
+    .bind(scope)
+    .execute(&state.pool)
+    .await?;
     super::log_console(
         &state.pool,
         user.0.sub,
@@ -399,12 +444,25 @@ pub async fn update_role(
     Json(body): Json<CreateRoleReq>,
 ) -> Result<Json<Value>, ApiError> {
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "roles:update").await?;
-    let res = sqlx::query("UPDATE admin_roles SET name = ?, perms = ? WHERE guid = ?")
-        .bind(&body.name)
-        .bind(&body.perms)
-        .bind(&guid)
-        .execute(&state.pool)
-        .await?;
+    if !matches!(
+        body.role_type.as_str(),
+        "global" | "individual" | "group_scoped"
+    ) {
+        return Err(ApiError::bad_request(
+            "role_type 須為 global/individual/group_scoped",
+        ));
+    }
+    let scope = body.scope.as_ref().map(RoleScope::to_json_string);
+    let res = sqlx::query(
+        "UPDATE admin_roles SET name = ?, perms = ?, role_type = ?, scope = ? WHERE guid = ?",
+    )
+    .bind(&body.name)
+    .bind(&body.perms)
+    .bind(&body.role_type)
+    .bind(scope)
+    .bind(&guid)
+    .execute(&state.pool)
+    .await?;
     if res.rows_affected() == 0 {
         return Err(ApiError::not_found("角色不存在"));
     }

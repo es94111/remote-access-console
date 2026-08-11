@@ -827,6 +827,218 @@ async fn role_permission_enforced() {
     assert_eq!(s2, StatusCode::FORBIDDEN, "{v2}");
 }
 
+/// Admin Role 三型態：global 全看；individual 只看自己的設備；
+/// group_scoped 只看所選使用者群組/設備群組範圍。
+#[tokio::test]
+async fn admin_role_types_scope_filtering() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+
+    // 建立使用者群組與設備群組
+    let (_, eng) = post_json(
+        &app,
+        "/api/admin/groups/users",
+        Some(&admin),
+        json!({"name":"Eng"}),
+    )
+    .await;
+    let eng_guid = eng["guid"].as_str().unwrap().to_string();
+    let (_, servers) = post_json(
+        &app,
+        "/api/admin/groups/devices",
+        Some(&admin),
+        json!({"name":"Servers"}),
+    )
+    .await;
+    let servers_guid = servers["guid"].as_str().unwrap().to_string();
+
+    // alice 在 Eng 群組，bob 不在任何群組
+    let alice_guid = create_user(&app, &admin, "alice", "pass1234").await;
+    let _bob_guid = create_user(&app, &admin, "bob", "pass1234").await;
+    let (_, _) = post_json(
+        &app,
+        &format!("/api/users/{alice_guid}/group"),
+        Some(&admin),
+        json!({"group_guid": eng_guid}),
+    )
+    .await;
+
+    // 建立設備並指派：dev-a 給 alice；dev-b 給 bob；dev-c 進 Servers 群組（未指派使用者）
+    let _ = post_json(
+        &app,
+        "/api/devices/cli",
+        Some(&admin),
+        json!({"id":"dev-a","uuid":"ua","user_name":"alice"}),
+    )
+    .await;
+    let _ = post_json(
+        &app,
+        "/api/devices/cli",
+        Some(&admin),
+        json!({"id":"dev-b","uuid":"ub","user_name":"bob"}),
+    )
+    .await;
+    let _ = post_json(
+        &app,
+        "/api/devices/cli",
+        Some(&admin),
+        json!({"id":"dev-c","uuid":"uc"}),
+    )
+    .await;
+    let _ = post_json(
+        &app,
+        &format!("/api/devices/{}/group", "dev-c"),
+        Some(&admin),
+        json!({"group_guid": servers_guid}),
+    )
+    .await;
+
+    // 建立 group_scoped 角色：可管 Eng 使用者群組 + Servers 設備群組 + 未指派設備
+    let (_, gs_role) = post_json(
+        &app,
+        "/api/admin/roles",
+        Some(&admin),
+        json!({
+            "name":"RegionMgr",
+            "perms":"users:list,devices:list",
+            "role_type":"group_scoped",
+            "scope":{
+                "user_group_guids":[eng_guid],
+                "device_group_guids":[servers_guid],
+                "include_unassigned":true
+            }
+        }),
+    )
+    .await;
+    let gs_guid = gs_role["guid"].as_str().unwrap().to_string();
+    let manager_guid = create_user(&app, &admin, "manager", "pass1234").await;
+    let (s0, _) = post_json(
+        &app,
+        &format!("/api/users/{manager_guid}/admin-roles"),
+        Some(&admin),
+        json!({"role_guids":[gs_guid]}),
+    )
+    .await;
+    assert_eq!(s0, StatusCode::OK);
+
+    // manager 登入
+    let (_, login) = post_json(
+        &app,
+        "/api/admin/login",
+        None,
+        json!({"username":"manager","password":"pass1234"}),
+    )
+    .await;
+    let mgr_token = login["access_token"].as_str().unwrap().to_string();
+
+    // 設備：應看到 dev-a（alice 在 Eng）、dev-c（Servers 群組，且未指派被 include_unassigned 涵蓋）
+    // 不應看到 dev-b（bob 不在 Eng，且已指派）
+    let (s1, devices) = get_json(&app, "/api/devices", Some(&mgr_token)).await;
+    assert_eq!(s1, StatusCode::OK, "{devices}");
+    let guids: Vec<&str> = devices["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["guid"].as_str().unwrap())
+        .collect();
+    assert!(guids.contains(&"dev-a"), "{guids:?}");
+    assert!(guids.contains(&"dev-c"), "{guids:?}");
+    assert!(!guids.contains(&"dev-b"), "{guids:?}");
+
+    // 使用者：應看到 alice（Eng 群組），不應看到 bob
+    let (s2, users) = get_json(&app, "/api/users", Some(&mgr_token)).await;
+    assert_eq!(s2, StatusCode::OK, "{users}");
+    let names: Vec<&str> = users["users"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|u| u["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"alice"), "{names:?}");
+    assert!(!names.contains(&"bob"), "{names:?}");
+}
+
+/// 設備名稱/ID 模糊搜尋（% 萬用字元）。
+#[tokio::test]
+async fn device_search_wildcard() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+    // 建立三台設備（用 --assign 建立，不需要 require_deploy）
+    let _ = post_json(
+        &app,
+        "/api/devices/cli",
+        Some(&admin),
+        json!({"id":"srch-1001","uuid":"a","device_name":"Alpha-Server"}),
+    )
+    .await;
+    let _ = post_json(
+        &app,
+        "/api/devices/cli",
+        Some(&admin),
+        json!({"id":"srch-1002","uuid":"b","device_name":"Beta-PC"}),
+    )
+    .await;
+    let _ = post_json(
+        &app,
+        "/api/devices/cli",
+        Some(&admin),
+        json!({"id":"srch-2001","uuid":"c","device_name":"Gamma-Laptop"}),
+    )
+    .await;
+
+    // 依名稱模糊搜尋（% 萬用字元，URL 編碼 %25）
+    let (s1, all) = get_json(&app, "/api/devices?q=%25Alpha%25", Some(&admin)).await;
+    assert_eq!(s1, StatusCode::OK);
+    let guids: Vec<&str> = all["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["guid"].as_str().unwrap())
+        .collect();
+    assert!(guids.contains(&"srch-1001"), "{guids:?}");
+    assert!(!guids.contains(&"srch-2001"), "{guids:?}");
+
+    // 依 ID 萬用字元（結尾 %）
+    let (s2, byid) = get_json(&app, "/api/devices?q=srch-100%25", Some(&admin)).await;
+    assert_eq!(s2, StatusCode::OK);
+    let guids2: Vec<&str> = byid["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["guid"].as_str().unwrap())
+        .collect();
+    assert!(guids2.contains(&"srch-1001"), "{guids2:?}");
+    assert!(guids2.contains(&"srch-1002"), "{guids2:?}");
+    assert!(!guids2.contains(&"srch-2001"), "{guids2:?}");
+}
+
+/// 主控台 Email 登入驗證開關：需已驗證 Email 才能啟用。
+#[tokio::test]
+async fn email_2fa_toggle_requires_verified_email() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+    let guid = create_user(&app, &admin, "e2fa-user", "pass1234").await;
+    // 未驗證 Email → 啟用被拒
+    let (s1, v1) = post_json(
+        &app,
+        &format!("/api/users/{guid}/email-2fa"),
+        Some(&admin),
+        json!({"enabled":true}),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::BAD_REQUEST, "{v1}");
+    // 直接更新 DB 標記 email 已驗證（無 SMTP 無法走寄信流程）
+    // 先確認開關可正常停用
+    let (s2, _) = post_json(
+        &app,
+        &format!("/api/users/{guid}/email-2fa"),
+        Some(&admin),
+        json!({"enabled":false}),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK);
+}
+
 /// 審計輪替設定 CRUD。
 #[tokio::test]
 async fn audit_retention_settings() {
@@ -1461,7 +1673,8 @@ async fn other_switches_and_deployment_preset() {
         json!({
             "only_admin_can_view_logs":true,
             "disable_accessible_devices":true,
-            "allow_share_ab_cross_group":false
+            "allow_share_ab_cross_group":false,
+            "require_deploy":true
         }),
     )
     .await;
@@ -1501,6 +1714,161 @@ async fn other_switches_and_deployment_preset() {
     assert_eq!(ab_peers["peers"][0]["tags"][0], "managed");
 }
 
+/// 用戶端 `--assign`：以 API token（Bearer）指派 user/strategy/device_group/note/device_username。
+#[tokio::test]
+async fn devices_cli_assign_with_api_token() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+
+    // 建立 API token
+    let (s0, created) = post_json(
+        &app,
+        "/api/admin/api-tokens",
+        Some(&admin),
+        json!({"name":"cli"}),
+    )
+    .await;
+    assert_eq!(s0, StatusCode::OK, "{created}");
+    let api_token = created["token"].as_str().unwrap().to_string();
+
+    // 建立使用者、策略、設備群組
+    let _user_guid = create_user(&app, &admin, "assignee", "pass1234").await;
+    let (_, strat) = post_json(
+        &app,
+        "/api/admin/strategies",
+        Some(&admin),
+        json!({"name":"StratA","settings":"{}"}),
+    )
+    .await;
+    let _dg = post_json(
+        &app,
+        "/api/admin/groups/devices",
+        Some(&admin),
+        json!({"name":"Prod"}),
+    )
+    .await;
+
+    // 用 API token 呼叫 --assign（Bearer）
+    let (s1, v) = post_json(
+        &app,
+        "/api/devices/cli",
+        Some(&api_token),
+        json!({
+            "id":"123456",
+            "uuid":"abc==",
+            "user_name":"assignee",
+            "strategy_name":"StratA",
+            "device_group_name":"Prod",
+            "note":"assigned via cli",
+            "device_username":"bob",
+            "device_name":"PC-Bob"
+        }),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK, "{v}");
+
+    // 驗證設備已建立且套用指派
+    let (s2, devices) = get_json(&app, "/api/devices", Some(&admin)).await;
+    assert_eq!(s2, StatusCode::OK, "{devices}");
+    let dev = devices["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["guid"] == "123456")
+        .expect("設備應存在");
+    assert_eq!(dev["name"], "PC-Bob");
+    assert_eq!(dev["device_username"], "bob");
+    assert_eq!(dev["device_group_name"], "Prod");
+    assert_eq!(dev["note"], "assigned via cli");
+
+    // 驗證策略已指派（設備列無策略欄，改查 assignments）
+    let (s3, assignments) = get_json(
+        &app,
+        &format!(
+            "/api/admin/strategies/{}/assignments",
+            strat["guid"].as_str().unwrap()
+        ),
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(s3, StatusCode::OK, "{assignments}");
+    assert!(assignments["devices"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("123456")));
+
+    // 錯誤的使用者名應回錯誤
+    let (s4, v4) = post_json(
+        &app,
+        "/api/devices/cli",
+        Some(&api_token),
+        json!({"id":"999","uuid":"x","user_name":"nobody"}),
+    )
+    .await;
+    assert_eq!(s4, StatusCode::BAD_REQUEST, "{v4}");
+}
+
+/// 用戶端 `--deploy` 回覆碼：NOT_ENABLED / INVALID_INPUT / ID_TAKEN / OK。
+#[tokio::test]
+async fn devices_deploy_result_codes() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+
+    // 未開啟 require_deploy → NOT_ENABLED
+    let (s1, v1) = post_json(
+        &app,
+        "/api/devices/deploy",
+        Some(&admin),
+        json!({"id":"1001","uuid":"u1","pk":"pk"}),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK, "{v1}");
+    assert_eq!(v1["result"], "NOT_ENABLED");
+
+    // 開啟 require_deploy
+    let (s0, _) = post_json(
+        &app,
+        "/api/admin/settings/other",
+        Some(&admin),
+        json!({"only_admin_can_view_logs":false,"disable_accessible_devices":false,"allow_share_ab_cross_group":true,"require_deploy":true}),
+    )
+    .await;
+    assert_eq!(s0, StatusCode::OK);
+
+    // 缺 pk → INVALID_INPUT
+    let (s2, v2) = post_json(
+        &app,
+        "/api/devices/deploy",
+        Some(&admin),
+        json!({"id":"1002","uuid":"u2"}),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK, "{v2}");
+    assert_eq!(v2["result"], "INVALID_INPUT");
+
+    // 成功部署
+    let (s3, v3) = post_json(
+        &app,
+        "/api/devices/deploy",
+        Some(&admin),
+        json!({"id":"1003","uuid":"u3","pk":"pk3"}),
+    )
+    .await;
+    assert_eq!(s3, StatusCode::OK, "{v3}");
+    assert_eq!(v3["result"], "OK");
+
+    // 重複 id → ID_TAKEN
+    let (s4, v4) = post_json(
+        &app,
+        "/api/devices/deploy",
+        Some(&admin),
+        json!({"id":"1003","uuid":"u3b","pk":"pk4"}),
+    )
+    .await;
+    assert_eq!(s4, StatusCode::OK, "{v4}");
+    assert_eq!(v4["result"], "ID_TAKEN");
+}
+
 /// 主控台日誌：管理操作會寫入 kind='console' 的審計日誌。
 #[tokio::test]
 async fn console_audit_logs_record_admin_actions() {
@@ -1536,12 +1904,13 @@ async fn non_admin_sees_only_personal_logs() {
     let app = test_app().await;
     let admin = get_admin_token(&app).await;
     let user_guid = create_user(&app, &admin, "personal-user", "pass1234").await;
-    // 建立一個有 logs:view 權限的管理角色並指派給該使用者
+    // 建立一個有 logs:view 權限的「個人」管理角色並指派給該使用者
+    // （Global 角色的 Audit Logs-View 可看全部日誌；個人角色才限定自己的日誌）
     let (_, role) = post_json(
         &app,
         "/api/admin/roles",
         Some(&admin),
-        json!({"name":"LogViewer","perms":"logs:view"}),
+        json!({"name":"LogViewer","perms":"logs:view","role_type":"individual"}),
     )
     .await;
     let role_guid = role["guid"].as_str().unwrap().to_string();
@@ -1616,6 +1985,15 @@ async fn device_group_access_controls_visibility() {
     let dg_guid = dg["guid"].as_str().unwrap().to_string();
     // 建立使用者與設備
     let user_guid = create_user(&app, &admin, "finance-user", "pass1234").await;
+    // 開啟「新設備需部署」才能用 --deploy 註冊設備
+    let (s0, _) = post_json(
+        &app,
+        "/api/admin/settings/other",
+        Some(&admin),
+        json!({"only_admin_can_view_logs":false,"disable_accessible_devices":false,"allow_share_ab_cross_group":true,"require_deploy":true}),
+    )
+    .await;
+    assert_eq!(s0, StatusCode::OK);
     let (s2, dev) = post_json(
         &app,
         "/api/devices/deploy",
@@ -1883,6 +2261,16 @@ async fn relay_geoip_pick_by_group() {
     .await;
     assert_eq!(s2, StatusCode::OK, "{dg}");
     let dg_guid = dg["guid"].as_str().unwrap().to_string();
+
+    // 開啟「新設備需部署」才能用 --deploy 註冊設備
+    let (s2b, _) = post_json(
+        &app,
+        "/api/admin/settings/other",
+        Some(&admin),
+        json!({"only_admin_can_view_logs":false,"disable_accessible_devices":false,"allow_share_ab_cross_group":true,"require_deploy":true}),
+    )
+    .await;
+    assert_eq!(s2b, StatusCode::OK);
 
     // 建立設備並指派到該群組
     let dev_uuid = "geoip-test-device";
@@ -2453,7 +2841,7 @@ async fn settings_export_import_roundtrip() {
     let backup: Value = serde_json::from_slice(&bytes).unwrap();
     assert!(backup["settings"].is_array());
     assert!(!backup["alarm_rules"].as_array().unwrap().is_empty());
-    assert_eq!(backup["version"], "0.12.0");
+    assert_eq!(backup["version"], rustdesk_api::APP_VERSION);
 
     // 清掉規則（模擬遺失）
     // 透過 API 刪除告警規則
@@ -2559,6 +2947,83 @@ async fn admin_login_requires_tfa_when_enabled() {
         "/api/admin/login",
         None,
         json!({"username":"tfa-web-user","password":"pass1234","tfaCode": code}),
+    )
+    .await;
+    assert_eq!(s4, StatusCode::OK, "{v4}");
+    assert!(v4["access_token"].is_string());
+    assert_eq!(v4["type"], "access_token");
+}
+
+/// 回歸測試：RustDesk 用戶端（/api/login）在帳號啟用 2FA 時，第一次登入必須回
+/// type:"email_check" + tfa_type（官方用戶端只認得此型別，見 rustdesk/src/ui/index.tis login()），
+/// 續接請求（type:"email_code" + tfaCode）驗證 TOTP 後完成登入。
+/// 曾回 tfa_required，官方用戶端不認識，會把 undefined 當 token 存下、後續 API 全 401 而登入失敗。
+#[tokio::test]
+async fn client_login_requires_email_check_flow_when_tfa_enabled() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+    let guid = create_user(&app, &admin, "tfa-client-user", "pass1234").await;
+
+    // 啟用 2FA
+    let (s0, gen) = post_json(
+        &app,
+        &format!("/api/admin/users/{guid}/tfa/generate"),
+        Some(&admin),
+        json!({}),
+    )
+    .await;
+    assert_eq!(s0, StatusCode::OK, "{gen}");
+    let secret = gen["secret"].as_str().unwrap().to_string();
+    let raw = data_encoding::BASE32_NOPAD
+        .decode(secret.as_bytes())
+        .unwrap();
+    let totp =
+        totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 0, 30, raw, None, String::new()).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let code = totp.generate(now);
+    let (s1, v1) = post_json(
+        &app,
+        &format!("/api/admin/users/{guid}/tfa/enable"),
+        Some(&admin),
+        json!({"code": code}),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK, "{v1}");
+
+    // 第一次 type:"account" 登入 → 回 email_check + tfa_type:"totp"，且不給 token
+    let (s2, v2) = post_json(
+        &app,
+        "/api/login",
+        None,
+        json!({"username":"tfa-client-user","password":"pass1234","id":"c","uuid":"u","type":"account"}),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK, "{v2}");
+    assert_eq!(v2["type"], "email_check");
+    assert_eq!(v2["tfa_type"], "totp");
+    assert!(v2["access_token"].is_null());
+    assert_eq!(v2["user"]["name"], "tfa-client-user");
+
+    // 續接：type:"email_code" + 錯誤 tfaCode → 400 驗證碼錯誤
+    let (s3, v3) = post_json(
+        &app,
+        "/api/login",
+        None,
+        json!({"username":"tfa-client-user","id":"c","uuid":"u","type":"email_code","verificationCode":"000000","tfaCode":"000000"}),
+    )
+    .await;
+    assert_eq!(s3, StatusCode::BAD_REQUEST, "{v3}");
+    assert_eq!(v3["error"], "驗證碼錯誤");
+
+    // 續接：type:"email_code" + 正確 tfaCode → 成功登入
+    let (s4, v4) = post_json(
+        &app,
+        "/api/login",
+        None,
+        json!({"username":"tfa-client-user","id":"c","uuid":"u","type":"email_code","verificationCode": code, "tfaCode": code}),
     )
     .await;
     assert_eq!(s4, StatusCode::OK, "{v4}");

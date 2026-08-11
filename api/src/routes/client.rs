@@ -3,7 +3,7 @@
 //! 錯誤統一為 {"error": "<string>"}，`"Invalid token"` 用戶端會重置 token。
 
 use axum::extract::{Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::Html;
 use axum::Json;
 use serde::{Deserialize, Serialize};
@@ -135,8 +135,8 @@ pub async fn login(
     Json(body): Json<LoginRequest>,
 ) -> Result<Json<Value>, ApiError> {
     // 支援 type: account（帳密）、email_code（email 驗證碼）、oauth（OIDC，個人版回未支援）。
-    // 2FA 續接：若使用者已啟用 TOTP，第一次登入回 type:"tfa_required" + 暫存 token，
-    // 用戶端帶 tfaCode 再 POST 一次完成登入。
+    // 2FA 續接：若使用者已啟用 TOTP，第一次登入回 type:"email_check" + tfa_type（官方用戶端
+    // 以 on_2fa_check 顯示驗證碼輸入框），用戶端帶 tfaCode 再以 type:"email_code" POST 一次完成登入。
     match body.r#type.as_str() {
         "oauth" => {
             // 用戶端若要求 oauth 登入，應走 /api/oauth/redirect → IdP → /api/oauth/callback。
@@ -150,6 +150,12 @@ pub async fn login(
             return Err(ApiError::bad_request("OAuth 登入未啟用"));
         }
         "email_code" => {
+            // 官方用戶端 2FA 續接：對 TOTP，用戶端在收到 type:"email_check" + tfa_type 後，
+            // 會以 type:"email_code" 再 POST 一次，並把驗證碼同時放在 tfaCode 與 verificationCode
+            // （見 rustdesk/src/ui/index.tis on_2fa_check）。tfaCode 非空即為 2FA 續接。
+            if !body.tfaCode.is_empty() {
+                return tfa_continuation_login(&state, &body).await;
+            }
             // Email 驗證碼登入：body.username 為 email，body.verificationCode 為驗證碼
             return email_code_login(&state, &body).await;
         }
@@ -307,14 +313,20 @@ pub async fn login(
 
     // 2FA：若使用者已啟用 TOTP，且本次未帶 tfaCode，則要求 2FA。
     if user.tfa_enabled && body.tfaCode.is_empty() {
-        // 先驗證帳密，回 type:"tfa_required"，用戶端會帶 tfaCode 再來。
+        // 官方 RustDesk 用戶端只認得 type:"email_check" 的 2FA 續接（見 rustdesk/src/ui/index.tis
+        // login()：只有 email_check 會進入 on_2fa_check，其他 type 一律視為登入成功）。
+        // tfa_type 非 "email_check" 時，用戶端顯示「2FA code」輸入框，並在續接請求把驗證碼
+        // 放在 tfaCode。請勿在此回傳 tfa_required——用戶端不認識它，會把 undefined 當 token
+        // 存下，後續 API 全部 401 而登入失敗。
         return Ok(Json(json!({
-            "type": "tfa_required",
+            "type": "email_check",
+            "tfa_type": "totp",
             "user": {
                 "name": user.name,
                 "display_name": user.display_name,
                 "avatar": user.avatar,
                 "status": user.status,
+                "email": user.email,
             }
         })));
     }
@@ -354,30 +366,12 @@ pub async fn login(
 
 // ---------- Email 登入驗證 ----------
 
-/// 寄送 Email 驗證碼到指定信箱。body: {username: <email>}。
+/// 產生並寄送 Email 登入驗證碼到指定信箱。
 /// 驗證碼存 `email_codes` 表，5 分鐘內有效，單次使用。
-pub async fn send_email_code(
-    State(state): State<AppState>,
-    Json(body): Json<Value>,
-) -> Result<Json<Value>, ApiError> {
-    let email = body["username"].as_str().unwrap_or("").trim().to_string();
-    if email.is_empty() {
-        return Err(ApiError::bad_request("email 不能為空"));
-    }
-
+pub(crate) async fn send_login_code(state: &AppState, email: &str) -> Result<(), ApiError> {
     let smtp = crate::smtp::SmtpConfig::load(&state.pool).await;
     if !smtp.is_configured() {
         return Err(ApiError::bad_request("SMTP 尚未設定，無法寄送驗證碼"));
-    }
-
-    // 該 email 必須對應到一個使用者
-    let exists: Option<(i64,)> = sqlx::query_as("SELECT id FROM users WHERE email = ?")
-        .bind(&email)
-        .fetch_optional(&state.pool)
-        .await?;
-    if exists.is_none() {
-        // 不洩漏 email 是否存在，但仍回成功（避免被枚舉）
-        return Ok(Json(json!({ "sent": false, "reason": "no_user" })));
     }
 
     // 產生 6 位數字驗證碼並 hash 儲存
@@ -391,13 +385,13 @@ pub async fn send_email_code(
 
     // 先清除該 email 舊的未用驗證碼，再插入新的
     let _ = sqlx::query("DELETE FROM email_codes WHERE email = ? AND used = FALSE")
-        .bind(&email)
+        .bind(email)
         .execute(&state.pool)
         .await;
     sqlx::query(
         "INSERT INTO email_codes (email, code_hash, purpose, expires_at, used) VALUES (?, ?, 'login', ?, FALSE)",
     )
-    .bind(&email)
+    .bind(email)
     .bind(&code_hash)
     .bind(expires_at)
     .execute(&state.pool)
@@ -407,7 +401,7 @@ pub async fn send_email_code(
     let brand = super::admin_branding::app_name(&state.pool).await;
     let subject = format!("{brand} 登入驗證碼");
     let body_text = format!("您的登入驗證碼是：{code}\n驗證碼 5 分鐘內有效。");
-    let email_id = crate::smtp::send_email(&smtp, &email, &subject, &body_text)
+    let email_id = crate::smtp::send_email(&smtp, email, &subject, &body_text)
         .await
         .map_err(|e| ApiError::bad_request(format!("寄送失敗: {e}")))?;
     // 寫入寄信紀錄
@@ -417,11 +411,62 @@ pub async fn send_email_code(
     )
     .bind(email_id.unwrap_or_default())
     .bind(&smtp.provider)
-    .bind(&email)
+    .bind(email)
     .bind(subject)
     .execute(&state.pool)
     .await;
 
+    Ok(())
+}
+
+/// 驗證 Email 登入驗證碼（成功則標記已用）。
+pub(crate) async fn verify_login_code(
+    state: &AppState,
+    email: &str,
+    code: &str,
+) -> Result<bool, ApiError> {
+    let rows: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT id, code_hash FROM email_codes
+         WHERE email = ? AND purpose = 'login' AND used = FALSE
+           AND expires_at > NOW()",
+    )
+    .bind(email)
+    .fetch_all(&state.pool)
+    .await?;
+    for (id, hash) in rows {
+        if crate::tfa::verify_code(code, &hash) {
+            let _ = sqlx::query("UPDATE email_codes SET used = TRUE WHERE id = ?")
+                .bind(id)
+                .execute(&state.pool)
+                .await;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// 寄送 Email 驗證碼到指定信箱。body: {username: <email>}。
+/// 驗證碼存 `email_codes` 表，5 分鐘內有效，單次使用。
+pub async fn send_email_code(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let email = body["username"].as_str().unwrap_or("").trim().to_string();
+    if email.is_empty() {
+        return Err(ApiError::bad_request("email 不能為空"));
+    }
+
+    // 該 email 必須對應到一個使用者
+    let exists: Option<(i64,)> = sqlx::query_as("SELECT id FROM users WHERE email = ?")
+        .bind(&email)
+        .fetch_optional(&state.pool)
+        .await?;
+    if exists.is_none() {
+        // 不洩漏 email 是否存在，但仍回成功（避免被枚舉）
+        return Ok(Json(json!({ "sent": false, "reason": "no_user" })));
+    }
+
+    send_login_code(&state, &email).await?;
     Ok(Json(json!({ "sent": true })))
 }
 
@@ -477,6 +522,68 @@ async fn email_code_login(state: &AppState, body: &LoginRequest) -> Result<Json<
     )?;
     register_device(state, &user, body).await;
 
+    Ok(Json(json!({
+        "access_token": token,
+        "type": "access_token",
+        "user": {
+            "name": user.name,
+            "display_name": user.display_name,
+            "avatar": user.avatar,
+            "status": user.status,
+        }
+    })))
+}
+
+/// 官方用戶端 2FA 續接登入。
+///
+/// 官方 RustDesk 用戶端在收到 type:"email_check" + tfa_type（非 email_check）後，會以
+/// type:"email_code" 再 POST 一次 /api/login，並把 TOTP/備用碼放在 `tfaCode`
+/// （同時也放 `verificationCode`，此處以 tfaCode 為準）。此請求不含密碼，因此不重新驗證密碼，
+/// 只驗證 2FA 碼後簽發 token——與 email_code_login 對續接請求的處理一致。
+/// 安全性：TOTP 為 6 位數字、30 秒窗口（每次嘗試 1/10^6），備用碼為 10 字元隨機碼，
+/// 遠端暴力破解不可行；且仍套用登入鎖定與暴力破解偵測。
+async fn tfa_continuation_login(
+    state: &AppState,
+    body: &LoginRequest,
+) -> Result<Json<Value>, ApiError> {
+    let user: Option<User> = sqlx::query_as("SELECT * FROM users WHERE name = ? OR email = ?")
+        .bind(&body.username)
+        .bind(&body.username)
+        .fetch_optional(&state.pool)
+        .await?;
+    let user = match user {
+        Some(u) => u,
+        None => {
+            detect_brute_force(state, &body.username).await;
+            return Err(ApiError::bad_request("使用者名稱或密碼錯誤"));
+        }
+    };
+    if user.status == 0 {
+        return Err(ApiError::forbidden("Account disabled"));
+    }
+    if check_login_locked(state, &body.username).await {
+        return Err(ApiError::forbidden(
+            "Too many failed attempts, please try later",
+        ));
+    }
+    if !user.tfa_enabled {
+        detect_brute_force(state, &body.username).await;
+        return Err(ApiError::bad_request("此帳號未啟用兩步驟驗證"));
+    }
+    let otp_ok = crate::tfa::verify_otp(&user.tfa_secret, &body.tfaCode);
+    let backup_ok = verify_backup_code(state, user.id, &body.tfaCode).await;
+    if !otp_ok && !backup_ok {
+        detect_brute_force(state, &body.username).await;
+        return Err(ApiError::bad_request("驗證碼錯誤"));
+    }
+    let token = crate::auth::sign_token(
+        &state.cfg.jwt_secret,
+        user.id,
+        user.is_admin,
+        user.token_version,
+        7 * 24 * 3600,
+    )?;
+    register_device(state, &user, body).await;
     Ok(Json(json!({
         "access_token": token,
         "type": "access_token",
@@ -863,59 +970,366 @@ pub async fn switch_grant(
 
 // ---------- 設備註冊（CLI / 部署 token） ----------
 
-/// CLI 設備註冊。body 含 device_username / device_name。
-pub async fn devices_cli(
-    State(state): State<AppState>,
-    auth: AuthUser,
-    Json(body): Json<Value>,
-) -> Result<Json<Value>, ApiError> {
-    let guid = body["uuid"].as_str().unwrap_or("");
-    let name = body["device_name"].as_str().unwrap_or(guid);
-    if !guid.is_empty() {
+/// 解析 `Authorization: Bearer <token>`：先試使用者 JWT，再試 API token。
+/// 回傳 (user_id, is_admin)。API token 以建立者（created_by）的使用者身分執行。
+async fn resolve_bearer_identity(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<(i64, bool), ApiError> {
+    let header = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let token = header.strip_prefix("Bearer ").unwrap_or("").trim();
+    if token.is_empty() {
+        return Err(ApiError::unauthorized("Invalid token"));
+    }
+    // 先試使用者 JWT
+    if let Ok(claims) = crate::auth::verify_token(&state.cfg.jwt_secret, token) {
+        let ver: Option<(i32,)> = sqlx::query_as("SELECT token_version FROM users WHERE id = ?")
+            .bind(claims.sub)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|_| ApiError::unauthorized("Invalid token"))?;
+        match ver {
+            Some((db_ver,)) if db_ver == claims.ver => {
+                return Ok((claims.sub, claims.is_admin));
+            }
+            _ => return Err(ApiError::unauthorized("Invalid token")),
+        }
+    }
+    // 再試 API token
+    if let Some(token_id) = super::admin_apitokens::verify_api_token(&state.pool, token).await {
+        let _ = sqlx::query("UPDATE api_tokens SET last_used_at = NOW() WHERE id = ?")
+            .bind(token_id)
+            .execute(&state.pool)
+            .await;
+        let created_by: Option<(i64, bool)> = sqlx::query_as(
+            "SELECT COALESCE(u.id, 0), COALESCE(u.is_admin, FALSE)
+             FROM api_tokens t LEFT JOIN users u ON u.id = t.created_by
+             WHERE t.id = ?",
+        )
+        .bind(token_id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(|_| ApiError::unauthorized("Invalid token"))?;
+        if let Some((uid, is_admin)) = created_by {
+            if uid != 0 {
+                return Ok((uid, is_admin));
+            }
+        }
+    }
+    Err(ApiError::unauthorized("Invalid token"))
+}
+
+/// 依 `--assign` 參數定位設備：先以 `body["id"]`（RustDesk ID，與
+/// `register_device`/`heartbeat` 的 guid 慣例一致）查，找不到再試 `body["uuid"]`。
+/// 都不存在則建立（guid = id，避免與登入註冊的設備重複）。
+async fn find_or_create_cli_device(
+    state: &AppState,
+    body: &Value,
+    owner_user_id: i64,
+) -> Result<String, ApiError> {
+    let id = body["id"].as_str().unwrap_or("").trim().to_string();
+    let uuid = body["uuid"].as_str().unwrap_or("").trim().to_string();
+    let guid = if !id.is_empty() { id } else { uuid };
+    if guid.is_empty() {
+        return Err(ApiError::bad_request("id 或 uuid 不能為空"));
+    }
+    let exists: Option<(i64,)> = sqlx::query_as("SELECT id FROM devices WHERE guid = ?")
+        .bind(&guid)
+        .fetch_optional(&state.pool)
+        .await?;
+    if exists.is_none() {
+        let name = body["device_name"].as_str().unwrap_or(&guid).to_string();
         let _ = sqlx::query(
             "INSERT INTO devices (guid, name, owner_user_id, platform, last_online, status)
-             VALUES (?, ?, ?, 'cli', NOW(), 1)
-             ON DUPLICATE KEY UPDATE name = VALUES(name), owner_user_id = VALUES(owner_user_id), last_online = NOW()",
+             VALUES (?, ?, ?, 'cli', NOW(), 1)",
         )
-        .bind(guid)
-        .bind(name)
-        .bind(auth.0.sub)
+        .bind(&guid)
+        .bind(&name)
+        .bind(owner_user_id)
         .execute(&state.pool)
         .await;
     }
+    Ok(guid)
+}
+
+/// CLI 設備指派（官方 `rustdesk.exe --assign`）。body 依用戶端 core_main.rs：
+/// `id`/`uuid` + 選填 `user_name`/`strategy_name`/`address_book_name`(+tag/alias/password/note)/
+/// `device_group_name`/`note`/`device_username`/`device_name`。
+/// 認證：`Authorization: Bearer <API token>`（或使用者 JWT）。
+pub async fn devices_cli(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let (user_id, _is_admin) = resolve_bearer_identity(&state, &headers).await?;
+    let guid = find_or_create_cli_device(&state, &body, user_id).await?;
+
+    // 指派使用者
+    if let Some(name) = body["user_name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let uid: Option<(i64,)> = sqlx::query_as("SELECT id FROM users WHERE name = ?")
+            .bind(name)
+            .fetch_optional(&state.pool)
+            .await?;
+        match uid {
+            Some((uid,)) => {
+                sqlx::query("UPDATE devices SET owner_user_id = ? WHERE guid = ?")
+                    .bind(uid)
+                    .bind(&guid)
+                    .execute(&state.pool)
+                    .await?;
+            }
+            None => return Err(ApiError::bad_request(format!("使用者 {name} 不存在"))),
+        }
+    }
+
+    // 指派策略
+    if let Some(name) = body["strategy_name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let sid: Option<(i64,)> = sqlx::query_as("SELECT id FROM strategies WHERE name = ?")
+            .bind(name)
+            .fetch_optional(&state.pool)
+            .await?;
+        match sid {
+            Some((sid,)) => {
+                sqlx::query(
+                    "INSERT INTO device_strategies (device_guid, strategy_id) VALUES (?, ?)
+                     ON DUPLICATE KEY UPDATE strategy_id = VALUES(strategy_id)",
+                )
+                .bind(&guid)
+                .bind(sid)
+                .execute(&state.pool)
+                .await?;
+            }
+            None => return Err(ApiError::bad_request(format!("策略 {name} 不存在"))),
+        }
+    }
+
+    // 指派設備群組
+    if let Some(name) = body["device_group_name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let gid: Option<(i64,)> = sqlx::query_as("SELECT id FROM device_groups WHERE name = ?")
+            .bind(name)
+            .fetch_optional(&state.pool)
+            .await?;
+        match gid {
+            Some((gid,)) => {
+                sqlx::query("UPDATE devices SET device_group_id = ? WHERE guid = ?")
+                    .bind(gid)
+                    .bind(&guid)
+                    .execute(&state.pool)
+                    .await?;
+            }
+            None => return Err(ApiError::bad_request(format!("設備群組 {name} 不存在"))),
+        }
+    }
+
+    // 更新設備欄位
+    let mut sets: Vec<&str> = Vec::new();
+    let mut binds: Vec<Value> = Vec::new();
+    if let Some(note) = body["note"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        sets.push("note = ?");
+        binds.push(json!(note));
+    }
+    if let Some(du) = body["device_username"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        sets.push("device_username = ?");
+        binds.push(json!(du));
+    }
+    if let Some(dn) = body["device_name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        sets.push("name = ?");
+        binds.push(json!(dn));
+    }
+    if !sets.is_empty() {
+        let sql = format!("UPDATE devices SET {} WHERE guid = ?", sets.join(", "));
+        let mut q = sqlx::query(&sql);
+        for b in &binds {
+            q = q.bind(b.as_str().unwrap_or(""));
+        }
+        q.bind(&guid).execute(&state.pool).await?;
+    }
+
+    // 指派通訊錄（address_book_name 存在時，把設備加入該共享通訊錄）
+    if let Some(ab_name) = body["address_book_name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let ab = find_or_create_ab(&state, user_id).await?;
+        let ab_id = ab.id;
+        sqlx::query("UPDATE address_books SET name = ?, is_shared = TRUE WHERE id = ?")
+            .bind(ab_name)
+            .bind(ab_id)
+            .execute(&state.pool)
+            .await?;
+
+        let existing: Option<(String,)> = sqlx::query_as(
+            "SELECT data FROM peers WHERE ab_id = ? ORDER BY updated_at DESC LIMIT 1",
+        )
+        .bind(ab_id)
+        .fetch_optional(&state.pool)
+        .await?;
+        let mut data: Value = existing
+            .as_ref()
+            .and_then(|(data,)| serde_json::from_str(data).ok())
+            .unwrap_or_else(|| json!({ "peers": [], "tags": [] }));
+        if !data["peers"].is_array() {
+            data["peers"] = json!([]);
+        }
+        if !data["tags"].is_array() {
+            data["tags"] = json!([]);
+        }
+        let tag = body["address_book_tag"].as_str().unwrap_or("");
+        if !tag.is_empty()
+            && !data["tags"]
+                .as_array()
+                .is_some_and(|tags| tags.iter().any(|t| t.as_str() == Some(tag)))
+        {
+            data["tags"]
+                .as_array_mut()
+                .expect("normalized tags")
+                .push(json!(tag));
+        }
+        let peers = data["peers"].as_array_mut().expect("normalized peers");
+        let peer_id = body["id"].as_str().unwrap_or(&guid).to_string();
+        if let Some(peer) = peers.iter_mut().find(|peer| peer["id"] == peer_id) {
+            if let Some(alias) = body["address_book_alias"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+            {
+                peer["alias"] = json!(alias);
+            }
+            if let Some(pw) = body["address_book_password"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+            {
+                peer["password"] = json!(pw);
+            }
+            if let Some(note) = body["address_book_note"].as_str().filter(|s| !s.is_empty()) {
+                peer["note"] = json!(note);
+            }
+            if !tag.is_empty() {
+                peer["tags"] = json!([tag]);
+            }
+        } else {
+            let mut peer = json!({
+                "id": peer_id,
+                "alias": body["address_book_alias"].as_str().unwrap_or(""),
+                "username": "",
+                "hostname": "",
+                "platform": "cli",
+                "tags": if tag.is_empty() { Vec::<String>::new() } else { vec![tag.to_string()] },
+            });
+            if let Some(pw) = body["address_book_password"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+            {
+                peer["password"] = json!(pw);
+            }
+            if let Some(note) = body["address_book_note"].as_str().filter(|s| !s.is_empty()) {
+                peer["note"] = json!(note);
+            }
+            peers.push(peer);
+        }
+        sqlx::query(
+            "INSERT INTO peers (ab_id, data) VALUES (?, ?)
+             ON DUPLICATE KEY UPDATE data = VALUES(data)",
+        )
+        .bind(ab_id)
+        .bind(data.to_string())
+        .execute(&state.pool)
+        .await?;
+    }
+
     Ok(Json(json!({})))
 }
 
-/// 部署 token 設備註冊。body 含 uuid / pk。
+/// 部署 token 設備註冊（官方 `rustdesk.exe --deploy`）。body 含 `id`/`uuid`/`pk`。
+/// 回覆碼：`{"result":"OK"|"NOT_ENABLED"|"INVALID_INPUT"|"ID_TAKEN"}`。
+/// 認證：`Authorization: Bearer <API token>`（或使用者 JWT）。
 pub async fn devices_deploy(
     State(state): State<AppState>,
-    auth: AuthUser,
+    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    let guid = body["uuid"].as_str().unwrap_or("");
-    if !guid.is_empty() {
-        let preset = load_deployment_preset(&state).await;
-        let name = if preset.alias.is_empty() {
-            guid.to_owned()
-        } else {
-            preset.alias.clone()
-        };
-        let note = (!preset.note.is_empty()).then_some(preset.note.as_str());
-        let _ = sqlx::query(
-            "INSERT INTO devices (guid, name, owner_user_id, platform, last_online, note, status)
-             VALUES (?, ?, ?, 'deploy', NOW(), ?, 1)
-             ON DUPLICATE KEY UPDATE name = VALUES(name), owner_user_id = VALUES(owner_user_id),
-                last_online = NOW(), note = COALESCE(VALUES(note), note)",
-        )
-        .bind(guid)
-        .bind(&name)
-        .bind(auth.0.sub)
-        .bind(note)
-        .execute(&state.pool)
-        .await;
-        let _ = apply_deployment_preset(&state, auth.0.sub, guid, &preset).await;
+    let (user_id, _is_admin) = resolve_bearer_identity(&state, &headers).await?;
+
+    // 「Require deployment for new devices」開關：關閉時回 NOT_ENABLED
+    let require_deploy = super::admin_settings::get_setting(&state.pool, "require_deploy")
+        .await
+        .and_then(|s| s.parse::<bool>().ok())
+        .unwrap_or(false);
+    if !require_deploy {
+        return Ok(Json(json!({ "result": "NOT_ENABLED" })));
     }
-    Ok(Json(json!({})))
+
+    let id = body["id"].as_str().unwrap_or("").trim().to_string();
+    let uuid = body["uuid"].as_str().unwrap_or("").trim().to_string();
+    let pk = body["pk"].as_str().unwrap_or("").trim().to_string();
+    // guid 慣例與 register_device 一致：優先 id（RustDesk ID），缺省用 uuid。
+    let guid = if !id.is_empty() {
+        id.clone()
+    } else {
+        uuid.clone()
+    };
+    if guid.is_empty() || pk.is_empty() {
+        return Ok(Json(json!({ "result": "INVALID_INPUT" })));
+    }
+
+    // 該 id 是否已被其他設備使用（guid 衝突且非同一台）
+    let existing: Option<(i64,)> = sqlx::query_as("SELECT id FROM devices WHERE guid = ?")
+        .bind(&guid)
+        .fetch_optional(&state.pool)
+        .await?;
+    if existing.is_some() {
+        return Ok(Json(json!({ "result": "ID_TAKEN" })));
+    }
+
+    let preset = load_deployment_preset(&state).await;
+    let name = if preset.alias.is_empty() {
+        guid.clone()
+    } else {
+        preset.alias.clone()
+    };
+    let note = (!preset.note.is_empty()).then_some(preset.note.as_str());
+    let _ = sqlx::query(
+        "INSERT INTO devices (guid, name, owner_user_id, platform, last_online, note, status)
+         VALUES (?, ?, ?, 'deploy', NOW(), ?, 1)",
+    )
+    .bind(&guid)
+    .bind(&name)
+    .bind(user_id)
+    .bind(note)
+    .execute(&state.pool)
+    .await?;
+    let _ = apply_deployment_preset(&state, user_id, &guid, &preset).await;
+
+    Ok(Json(json!({ "result": "OK" })))
 }
 
 // ---------- 審計上傳 ----------

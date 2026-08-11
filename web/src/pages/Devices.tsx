@@ -21,13 +21,17 @@ export default function Devices() {
   const [history, setHistory] = useState<DeviceHistoryEntry[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState('');
+  const [search, setSearch] = useState('');
   const timezone = useTimezone();
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (q?: string) => {
     setLoading(true);
     setError('');
     try {
-      const [resp, groups] = await Promise.all([api.listDevices(), api.listDeviceGroups()]);
+      const [resp, groups] = await Promise.all([
+        api.listDevices(q),
+        api.listDeviceGroups(),
+      ]);
       setDevices(resp.devices);
       setDeviceGroups(groups);
     } catch (err) {
@@ -43,7 +47,7 @@ export default function Devices() {
     setActionError('');
     try {
       await fn();
-      await load();
+      await load(search);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : fallback);
     }
@@ -83,7 +87,7 @@ export default function Devices() {
         title="設備管理"
         description="檢視已註冊的設備、指派設備群組，或停用不再使用的設備。"
         actions={
-          <button type="button" className="btn" onClick={load} disabled={loading}>
+          <button type="button" className="btn" onClick={() => load(search)} disabled={loading}>
             <Icon name="refresh" size={16} />重新整理
           </button>
         }
@@ -96,6 +100,27 @@ export default function Devices() {
         description={loading ? undefined : `共 ${devices.length} 台，其中 ${onlineCount} 台為啟用狀態`}
         flush
       >
+        <div className="card__toolbar">
+          <form
+            className="search-form"
+            onSubmit={(e) => { e.preventDefault(); load(search); }}
+          >
+            <input
+              className="input"
+              type="search"
+              placeholder="搜尋設備名稱或 ID（支援 % 萬用字元）"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              aria-label="搜尋設備"
+            />
+            <button type="submit" className="btn btn--sm">查詢</button>
+            {search && (
+              <button type="button" className="btn btn--sm" onClick={() => { setSearch(''); load(''); }}>
+                清除
+              </button>
+            )}
+          </form>
+        </div>
         <AsyncSection
           loading={loading}
           error={error}

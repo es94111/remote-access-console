@@ -22,7 +22,18 @@ data:
   Caddyfile: |
     REPLACE_WITH_PUBLIC_DOMAIN {
         encode zstd gzip
-        reverse_proxy web:80
+
+        # WebSocket：ID 伺服器與中繼（Web 用戶端 / allow-websocket=Y）
+        handle_path /ws/id {
+            reverse_proxy rustdesk-core-ws:21118
+        }
+        handle_path /ws/relay {
+            reverse_proxy rustdesk-core-ws:21119
+        }
+
+        handle {
+            reverse_proxy web:80
+        }
 
         header {
             Strict-Transport-Security "max-age=31536000; includeSubDomains"

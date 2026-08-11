@@ -436,3 +436,20 @@ spec:
         - name: rustdesk-data
           persistentVolumeClaim:
             claimName: rustdesk-data
+---
+# 供 admin-edge（Caddy）在叢集內反代 /ws/id 與 /ws/relay 到 hbbs/hbbr 的 WebSocket 埠。
+apiVersion: v1
+kind: Service
+metadata:
+  name: rustdesk-core-ws
+  namespace: rustdesk
+spec:
+  selector:
+    app: rustdesk-core
+  ports:
+    - name: ws-id
+      port: 21118
+      targetPort: 21118
+    - name: ws-relay
+      port: 21119
+      targetPort: 21119
