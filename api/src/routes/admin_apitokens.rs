@@ -179,9 +179,14 @@ pub async fn query_by_token(
     let offset = q.offset.unwrap_or(0).max(0);
     let kind = q.kind.unwrap_or_else(|| "conn".to_string());
     let logs: Vec<crate::routes::admin_audits::AuditLogOut> = sqlx::query_as(
-        "SELECT id, DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%s') AS created_at,
-                user_id, device_id, kind, action, detail, note
-         FROM audit_logs WHERE kind = ? ORDER BY id DESC LIMIT ? OFFSET ?",
+        "SELECT a.id, DATE_FORMAT(a.created_at, '%Y-%m-%dT%H:%i:%s') AS created_at,
+                a.user_id, a.device_id, a.kind, a.action, a.detail, a.note,
+                COALESCE(NULLIF(u.display_name, ''), u.name) AS user_name,
+                NULLIF(d.name, '') AS device_name
+         FROM audit_logs a
+         LEFT JOIN users u ON u.id = a.user_id
+         LEFT JOIN devices d ON d.id = a.device_id
+         WHERE a.kind = ? ORDER BY a.id DESC LIMIT ? OFFSET ?",
     )
     .bind(&kind)
     .bind(limit)
