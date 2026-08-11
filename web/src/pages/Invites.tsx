@@ -4,8 +4,10 @@ import Icon from '../components/Icon';
 import { Alert, AsyncSection, EmptyState } from '../components/Feedback';
 import { CheckField, Field, SubmitButton } from '../components/Form';
 import { Card, PageHeader, StatusBadge } from '../components/Page';
+import { formatDateTime, useTimezone } from '../timezone';
 
 export default function Invites() {
+  const timezone = useTimezone();
   const [invites, setInvites] = useState<Invite[]>([]);
   const [error, setError] = useState('');
   const [actionError, setActionError] = useState('');
@@ -166,7 +168,7 @@ export default function Invites() {
                           {inv.is_admin ? '管理員' : '一般使用者'}
                         </StatusBadge>
                       </td>
-                      <td className="table__time">{inv.expires_at}</td>
+                      <td className="table__time">{formatDateTime(inv.expires_at, timezone)}</td>
                       <td>
                         <StatusBadge tone={inv.used ? 'neutral' : 'success'}>
                           {inv.used ? '已使用' : '待使用'}
