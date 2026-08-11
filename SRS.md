@@ -4,7 +4,7 @@
 
 | 版本 | 日期 | 簡短說明 |
 |---|---|---|
-| 0.14.3 | 2026-08-10 | 修正 `emailLogStatus` 查詢 Zeabur 即時狀態後未更新清單、僅以 `JSON.stringify` 塞入錯誤訊息欄位的問題：改為將回傳狀態寫回 `emailLogs` 對應項目；新增 `EmailLogStatus` 型別與 `emailStatusTone()`，`StatusBadge` 依 `delivered/sent`（success）、`bounced/failed/rejected`（danger）、`queued/pending`（warning）分色顯示，取代原本僅 `sent` 與其餘二分的顯示邏輯 |
+| 0.14.4 | 2026-08-11 | 新增時區顯示功能：`users` 表新增 `timezone` 欄位，登入（`/api/admin/login`）與 OIDC/SAML SSO 回應帶時區偏好；新增 `GET/POST /api/admin/me/timezone` 供目前登入者讀寫個人時區（空字串 = 瀏覽器預設）；Web 各頁日期時間（儀表板近期活動、審計日誌、設備最後上線與連線歷史、寄信紀錄、API Token）改以 `Intl.DateTimeFormat` 換算至所選時區顯示，偏好跟隨帳號儲存於伺服器 |
 | 0.14.2 | 2026-08-10 | GKE 部署新增 `geoip-data` PVC（API 專用，`/data/geoip`），Deployment 改 `Recreate` 策略避免與 RWO 磁碟競爭掛載；Zeabur template 新增 GeoIP 資料卷；兩者及 Docker Compose 文件均更新，重申「資料不存在或超過一週才會下載」的既有行為，更新服務不再重複下載 GeoIP 庫；API/Web image digest 同步更新至 v0.14.1 |
 | 0.14.1 | 2026-08-10 | 修正 `SettingsCategoryGroup` 切換分類時未實際隱藏的問題：`.stack { display: flex }` 的 specificity 與 `[hidden]` 的 UA 樣式相同，導致非目前分類的表單仍以 flex 顯示並與目前分類重疊；新增 `.settings-category-group[hidden] { display: none }` 提高 specificity 修正 |
 | 0.14.0 | 2026-08-10 | 新增 Windows 一鍵安裝包產生端點（`POST /api/admin/settings/client-installer/windows`）：伺服器下載釘選版本的官方 RustDesk Windows x64 MSI 並驗證 SHA-256 後打包為 ZIP，內含自我提權的 PowerShell 啟動器（驗證 MSI 雜湊與 Authenticode 簽章、`msiexec` 靜默安裝、套用 `--config` 連線設定並啟動用戶端）；自訂用戶端部署封裝與新端點改為預設讀取目前伺服器設定，僅在偵測失敗或手動覆寫時才需要填寫連線欄位 |

@@ -10,6 +10,7 @@ pub mod admin_devices;
 pub mod admin_groups;
 pub mod admin_invites;
 pub mod admin_ldap;
+pub mod admin_me;
 pub mod admin_oidc;
 pub mod admin_relay;
 pub mod admin_roles;
@@ -96,6 +97,7 @@ pub async fn admin_login(
                 "name": user.name,
                 "display_name": user.display_name,
                 "is_admin": user.is_admin,
+                "timezone": user.timezone,
             }
         })));
     }
@@ -132,6 +134,7 @@ pub async fn admin_login(
             "display_name": user.display_name,
             "is_admin": user.is_admin,
             "permissions": perms,
+            "timezone": user.timezone,
         }
     })))
 }
@@ -537,6 +540,11 @@ pub fn build_router(state: AppState) -> axum::Router {
         .route(
             "/api/admin/settings/import",
             post(admin_settings::import_settings),
+        )
+        // 目前登入者的個人偏好（時區）
+        .route(
+            "/api/admin/me/timezone",
+            get(admin_me::get_my_timezone).post(admin_me::set_my_timezone),
         )
         // Health check（公開，探活用）
         .route("/api/health", get(admin_settings::health_check))

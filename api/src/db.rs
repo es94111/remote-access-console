@@ -242,6 +242,10 @@ async fn run_migrations(pool: &MySqlPool) -> anyhow::Result<()> {
         ),
         ("ip_whitelist", "ADD COLUMN ip_whitelist TEXT"),
         ("tfa_enabled_at", "ADD COLUMN tfa_enabled_at DATETIME"),
+        (
+            "timezone",
+            "ADD COLUMN timezone VARCHAR(64) NOT NULL DEFAULT ''",
+        ),
     ] {
         ensure_column(pool, "users", col, ddl).await?;
     }

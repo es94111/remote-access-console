@@ -1608,6 +1608,7 @@ pub async fn oauth_callback(
             "display_name": user.display_name,
             "is_admin": user.is_admin,
             "permissions": permissions,
+            "timezone": user.timezone,
         }
     })
     .to_string()
@@ -1932,6 +1933,7 @@ pub async fn saml_acs(
             "display_name": user.display_name,
             "is_admin": user.is_admin,
             "permissions": permissions,
+            "timezone": user.timezone,
         }
     })
     .to_string()

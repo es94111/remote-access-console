@@ -104,30 +104,30 @@ pub async fn list_users(
     }
 
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "users:list").await?;
-    let rows = sqlx::query_as::<
-        _,
-        (
-            String,
-            String,
-            String,
-            String,
-            String,
-            Option<String>,
-            bool,
-            i8,
-            bool,
-            Option<chrono::NaiveDateTime>,
-            bool,
-            Option<i64>,
-            Option<String>,
-            Option<i64>,
-            i32,
-            Option<String>,
-        ),
-    >(
+    #[derive(sqlx::FromRow)]
+    struct UserListRow {
+        guid: String,
+        name: String,
+        display_name: String,
+        avatar: String,
+        email: String,
+        note: Option<String>,
+        is_admin: bool,
+        status: i8,
+        tfa_enabled: bool,
+        tfa_enabled_at: Option<chrono::NaiveDateTime>,
+        email_verified: bool,
+        group_id: Option<i64>,
+        group_name: Option<String>,
+        role_id: Option<i64>,
+        token_version: i32,
+        ip_whitelist: Option<String>,
+        timezone: String,
+    }
+    let rows: Vec<UserListRow> = sqlx::query_as(
         "SELECT u.guid, u.name, u.display_name, u.avatar, u.email, u.note,
                 u.is_admin, u.status, u.tfa_enabled, u.tfa_enabled_at, u.email_verified, u.group_id,
-                g.name AS group_name, u.role_id, u.token_version, u.ip_whitelist
+                g.name AS group_name, u.role_id, u.token_version, u.ip_whitelist, u.timezone
          FROM users u
          LEFT JOIN user_groups g ON g.id = u.group_id
          ORDER BY u.id",
@@ -138,24 +138,25 @@ pub async fn list_users(
     let users: Vec<UserOut> = rows
         .into_iter()
         .map(
-            |(
-                guid,
-                name,
-                display_name,
-                avatar,
-                email,
-                note,
-                is_admin,
-                status,
-                tfa_enabled,
-                tfa_enabled_at,
-                email_verified,
-                group_id,
-                group_name,
-                role_id,
-                token_version,
-                ip_whitelist,
-            )| UserOut {
+            |UserListRow {
+                 guid,
+                 name,
+                 display_name,
+                 avatar,
+                 email,
+                 note,
+                 is_admin,
+                 status,
+                 tfa_enabled,
+                 tfa_enabled_at,
+                 email_verified,
+                 group_id,
+                 group_name,
+                 role_id,
+                 token_version,
+                 ip_whitelist,
+                 timezone,
+             }| UserOut {
                 guid,
                 name,
                 display_name,
@@ -174,6 +175,7 @@ pub async fn list_users(
                 role_id,
                 token_version,
                 ip_whitelist,
+                timezone,
             },
         )
         .collect();

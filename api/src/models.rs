@@ -20,6 +20,7 @@ pub struct User {
     pub group_id: Option<i64>,
     pub token_version: i32,
     pub ip_whitelist: Option<String>,
+    pub timezone: String,
 }
 
 /// 對外輸出的使用者（不含密碼、不含 2FA 機密）。
@@ -42,6 +43,8 @@ pub struct UserOut {
     pub role_id: Option<i64>,
     pub token_version: i32,
     pub ip_whitelist: Option<String>,
+    /// Web 主控台顯示日期時間的時區（IANA 名稱）；空字串 = 未設定，前端以瀏覽器預設時區顯示。
+    pub timezone: String,
 }
 
 impl From<User> for UserOut {
@@ -64,6 +67,7 @@ impl From<User> for UserOut {
             role_id: u.role_id,
             token_version: u.token_version,
             ip_whitelist: u.ip_whitelist,
+            timezone: u.timezone,
         }
     }
 }

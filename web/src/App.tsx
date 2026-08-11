@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Link, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import {
-  clearSession, getIsAdmin, getPerms, getSessionSnapshot, getUserName, subscribeSessionChanged,
+  api, clearSession, getIsAdmin, getPerms, getSessionSnapshot, getUserName, setTimezoneLocal, subscribeSessionChanged,
 } from './api';
 import { BrandingProvider, useBranding } from './context/BrandingContext';
 import BrandMark from './components/BrandMark';
@@ -56,6 +56,11 @@ function Layout() {
     setNavOpen(false);
     mainRef.current?.focus();
   }, [pathname]);
+
+  // 掛載時同步伺服器端的時區偏好（讓既有 session 也套用帳號設定；失敗靜默忽略）
+  useEffect(() => {
+    api.getMyTimezone().then((resp) => setTimezoneLocal(resp.timezone)).catch(() => {});
+  }, []);
 
   return (
     <div className="layout">

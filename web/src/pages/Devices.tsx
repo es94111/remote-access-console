@@ -5,6 +5,7 @@ import { Alert, AsyncSection, EmptyState } from '../components/Feedback';
 import { SelectField } from '../components/Form';
 import { Card, PageHeader, StatusBadge } from '../components/Page';
 import Modal from '../components/Modal';
+import { formatDateTime, useTimezone } from '../timezone';
 
 const KIND_LABEL: Record<string, string> = {
   conn: '連線', file: '檔案', alarm: '警報', console: '主控台',
@@ -20,6 +21,7 @@ export default function Devices() {
   const [history, setHistory] = useState<DeviceHistoryEntry[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState('');
+  const timezone = useTimezone();
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -146,7 +148,7 @@ export default function Devices() {
                       </SelectField>
                     </td>
                     <td className="table__time">
-                      {d.last_online ? new Date(d.last_online).toLocaleString('zh-TW') : '從未上線'}
+                      {d.last_online ? formatDateTime(d.last_online, timezone) : '從未上線'}
                     </td>
                     <td>
                       <StatusBadge tone={d.status === 0 ? 'danger' : 'success'}>
@@ -203,7 +205,7 @@ export default function Devices() {
                 <tbody>
                   {history.map((log) => (
                     <tr key={log.id}>
-                      <td className="table__time">{new Date(log.created_at).toLocaleString('zh-TW')}</td>
+                      <td className="table__time">{formatDateTime(log.created_at, timezone)}</td>
                       <td><StatusBadge tone={log.kind === 'alarm' ? 'danger' : log.kind === 'file' ? 'warning' : 'success'}>{KIND_LABEL[log.kind] ?? log.kind}</StatusBadge></td>
                       <td className="table__truncate" style={{ maxWidth: 140 }}>{log.action}</td>
                       <td className="table__truncate" style={{ maxWidth: 260 }}>{log.detail || '—'}</td>
