@@ -195,7 +195,9 @@ pub async fn export_csv(
         .await?
     };
 
-    let mut csv = String::from("id,created_at,user_id,user_name,device_id,device_name,kind,action,detail,note\n");
+    let mut csv = String::from(
+        "id,created_at,user_id,user_name,device_id,device_name,kind,action,detail,note\n",
+    );
     for l in logs {
         csv.push_str(&format!(
             "{},{},{},{},{},{},{},{},{},{}\n",
