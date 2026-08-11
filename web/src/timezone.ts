@@ -72,11 +72,19 @@ export const TIMEZONE_OPTIONS: TimezoneOption[] = supportedTimezones()
   });
 
 /**
+ * 伺服器以 UTC naive datetime 字串（"YYYY-MM-DD HH:MM:SS"，無時區標記）回傳日期欄位；
+ * 依 ES 規範此格式會被當成瀏覽器本機時區解讀，需補上 Z 以 UTC 解讀，換算到使用者設定的
+ * 時區才不會偏差。已含時區標記（Z 或 ±hh:mm）的字串原樣保留。
+ */
+const NAIVE_UTC_RE = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?$/;
+
+/**
  * 將 ISO 時間字串格式化成 zh-TW 樣式（與 toLocaleString('zh-TW') 一致，含秒）。
  * tz 為空或無效時回退瀏覽器本機時區。
  */
 export function formatDateTime(iso: string, tz?: string): string {
-  const date = new Date(iso);
+  const normalized = NAIVE_UTC_RE.test(iso) ? `${iso.replace(' ', 'T')}Z` : iso;
+  const date = new Date(normalized);
   if (Number.isNaN(date.getTime())) return iso;
   const options: Intl.DateTimeFormatOptions = {
     year: 'numeric', month: 'numeric', day: 'numeric',

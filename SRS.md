@@ -4,6 +4,7 @@
 
 | 版本 | 日期 | 簡短說明 |
 |---|---|---|
+| 0.15.1 | 2026-08-11 | 修正主控台日期時間未依使用者設定的時區顯示的問題：伺服器回傳的日期欄位為無時區標記的 UTC 字串（`NaiveDateTime::to_string()` 的 `YYYY-MM-DD HH:MM:SS` 或 `DATE_FORMAT` 的 `YYYY-MM-DDTHH:MM:SS`），瀏覽器依 ES 規範會誤判為本機時區，導致換算到所選時區時偏差；`formatDateTime` 現在先補上 `Z` 以 UTC 解讀再換算。「使用者邀請」頁的到期時間原本直接顯示原始字串，改為與其他頁面一致依所選時區顯示 |
 | 0.15.0 | 2026-08-11 | 補齊 Server Pro 差距：`/api/devices/cli` 與 `/api/devices/deploy` 支援 API Token（Bearer）認證與全 `--assign` 參數（user_name/strategy_name/address_book_*/device_group_name/note/device_username/device_name），deploy 回覆碼 OK/NOT_ENABLED/INVALID_INPUT/ID_TAKEN，新增 `require_deploy` 開關與 `devices.device_username` 欄位；管理角色三型態（global/individual/group_scoped，`admin_roles.role_type`/`scope` 欄位 + `user_admin_roles` 多對多表），`load_perms`/`load_scope` 依範圍過濾 list_users/list_devices/list_audits；設備搜尋 `?q=`（% 萬用字元）、批次指派設備端點、主控台 Email 登入驗證 2FA（`users.email_2fa_enabled`）、內建「Not Logged」控制角色；`web/nginx.conf` 加 `/ws/id`→21118、`/ws/relay`→21119 反代與 `/web/` 路由，GKE `rustdesk-core-ws` ClusterIP Service + Caddy `/ws/*` 反代，`scripts/fetch-web-client.sh` 建置 Web 用戶端 |
 | 0.14.2 | 2026-08-10 | GKE 部署新增 `geoip-data` PVC（API 專用，`/data/geoip`），Deployment 改 `Recreate` 策略避免與 RWO 磁碟競爭掛載；Zeabur template 新增 GeoIP 資料卷；兩者及 Docker Compose 文件均更新，重申「資料不存在或超過一週才會下載」的既有行為，更新服務不再重複下載 GeoIP 庫；API/Web image digest 同步更新至 v0.14.1 |
 | 0.14.1 | 2026-08-10 | 修正 `SettingsCategoryGroup` 切換分類時未實際隱藏的問題：`.stack { display: flex }` 的 specificity 與 `[hidden]` 的 UA 樣式相同，導致非目前分類的表單仍以 flex 顯示並與目前分類重疊；新增 `.settings-category-group[hidden] { display: none }` 提高 specificity 修正 |
