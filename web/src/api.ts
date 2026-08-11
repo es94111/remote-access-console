@@ -191,6 +191,8 @@ export interface AuditLog {
   action: string;
   detail: string | null;
   note: string | null;
+  user_name: string | null;
+  device_name: string | null;
 }
 
 /** 登入回應：成功為 type:"access_token"，2FA 續接為 type:"tfa_required"（無 token）。 */

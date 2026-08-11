@@ -131,8 +131,8 @@ export default function Audits() {
                   return (
                   <tr key={log.id}>
                     <td className="table__time">{formatDateTime(log.created_at, timezone)}</td>
-                    <td className="table__num">{log.user_id ?? '—'}</td>
-                    <td className="table__id">{log.device_id ?? '—'}</td>
+                    <td>{log.user_name ?? '—'}</td>
+                    <td>{log.device_name ?? '—'}</td>
                     <td>{text.action}</td>
                     <td className="table__truncate text-muted" title={text.detail}>{text.detail}</td>
                     {kind === 'conn' && (

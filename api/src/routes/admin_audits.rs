@@ -34,6 +34,8 @@ pub struct AuditLogOut {
     pub action: String,
     pub detail: Option<String>,
     pub note: Option<String>,
+    pub user_name: Option<String>,
+    pub device_name: Option<String>,
 }
 
 /// 若 `only_admin_can_view_logs` 開關啟用，非管理員即使有 logs:view 權限也不能查。
@@ -67,9 +69,14 @@ async fn list_audits(
     let scope = super::load_scope(&state.pool, user_id, is_admin).await;
     let logs: Vec<AuditLogOut> = if is_admin || scope.has_global {
         sqlx::query_as(
-            "SELECT id, DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%s') AS created_at,
-                    user_id, device_id, kind, action, detail, note
-             FROM audit_logs WHERE kind = ? ORDER BY id DESC LIMIT ? OFFSET ?",
+            "SELECT a.id, DATE_FORMAT(a.created_at, '%Y-%m-%dT%H:%i:%s') AS created_at,
+                    a.user_id, a.device_id, a.kind, a.action, a.detail, a.note,
+                    COALESCE(NULLIF(u.display_name, ''), u.name) AS user_name,
+                    NULLIF(d.name, '') AS device_name
+             FROM audit_logs a
+             LEFT JOIN users u ON u.id = a.user_id
+             LEFT JOIN devices d ON d.id = a.device_id
+             WHERE a.kind = ? ORDER BY a.id DESC LIMIT ? OFFSET ?",
         )
         .bind(kind)
         .bind(limit)
@@ -78,15 +85,19 @@ async fn list_audits(
         .await?
     } else {
         sqlx::query_as(
-            "SELECT id, DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%s') AS created_at,
-                    user_id, device_id, kind, action, detail, note
-             FROM audit_logs
-             WHERE kind = ?
+            "SELECT a.id, DATE_FORMAT(a.created_at, '%Y-%m-%dT%H:%i:%s') AS created_at,
+                    a.user_id, a.device_id, a.kind, a.action, a.detail, a.note,
+                    COALESCE(NULLIF(u.display_name, ''), u.name) AS user_name,
+                    NULLIF(d.name, '') AS device_name
+             FROM audit_logs a
+             LEFT JOIN users u ON u.id = a.user_id
+             LEFT JOIN devices d ON d.id = a.device_id
+             WHERE a.kind = ?
                AND (
-                    user_id = ?
-                    OR device_id IN (SELECT id FROM devices WHERE owner_user_id = ?)
+                    a.user_id = ?
+                    OR a.device_id IN (SELECT id FROM devices WHERE owner_user_id = ?)
                )
-             ORDER BY id DESC LIMIT ? OFFSET ?",
+             ORDER BY a.id DESC LIMIT ? OFFSET ?",
         )
         .bind(kind)
         .bind(user_id)
@@ -145,9 +156,14 @@ pub async fn export_csv(
     // 個人日誌範圍：與 list_audits 相同，非管理員只匯出與自己相關的日誌。
     let logs: Vec<AuditLogOut> = if user.0.is_admin {
         sqlx::query_as(
-            "SELECT id, DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%s') AS created_at,
-                    user_id, device_id, kind, action, detail, note
-             FROM audit_logs WHERE kind = ? ORDER BY id DESC LIMIT ? OFFSET ?",
+            "SELECT a.id, DATE_FORMAT(a.created_at, '%Y-%m-%dT%H:%i:%s') AS created_at,
+                    a.user_id, a.device_id, a.kind, a.action, a.detail, a.note,
+                    COALESCE(NULLIF(u.display_name, ''), u.name) AS user_name,
+                    NULLIF(d.name, '') AS device_name
+             FROM audit_logs a
+             LEFT JOIN users u ON u.id = a.user_id
+             LEFT JOIN devices d ON d.id = a.device_id
+             WHERE a.kind = ? ORDER BY a.id DESC LIMIT ? OFFSET ?",
         )
         .bind(&kind)
         .bind(limit)
@@ -156,15 +172,19 @@ pub async fn export_csv(
         .await?
     } else {
         sqlx::query_as(
-            "SELECT id, DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%s') AS created_at,
-                    user_id, device_id, kind, action, detail, note
-             FROM audit_logs
-             WHERE kind = ?
+            "SELECT a.id, DATE_FORMAT(a.created_at, '%Y-%m-%dT%H:%i:%s') AS created_at,
+                    a.user_id, a.device_id, a.kind, a.action, a.detail, a.note,
+                    COALESCE(NULLIF(u.display_name, ''), u.name) AS user_name,
+                    NULLIF(d.name, '') AS device_name
+             FROM audit_logs a
+             LEFT JOIN users u ON u.id = a.user_id
+             LEFT JOIN devices d ON d.id = a.device_id
+             WHERE a.kind = ?
                AND (
-                    user_id = ?
-                    OR device_id IN (SELECT id FROM devices WHERE owner_user_id = ?)
+                    a.user_id = ?
+                    OR a.device_id IN (SELECT id FROM devices WHERE owner_user_id = ?)
                )
-             ORDER BY id DESC LIMIT ? OFFSET ?",
+             ORDER BY a.id DESC LIMIT ? OFFSET ?",
         )
         .bind(&kind)
         .bind(user.0.sub)
@@ -175,14 +195,16 @@ pub async fn export_csv(
         .await?
     };
 
-    let mut csv = String::from("id,created_at,user_id,device_id,kind,action,detail,note\n");
+    let mut csv = String::from("id,created_at,user_id,user_name,device_id,device_name,kind,action,detail,note\n");
     for l in logs {
         csv.push_str(&format!(
-            "{},{},{},{},{},{},{},{}\n",
+            "{},{},{},{},{},{},{},{},{},{}\n",
             l.id,
             csv_escape(&l.created_at),
             l.user_id.map(|v| v.to_string()).unwrap_or_default(),
+            csv_escape(&l.user_name.unwrap_or_default()),
             l.device_id.map(|v| v.to_string()).unwrap_or_default(),
+            csv_escape(&l.device_name.unwrap_or_default()),
             csv_escape(&l.kind),
             csv_escape(&l.action),
             csv_escape(&l.detail.unwrap_or_default()),
