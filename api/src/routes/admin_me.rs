@@ -43,7 +43,14 @@ pub async fn set_my_timezone(
         &state.pool,
         user.0.sub,
         "user_update_timezone",
-        &format!("更新時區偏好為「{}」", if tz.is_empty() { "瀏覽器預設" } else { &tz }),
+        &format!(
+            "更新時區偏好為「{}」",
+            if tz.is_empty() {
+                "瀏覽器預設"
+            } else {
+                &tz
+            }
+        ),
     )
     .await;
     Ok(Json(json!({ "timezone": tz })))
