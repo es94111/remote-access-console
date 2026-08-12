@@ -108,10 +108,18 @@ pub async fn admin_login(
     }
 
     // 若帶了 tfaCode，驗證 TOTP 或備用碼。
+    // 安全：驗證失敗需計入失敗登入並檢查鎖定。否則擁有密碼的攻擊者可對 6 位
+    // TOTP 無限制暴力破解（與 client::tfa_continuation_login 行為一致）。
     if user.tfa_enabled {
         let otp_ok = crate::tfa::verify_otp(&user.tfa_secret, tfa_code);
         let backup_ok = client::verify_backup_code(&state, user.id, tfa_code).await;
         if !otp_ok && !backup_ok {
+            client::detect_brute_force(&state, &user.name).await;
+            if client::check_login_locked(&state, &user.name).await {
+                return Err(ApiError::forbidden(
+                    "Too many failed attempts, please try later",
+                ));
+            }
             return Err(ApiError::bad_request("驗證碼錯誤"));
         }
     }
@@ -139,6 +147,13 @@ pub async fn admin_login(
         }
         let ok = client::verify_login_code(&state, &user.email, code).await?;
         if !ok {
+            // 安全：Email 驗證碼同為 6 位數字，失敗也需計入鎖定，避免暴力破解。
+            client::detect_brute_force(&state, &user.name).await;
+            if client::check_login_locked(&state, &user.name).await {
+                return Err(ApiError::forbidden(
+                    "Too many failed attempts, please try later",
+                ));
+            }
             return Err(ApiError::bad_request("驗證碼錯誤或已過期"));
         }
     }

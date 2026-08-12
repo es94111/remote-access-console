@@ -72,6 +72,9 @@ pub async fn create_invite(
     let days = body.days.unwrap_or(7).clamp(1, 90);
     let expires_at = chrono::Utc::now().naive_utc() + Duration::days(days);
 
+    // 安全：只有真正的管理員才能建立管理員邀請。否則具 users:invite 權限的
+    // 委派使用者可建立 is_admin=true 的邀請，受邀者註冊後即成為管理員（提權）。
+    let is_admin = user.0.is_admin && body.is_admin;
     sqlx::query(
         "INSERT INTO invites (token, name, email, role_id, group_id, is_admin, expires_at, used)
          VALUES (?, ?, ?, ?, ?, ?, ?, FALSE)",
@@ -81,7 +84,7 @@ pub async fn create_invite(
     .bind(&body.email)
     .bind(role_id)
     .bind(group_id)
-    .bind(body.is_admin)
+    .bind(is_admin)
     .bind(expires_at)
     .execute(&state.pool)
     .await?;

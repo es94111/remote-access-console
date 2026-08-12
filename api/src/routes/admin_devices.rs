@@ -313,6 +313,51 @@ pub async fn device_history(
     let Some(device_id) = device_id else {
         return Ok(Json(json!({ "logs": [] })));
     };
+
+    // 安全：非管理員只能看自己範圍內的設備歷史（與 list_devices 相同的範圍條件）。
+    // 否則具 devices:list 權限的委派使用者可越權讀取任意設備的審計日誌（IDOR）。
+    let scope = super::load_scope(&state.pool, user.0.sub, user.0.is_admin).await;
+    if !scope.has_global {
+        let mut conds: Vec<String> = Vec::new();
+        let mut binds: Vec<i64> = Vec::new();
+        if scope.has_individual {
+            conds.push("owner_user_id = ?".to_string());
+            binds.push(user.0.sub);
+        }
+        if !scope.device_group_ids.is_empty() {
+            conds.push(format!(
+                "device_group_id IN ({})",
+                vec!["?"; scope.device_group_ids.len()].join(",")
+            ));
+            binds.extend(scope.device_group_ids.iter().copied());
+        }
+        if !scope.user_group_ids.is_empty() {
+            conds.push(format!(
+                "owner_user_id IN (SELECT id FROM users WHERE group_id IN ({}))",
+                vec!["?"; scope.user_group_ids.len()].join(",")
+            ));
+            binds.extend(scope.user_group_ids.iter().copied());
+        }
+        if scope.include_unassigned {
+            conds.push("owner_user_id IS NULL".to_string());
+        }
+        if conds.is_empty() {
+            // 只有 individual（或無範圍）：只看自己的設備
+            conds.push("owner_user_id = ?".to_string());
+            binds.push(user.0.sub);
+        }
+        let sql = format!(
+            "SELECT id FROM devices WHERE guid = ? AND ({})",
+            conds.join(" OR ")
+        );
+        let mut q = sqlx::query_as::<_, (i64,)>(&sql).bind(&guid);
+        for b in &binds {
+            q = q.bind(*b);
+        }
+        if q.fetch_optional(&state.pool).await?.is_none() {
+            return Err(ApiError::forbidden("Insufficient permission"));
+        }
+    }
     let limit = query.limit.unwrap_or(100).clamp(1, HISTORY_MAX_LIMIT);
     let offset = query.offset.unwrap_or(0).max(0);
     let rows: Vec<(

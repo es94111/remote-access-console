@@ -445,6 +445,17 @@ pub(crate) async fn verify_login_code(
     Ok(false)
 }
 
+/// 每個 email 的寄信頻率限制（60 秒內只寄一次）。
+/// 避免攻擊者反覆呼叫造成 email 轟炸，或持續作廢受害者尚未使用的驗證碼（登入 DoS）。
+fn email_code_send_limits() -> &'static std::sync::Mutex<std::collections::HashMap<String, i64>> {
+    static M: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, i64>>> =
+        std::sync::OnceLock::new();
+    M.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+const EMAIL_CODE_SEND_MIN_INTERVAL_SECS: i64 = 60;
+const EMAIL_CODE_SEND_TRACK_SECS: i64 = 600;
+
 /// 寄送 Email 驗證碼到指定信箱。body: {username: <email>}。
 /// 驗證碼存 `email_codes` 表，5 分鐘內有效，單次使用。
 pub async fn send_email_code(
@@ -462,8 +473,23 @@ pub async fn send_email_code(
         .fetch_optional(&state.pool)
         .await?;
     if exists.is_none() {
-        // 不洩漏 email 是否存在，但仍回成功（避免被枚舉）
-        return Ok(Json(json!({ "sent": false, "reason": "no_user" })));
+        // 安全：統一回應成功（不寄信），避免帳號枚舉——否則 `reason:"no_user"`
+        // 會洩漏該 email 是否已註冊，攻擊者可掃描有效帳號。
+        return Ok(Json(json!({ "sent": true })));
+    }
+
+    // 寄信頻率限制：60 秒內同一 email 只允許寄一次。
+    {
+        let now = chrono::Utc::now().timestamp();
+        let mut map = email_code_send_limits().lock().unwrap();
+        if let Some(&last) = map.get(&email) {
+            if now - last < EMAIL_CODE_SEND_MIN_INTERVAL_SECS {
+                return Err(ApiError::bad_request("寄信過於頻繁，請稍後再試"));
+            }
+        }
+        map.insert(email.clone(), now);
+        // 清理過期（避免無限增長）
+        map.retain(|_, t| now - *t < EMAIL_CODE_SEND_TRACK_SECS);
     }
 
     send_login_code(&state, &email).await?;

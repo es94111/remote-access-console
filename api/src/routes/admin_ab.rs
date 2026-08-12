@@ -95,11 +95,47 @@ pub async fn shared_profiles_client(
 }
 
 /// 管理後台總覽：所有使用者的通訊錄清單。
+/// 安全：非管理員只能看到自己擁有或共享給自己的通訊錄，
+/// 避免具 ab:list 權限的委派使用者枚舉全系統的通訊錄。
 pub async fn all_profiles(
     State(state): State<AppState>,
     user: ConsoleUser,
 ) -> Result<Json<Vec<AbProfileOut>>, ApiError> {
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "ab:list").await?;
+
+    if !user.0.is_admin {
+        let mut rows: Vec<(String, String, Option<i64>, bool)> = Vec::new();
+        // 自己擁有的通訊錄
+        rows.extend(
+            sqlx::query_as::<_, (String, String, Option<i64>, bool)>(
+                "SELECT guid, name, owner_user_id, is_shared
+                 FROM address_books WHERE owner_user_id = ? ORDER BY id",
+            )
+            .bind(user.0.sub)
+            .fetch_all(&state.pool)
+            .await?,
+        );
+        // 共享給自己的通訊錄（accessible_shared_profiles 已排除自己擁有的）
+        for v in accessible_shared_profiles(&state, user.0.sub).await? {
+            rows.push((
+                v["guid"].as_str().unwrap_or_default().to_owned(),
+                v["name"].as_str().unwrap_or_default().to_owned(),
+                v["owner_user_id"].as_i64(),
+                true,
+            ));
+        }
+        return Ok(Json(
+            rows.into_iter()
+                .map(|(guid, name, owner_user_id, is_shared)| AbProfileOut {
+                    guid,
+                    name,
+                    owner_user_id,
+                    is_shared,
+                })
+                .collect(),
+        ));
+    }
+
     let rows = sqlx::query_as::<_, (String, String, Option<i64>, bool)>(
         "SELECT guid, name, owner_user_id, is_shared FROM address_books ORDER BY id",
     )
@@ -262,6 +298,14 @@ pub async fn set_ab_password(
     Json(body): Json<SetAbPasswordReq>,
 ) -> Result<Json<Value>, ApiError> {
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "ab:share").await?;
+    // 安全：非管理員只能管理自己擁有（或有 control 權限）的通訊錄，
+    // 避免具 ab:share 權限的委派使用者改動他人的通訊錄密碼/共享設定。
+    if !user.0.is_admin {
+        let level = ab_access_level(&state, user.0.sub, false, &guid).await?;
+        if level < 3 {
+            return Err(ApiError::forbidden("Insufficient permission"));
+        }
+    }
     let res = sqlx::query("UPDATE address_books SET password = ? WHERE guid = ?")
         .bind(&body.password)
         .bind(&guid)
@@ -321,6 +365,14 @@ pub async fn share(
     Json(body): Json<ShareReq>,
 ) -> Result<Json<Value>, ApiError> {
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "ab:share").await?;
+    // 安全：非管理員只能管理自己擁有（或有 control 權限）的通訊錄，
+    // 避免具 ab:share 權限的委派使用者共享/取消共享他人的通訊錄。
+    if !user.0.is_admin {
+        let level = ab_access_level(&state, user.0.sub, false, &guid).await?;
+        if level < 3 {
+            return Err(ApiError::forbidden("Insufficient permission"));
+        }
+    }
     let share_type = default_share_type(body.share_type)?;
     let perm = if body.perm.is_empty() {
         "read".to_owned()
@@ -388,6 +440,14 @@ pub async fn unshare(
     Json(body): Json<ShareReq>,
 ) -> Result<Json<Value>, ApiError> {
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "ab:share").await?;
+    // 安全：非管理員只能管理自己擁有（或有 control 權限）的通訊錄，
+    // 避免具 ab:share 權限的委派使用者共享/取消共享他人的通訊錄。
+    if !user.0.is_admin {
+        let level = ab_access_level(&state, user.0.sub, false, &guid).await?;
+        if level < 3 {
+            return Err(ApiError::forbidden("Insufficient permission"));
+        }
+    }
     let share_type = default_share_type(body.share_type)?;
     let (ab_id,): (i64,) = sqlx::query_as("SELECT id FROM address_books WHERE guid = ?")
         .bind(&guid)
