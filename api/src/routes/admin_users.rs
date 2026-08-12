@@ -240,6 +240,9 @@ pub async fn create_user(
         return Err(ApiError::bad_request("使用者名稱已存在"));
     }
 
+    // 安全：只有真正的管理員才能建立管理員帳號。否則具 users:create 權限的
+    // 委派使用者可建立 is_admin=true 的使用者，直接提權為管理員。
+    let is_admin = user.0.is_admin && body.is_admin;
     sqlx::query(
         "INSERT INTO users (guid, name, password_hash, email, display_name, is_admin, status)
          VALUES (?, ?, ?, ?, ?, ?, 1)",
@@ -249,7 +252,7 @@ pub async fn create_user(
     .bind(&hash)
     .bind(&body.email)
     .bind(&body.display_name)
-    .bind(body.is_admin)
+    .bind(is_admin)
     .execute(&state.pool)
     .await?;
 
