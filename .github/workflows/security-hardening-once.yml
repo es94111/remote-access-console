@@ -27,31 +27,87 @@ jobs:
           --health-retries=20
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
 
-      - name: Apply security hardening
+      - name: Apply validated security hardening
         run: |
-          cat > /tmp/security_patch.b64 <<'PAYLOAD'
-          H4sICCjBgWoAA3NlY3VyaXR5X2hhcmRlbmluZ19wYXRjaC5weQDsPP1zFEd2v+uvaMaFNBtWK2EnqdQY4dKBsHEEcpAc1xVQU6OdXmlOszPLzKyEIlQFvvPZxGCoxMbGKMZ2TA5jY85nX47YnO+PMbuSfvK/kPe6e3p6vpZdReCzK1sU2unpj/dev+9+vY3Ab5KWFS26zjxxmi0/iMhL8Dg0NGTTBnF9y9bxdcUYIvAJaNQOPNaDN9cCatlmRM9GekWMCa1lyl5WCbaLkcqQlcCJKB/DOohxAW25Vp2avlen7EWV+K5dJR5dqRLXmqeumMpp4Avi+RFxPLYGb2cAWk5IyexqGNHm1Fkn0hta0wlDx1tALOuLJLKCBRoZZI3NuK5VVLxwrpqAQ08W3x+D6HghDSLTakQ0MBtOEML3FQtW4eg2PNOzmrQq+jm+JyDGecmEQk3WGgIs2MxWdTybngVoW+15YoWrXh1mI2tixnVdwNnyw/QArcYAeO5Zrcrnq5B9xKWe8qISE01CVQujwGnpFZWEJ9log8O0jzwzPj5+OiGrQIB1NACI09BFO+Vp8EfOCt/Ze3htnOYIZjgBqPgUCfx2RMOxpm/XgtAgthNa8y61SRumCWG2Zct1bCuixGpHizBnuGgF8Dqs+y1KFtpWYIdDOCeAo1ktZywM6mOpObWhPLmRXybIiEsj
-          skwDg8y0EOIDuvPM09XKQXgVnnHPGsaZNg1WTSvUtdmp6alDcyTyl6hnwpAQETxyYuaYgPOVF6ZOTBEHZ31Oq4wMAZ+ULkCcf+h7DbaLUTvstRZsJeOAut/2ImTTCtkzQZ4REpoXAHq2ResR0PAZTlO24GiMFMLj0BC4F6azyVpmapQQZfdz0sFoazaZbMGOzPpNquv2POJTrVSQ7fgDmZggdddymmGNPR0ka+sakq1krKBDjymGh2NaAfbj8Yw54vD5ByQRh8kKmmV0EbP2oA7vwWgkOg8NMSaGp2AJsSHa2NgY6d75uHvz1vZ/fLD5xUebV3/b+fePuu/d61z9r+7Gxe6l1ztfvN/9/F+3r1/94cEN2eHh/fOd797cPv/+9oW3vj//6uZvPuJ9Ojc+IFNBoDf8YN6xbepV4K02xIUG1gtGRkaGcM3Nj7/ZunN588YX3dvXH/75L5tv3946/9rDP1/uXnsAjZ2Llzu/e7v79Xdbv/u3rYt/6Fy5x1fefP83XAxhVjZNCujf39++8OHD+5eT7hs3u3f/EwZtfvXt5h+/lD0797/aun4T50jpuoCeaTsBNZHnTccz2Uq60Hq+a5DhY6uzZ9yX4HuVtVr1yIeetkGcv/9b3uSEpmU3Hc8g87IbV/jmQht7DoPmqw5VyOhBcoKGbTc6gGPJZMsBuvkBsBAbg2IcGwop
-          ydhRPMD3g1W2Bgq21JIlAu6ApCyAimqZ+C2GMS/hCCKXcTkjfmrzoOp1BY3M6wYF5jJ9Bpnl6kisTA9hCSRqXNDEjAhTPLkEMn4nYAUpnBBthLogPGuJweWWE9kupqJhgF0xmdjoWsJewBp33+ts3NYqFQ7K+rPSMsU0yc07s5TAGQ+LR2WAfBRQUip07agXthsNp+5QLyItGjAXwfcSyCSpuNnhtkSwJBK4KrkP9IMFFKlwIkuMWNfaohWaC64/b7kDYMaWpW7DtFzXXwGdlDCYHICqMIYAFaGerAfM4iw7dhvWPHdOwMFkKt7dsAYUo81WtKrH+OKS/LVcM8sTEgYcHQIDmRZs77n4dclKdd+LLPAQ9OG4LV4SaaQiCbCmIUgIlqIUJ1SWC3ew04Li60M5jbh1+27n1euDqcNCVWbTZQcc2h9ZmUWrwMGHGSizCMYcl+MJUqDSyh4UPsnoxdzEBZ6O3KZYI9o1FBy75q94wC5c47MGQbFEEbVrOQbkipP3DInSPj11ZI68OHP0uNCqbTIDX2tMqWbWSgZx1WvXpPLlhObsUaJ6y1Xuo1VtFuUswvx9Ii07VryCi3dX6/6IKhEHgpvmgixHZgxDkdqTs4JK2cM7ZKisasCC3qXaUu3Luzpe3W3b4LR4FuiVBY/aydbDTirqNLXvqL4ZZ8Qkq/RU4nvyuCsCmUIu
-          bzMyuKfVd6K4cyRKVHeitAVakjz51dLsW7ZYqZVIL5VQtYyQuIDne1RnBOy9J5g2ULYE6FpIOWgvQhGaC8B5ckYKXXfAQOvDZ9byqZGiGEUNRqoissZ4O9W8vzKUj+KfIkxvsGVDFsVTD9Cp01hVcfGE4HLRWVgcDZxwialk0mxDwAaYlUbw6Xm1IZg1zqogQicZMppNgTs41loVHnkKQT5TL/XIN81MeE6oeI2BbLr+AqyNHV0njHi3wHdpqIwVxsaMfDErnyDE3W6ZK4tORHEwjsA22rQc13y6YUFHkUQpzRxJ7mAUlk9xKkk2jOB/YRu4wzCKt30Yo2Fa47oYX9XGa2F7Xn6P1X2VDDNTFtuqkdji5aidIh3SJEZQIdKu4TcyIoR0TwbeAfz6SdY/kaBYQOyMZ/946DiSUDKfgRItqSSnFE0+DiaQki2pzFMcOoMJXL7JVmsWv1aJ4gOKPIiBiSbFG9QrxZFtQMO0j6ZrL790eHJuSvhNs1NzcWYFHKLy4JR7RyJPk2lNx6k1epbWQcBV2ipvswR8EoQAn79zYQNCU56O6F5/tXP1Uvfure0LH3Q+/iCdlPvhwSUIY7vvftzduEhefGWObH72ZufyV51Pvuy+8wZ6/+WUTVxflcSJ+5mmdTWTcJzIPO8jR4/oz0HzOGjmKhlX4vzMLuW9WHWfyloUF7d0x3K7
-          FetfwH4ZoA2RQrB+vyzPtAEoHnsBdc7wvG+vSmcEwAkV8e/NvHFEgCTNeFsFXKwy2wAgZDRHNsLrX3fYC5VUsPDY8BNKXA5ngLL9KTfsoi837ej7CovebIcRcy6a1PIIOEFy1n3StvOuvQ18Mn9Rsr5/vkGCwbpkZZHCZtRdCygiI9PZKHC8BQxHj4OH+Gx2wzHo//QbDOLRnViwInnIgDHTd+9unz/fuXSt+8bV789f2tx4s/Pa7e1f3/7+/OUfHtzo3PgA3165A+1br9/p/OlLmIbHW7E2QDuWC3hiF9UEhzcVWKgMpnRotcNFXcuErmx7a+CJhAw/mcPBDwqxGPar0Pf26AkL5lNbAxNO49tG0NXhbDHKCQbhnjtv1ZeKuSrnVQj3jc+mOnBJi3DhkoaUIybcuMfpWu1csMucq1i2oobF5CrlKu8TypMdbIaUOS8hOtBPH5lk9oGS+qLlLdBHeM588rzfrHFdj5RcoMBMMGFCZmUL1A4mbilEQHXf3k0/r4DYu+zH7kyjMLh6+kRAXJNTDIVw7sTLU1W1zbRwjeMzr4A8Z47sUopnUPeg/2Uf7T7szzoMaXchEXU+OYEYRpr1mC37tu2DUvTI5PSswC2k9YDlKE+NnBopQvfl6em8ydtFMhfBMlIGScLd7DPwJmS9trxrVboP5TachWdM0+A3MHINx3OYgZaW
-          2gmJRVqBs+yAAaRkHhOHVrD6LImCNuXTgA5yV3vrnHihAq0DhENFEoeOQvHHj+2WLd/+1MJINdiLKQ6hSgSGkxOdK88xepaV1MQZLgIUgSUix3KB9p6tUD/ZoHDADVDWLdgDDoHshITndT5J08+B+EAZJmec+sxjAv72XUuUpjBW9IMR2IJ2EGCizWrbTmx/QZQBYhI5zUd4ruoyRb5rQU1POmXHkkx8CizqoZ6d6X3KO+XhiVTn228gzOTKA7xK8Dm7773Vvfb6w/vnu59/hAf7ccXPEJuz4YkT/tLlGMlY0Myj6IrBnw7EsfRBTlXcO4McAkYEyXwZHtKHTC+CZ3ngn2kdhjlzOPNMOzp4sDjVYDIbwa08bmnCSqqVl42Ktc+2Sauf6HLYi1GOmtG0PGuBpqPe7FFM4K8AZ2QBBwCBX8vZtewoi0EgjrNQf1cJL/1C82IemTlxbHJO5+oPDUWVjOz95eje5uhee27vC8Zex9gbjlTI5CxR+qStiPio87kWT1D2nlHtlZ6SHZwB1QRDkJkTh6dOkF/8Er2Aw1Ozh7QEBCU7ww+7wMXvmb0pTnn/nKnHbXcMwfwqC8P7IylLtiix2c6IzVl7ZklHidSRvSuVIVSOaknSSV7ShwV7sZoQdXqgeozTQ4/WWMJqM6zLVdZTJ20KtozqhyngBfbN+RdaOX3Kw6kgUm3X
-          IxKL3T8hOyTaS8xfrL9Si/8fFBg2sxJUFjIY7Hsc6BapN8tt05+CTmPZon4VmK4dBpED97eYlXvWHw0XVB71zOrm2LWHbugTMDJ5/HBG4PqGtVTkdoCJPE8M0PEFuQOfqcHqByH0m8BixP6P6RmipOCYnv0vAmXXX8CUELLzDrhNkwQ1uTgpSmkYPK+mFe3Rtc4bd7avf0ImXzpKmJSSNaTiulbJM2Ba8fBM09p6pbf2ScR8QP3Drcf8aqKBeEuxwsj07ldlLFIL9Bf4B9bZdtMwFqOoZRgvsMZjVov3YXpLPwNTsG8HUvpsUC0i9wSQEIsnWn6BRrp2dlQqA/XQBaIGM1oE1M4tnyPLIhGoV2r+kl5RurW9lcBqmX6ga+po0HhNXX1O8ohKiQ/jFSZzvBAWYlensWpKmNM5mmHZLnIxCvuzKgesb5g4iHWQsh0zi9hWKB5tD4tw/QBMiI2n46wknAhKCH4EIZTwCt8+U6vJqqZKaq8T2RBOSLvGq42S5FK7xnNmiRrIKifFPyipOopqibbKBv1RrbzgSNC/uNqo9ERG0oMXHckaowQnWVM9EdOsr6qi3vuRLSuKj7P60IN9TVxueHOZwgy6GujN0Fh26IpWyREJ42phLCdiPZuOpw0DyznEU3oxLRlt1i3PxDWwkiDUsr5akeCG50hYa1lBSA3jALLpwV7yy4up
-          khqWBO7hYbJnBxF258qd7sbFpB77yr2H395C83PlWvfdW1t3Lim0TxG/KJmnyANm0VT3uSQbmnGD08zO2vs4LVak33WaDq51psa+KZT7u/FKre5azZa+v0r2j4+Pq2VMjUZI+TD+VRkHw5rWWV3tvuQwr/dMDb8kXU0UH/3cOaKBefaKjmXUijlpzWXhXG8OTlXQMVSRn1kIW8cMvWHw3ETMuCyjAU+T+HfaX0jiW8klsnKtsA6vn3DNYppSDays2m6EalZN4m/Fp6/8AUmOf616xG7I4OvIcrDisAaeFC2e79DM5DQEYFM6ZmiPHtHbNdsJW661Ku5ojYxUUMnjA4OPrZ7OZ6kfMYtdk6NxkIAT24qCRdwHphaIlX7dq1RVEqJsiCx9xUF2PEiSLD2Myx4nYjpCxY1kMSqZPnrs6By+OnIEZfi5HkHrMM6TbWRyl23kUvUE8wj/z5g/acbMIoexni6XFKyrTkdgRV1esUlXhfPJc+fmlXRQ9zhkQazWZ/PuS05hbMY9Ic1gBoTwSG2oPFSL46vC06W6i2WqLMs+d2SSsHOC0QYrZMYzatel3gIeaEMgyYOXMVE20LMuRM5alFSX0ypX59JZbn/B8fRTnqZ0xWNrESBiOv1EO4wO03CJbL59u/vGf29+dg9LP+Zm5l4im99c6r51C0Lw7savt1+/vH3+Qufebzc/
-          foBX7t6+vXnzbvedNx4++Ka7cblz/TYMTNBkV0e27l7svvdW5+olvJbHisk6F2/gvz/9gV/R2/z8c3x148PNrz/84cGl7Qt/6bx2mckXO6XZJ6C48TVA0b1yA+unsIwE8MLTRoabKZcMdRZmDo8gJzh18LZtw0A6GMYxoOTZA6yh7kNvppXAHXjBChchiBXprireMDkYh6JilkMvTE5PTx1/fmrWUGec8ep02q8vHUgU8Q6X41LEIrH89Ibh0ZU4AE1AwTAYfSw8FkMfK7s2H1YKgJiV8foQZk8iZFhzeub5o8dNuYo5Nzdtzk4dmmU3bwC+/U+Pg3MpiJ+w0xJd1bEwzCDD07gjJyAQoWHENoNjKijKqsfizRXxNvqFVlh3HBPLxoO6BU4jA6uBh7Bhm5oFO128XJJB8Hy8clxfDHzPN4yXozrmlVZwMacJXdHtVXxQrPZJmAhlvpC3ai7sB/zhHm48QdKjFqCFgxjGrMaG8xyDZJT8jXgmByZ6Ejo/Jz941IsJDsYQ5odBnFzot/ZNLNgbDK9+jkRLJ4uGS2inGInUVYydQiE2AaWp3RyYa4upl4DIyZiNgdWWgDZ9MEml6D6rXpUoVaB9XpDImp0qyViXfSTfZf8g9Ytx4l6tPYGgnqkQaDsEixRXCeL58Bfvda/9T4Fdg/B+6w5WMLKbf4bGbyPUF2l9SSNo
-          9LCmjNu8bE3kjuEpV2KsmlYpUdxtyDW2NG50shkDVh/LegUV7QQ38OnBtJjzQRvT13hnhKeSq6JSONb1qWgdP4V5mHmI/QMuFrrWvfuJKD/fuNN55yZWo7/2KRahf3pz+9N3wbEoyIL5Ucv0l1gGj6UAAGjDEAlaeKcPS1R44VIMpti/Sq4Q9qeDPkLaS/9XngzYyIWJp4tu3oW3uhs3wbXb+uxNcCC7136PCTXmQ25e/7bz2q3Huo2a0MYFMvAUsZ0AyECsOvvlin3M02QuOCvlttzQJ+wNaYCotQOwK/3LTbwlAhXMRoqSUXhKdqI/ovINB4ptX7q3decTTS1rXs+y7AArF/DBcH+MIBZh6kewGxooaveeILN+KfZKQnbO90nT8lbZJoDwWVGEKjaskpZLLaxLClaJC0sGKbIkDLXbZNYE2yBHMcqN8ut9go3A2RXsBaHKGJ4Y8pMsh5W2RQ64SgH9FU4gf91HHDf0x14xQI/t53r6WWeXf7UnllUW55J5agUQx4pRZ3hBxEBGK/4M8oM7ZYw5s6TroisrtBbfk1//yPBckTjmYNnRD/jsOoTFBGenmjsguDxsZCd6BeeNPc8aGTyCfWQSkB88jkOUozbJIyxWh5zJWuXOIXtm7YrPIPFTeA6Jn9zlqL5wf+RZq4p/P+etxbg+DjQxGyV0WHwuGl+YGJhHgNuV
-          M9jUcY48d+XlK2tZU4NlLnvSx6bxR5GDzJxl9qDMaJYAlz8cLgFSFdndhbN0F3Ykr4hncgae/JQRGx367jI1uVIwhdlaTey6KMjIHxqLSqSG49mYmRL17aBjxIWhtGsgj/Tyd4QLgdwdGM3kpHGw03KRPDdEXT6/ZLX7NOB5xwGvW2VgLbl5HaOASWq1hBwr7Xvfe5yl9XYA9CWOF9GFgFeNR+AypS9csZYxpo/gW0m6GnMP8k4hR8icR9cxNP12ZPoN0SZ/DaEsH7FP/GTbEATNo/KTwBoApPwyCAdV6QQ4nQRRcnyILODV6aFURWXfkOmVVMlSi6VI8F5Aq6XnTqfjYgpM24rraLxYCHrnOsdgmIKdBBvhXrMBWFYk+ZJ3HYVICK8vtKwwXPEDe//Tz2i5eWH/I6fZx6y8Y8855aR6yG6pVNlVGpTOlg9EwMMVpRwPp5dPGjIJvzMwJn5NQr5j2pfDUUlaxVFN2lpiXKEZWvJzMAgv2/zRmCpa+lhQQ7YPYQwzkQavuqvyB15Rij9MUY1lXbwvEv0qg1s0VWVRDJa6VHNlqtWk1CYDD85iYj4nhYeW6P/SAkPYEryPQs/skfSfZfYAA2DDmPlH2Lc1bF/XlJwtW09sP34/qeGDdrpmhaJSLp2mFfvLL5hWybL41tcuJ9WTbLsZlcfWUqy9zplglDNBpU8u0CQW
-          sJUn5cPpPokVI5MnV4weI5mKPwtwq/wkbWAOZ6OUjcfqvjxOcaAMjJAWaSl98EYVxD6xFaDnkWUvUsyRXPWe4Kie1CCmBR3KVVURl6RLJFWSCdkhJtJLlLcyiglNU8gcin7C2lrBBhKuSqUUzXg5Fc8jMyd+cfTw4anjGdAgcBdwDcrDfEMLgB2DOcfk5eEcIycY5Da+z21kMPeDnIBKbLv6NADj9sWyaU2m8K9qPMq4N6MHHTsZx9WtGN5ul74SalOkXQbWmWlCFSgD5X1KTBi3MY/sETzOaSmsx1gBCgPxd2rFfjiBhnXLtSR8O+N1ppnH1qSSXR+IuR+PvZbWVlhf1RT3MrC8om9gRkno+Eiqg8PZAseQCj8vfkzxA6drjIO4AzsAL8STiowAXmwvg2u93NFNbj3wVETd8vDeBUCDlbgiwuQ1kyLq+GtwdqVn1Ze3a/aejB8djHK57MPNNX80DzdBW/ERSyTliTifu+BK7kgn/ZX7kJUMuzwhfzEjFYM7jDt0/lL7ynrFv7GBQA6Md8K5WWHpYWFiEWE6yhYXgvr1qTjIedOfIJEy/OqtpKTLSa0HgRTLcAZGiZIPw5hvO64NKkmp3mjSaNG3de35qTn1GgDYx9ggswL2Maavn8Pqyglx622YFUpO7B8fVwfyFFj6SlI1wUEtYPTtNf1ZrMMx4p+YVtbPbTYaICwSbf21uWvraRuGwn8FeGqlLNKK
-          NE15C2uk8tIy2kjTEIpYWkagNEDSbWh/fudmx3HT4pBt5YESxbfjEx9/Ps7nkwc/XVIcTx9+i5u8BGx6lInTKmfh1xbsIgtSzXx7Lom6Q/mzFTgaJGffF95Yz24JfREqZAqLZaASZnsFwfVTfp+sy+uPPcqJRX4sUuhwo7yHvUN6ialjnVqY0UcUoXMCy8XVXXDwG3PTkNmBvPzWD6SRiIwcIQSQNytwRZDc/iz/Hda+DLEsjxO+vt4x7uZfmCK28S+kHCylK8eidq+jR9HC1cZvTaip5DWzrbw6xh0ZuewAp4yiKpqUK4I6KkVL2rTdIom2eyXRPlwXCdwZKRRXsV51F7S2G/CDRsGvakA8u6KHFtLsWDwO49locn76NRrungaI9ZcjXWBNu8mJ7PYXcJFCvYkazQaNZ4/TAoj7TgviNjvAAkjtiMw7b7a47LK0Hqj81QaJFKVlvZBZfrcRPl0hIRVcTqSGpfmc4OUknEbHg2Q8OQuH/nyBXMgeV4ZVCTg11VbmJT1O5OyAoxsgFYm50Lo3Oi1cfs/Bab65D4LpKHzvHXzwMLboMfyBUB5PphrxiE/N/W9oVwj3WLevFFA1STRtJNhCS/TlnRldM/F2vuYXQUmRrYg/pvPG49MvSXQ2+TQyNgpRlYu0ULLU7J25dTiZ8dVfHC0SLc/ZLUCFHAX467o7sNo+vXFa
-          fTf5bWicKUyeMOD+G3I3zCIKdIXSiuq3sFtIffxUvCOiAWYpaaK63xarlQLMx3YSDpPz6HMcTWf4/DiLxia1JOTbfNy/htn9KrC9tRNH5208PnazV123WCxh8dpKqbrRcZkk2tg0GEqw9E1lKOGC273EEJgG/dm2rcH+jQsScjxkyP/ftnG98Kx3WOJgmykO2g4Ipa/NEcEpTUOCU4wxUTfFusmqzNYSOyvMg998uG6D/vAHPmFbgm1zAAA=
-          PAYLOAD
-          sed -i 's/^          //' /tmp/security_patch.b64
+          git show 41c43efd8b8c614107ef566a001f632211778db5:.github/workflows/security-hardening-once.yml > /tmp/known-good-workflow.yml
+          python3 - <<'PY'
+          from pathlib import Path
+          src = Path('/tmp/known-good-workflow.yml').read_text()
+          start_marker = "          cat > /tmp/security_patch.b64 <<'PAYLOAD'\n"
+          end_marker = "          PAYLOAD\n"
+          start = src.index(start_marker) + len(start_marker)
+          end = src.index(end_marker, start)
+          lines = src[start:end].splitlines()
+          payload = ''.join(line[10:] if line.startswith('          ') else line for line in lines)
+          Path('/tmp/security_patch.b64').write_text(payload)
+          PY
           base64 -d /tmp/security_patch.b64 | gzip -d > /tmp/security_hardening_patch.py
           python3 /tmp/security_hardening_patch.py
+
+      - name: Apply TFA retry hardening delta
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path('api/src/routes/client.rs')
+          text = path.read_text()
+          old = '''fn consume_tfa_login_challenge(body: &LoginRequest) -> bool {
+              let now = chrono::Utc::now().timestamp();
+              let mut challenges = tfa_login_challenges().lock().unwrap();
+              challenges.retain(|_, created| now - *created <= TFA_LOGIN_CHALLENGE_TTL_SECS);
+              challenges
+                  .remove(&tfa_challenge_key(body))
+                  .is_some_and(|created| now - created <= TFA_LOGIN_CHALLENGE_TTL_SECS)
+          }
+          '''
+          new = '''fn has_tfa_login_challenge(body: &LoginRequest) -> bool {
+              let now = chrono::Utc::now().timestamp();
+              let mut challenges = tfa_login_challenges().lock().unwrap();
+              challenges.retain(|_, created| now - *created <= TFA_LOGIN_CHALLENGE_TTL_SECS);
+              challenges
+                  .get(&tfa_challenge_key(body))
+                  .is_some_and(|created| now - *created <= TFA_LOGIN_CHALLENGE_TTL_SECS)
+          }
+
+          fn consume_tfa_login_challenge(body: &LoginRequest) {
+              tfa_login_challenges()
+                  .lock()
+                  .unwrap()
+                  .remove(&tfa_challenge_key(body));
+          }
+          '''
+          if old not in text:
+              raise SystemExit('expected TFA consume helper not found')
+          text = text.replace(old, new, 1)
+          text = text.replace('if !consume_tfa_login_challenge(body) {', 'if !has_tfa_login_challenge(body) {', 1)
+          fn_start = text.index('async fn tfa_continuation_login(')
+          fn_end = text.index('\n}\n\n// ---------- 登出 ----------', fn_start)
+          section = text[fn_start:fn_end]
+          needle = '''    if !otp_ok && !backup_ok {
+              detect_brute_force(state, &body.username).await;
+              return Err(ApiError::bad_request("驗證碼錯誤"));
+          }
+          let token = crate::auth::sign_token('''
+          replacement = '''    if !otp_ok && !backup_ok {
+              detect_brute_force(state, &body.username).await;
+              if check_login_locked(state, &body.username).await {
+                  return Err(ApiError::forbidden("Too many failed attempts, please try later"));
+              }
+              return Err(ApiError::bad_request("驗證碼錯誤"));
+          }
+          consume_tfa_login_challenge(body);
+          let token = crate::auth::sign_token('''
+          if needle not in section:
+              raise SystemExit('expected TFA continuation block not found')
+          section = section.replace(needle, replacement, 1)
+          text = text[:fn_start] + section + text[fn_end:]
+          path.write_text(text)
+          PY
 
       - name: Format
         run: cargo fmt --manifest-path api/Cargo.toml
