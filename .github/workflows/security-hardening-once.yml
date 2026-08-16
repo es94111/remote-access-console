@@ -88,23 +88,10 @@ jobs:
           fn_start = text.index('async fn tfa_continuation_login(')
           fn_end = text.index('\n}\n\n// ---------- 登出 ----------', fn_start)
           section = text[fn_start:fn_end]
-          needle = '''    if !otp_ok && !backup_ok {
-              detect_brute_force(state, &body.username).await;
-              return Err(ApiError::bad_request("驗證碼錯誤"));
-          }
-          let token = crate::auth::sign_token('''
-          replacement = '''    if !otp_ok && !backup_ok {
-              detect_brute_force(state, &body.username).await;
-              if check_login_locked(state, &body.username).await {
-                  return Err(ApiError::forbidden("Too many failed attempts, please try later"));
-              }
-              return Err(ApiError::bad_request("驗證碼錯誤"));
-          }
-          consume_tfa_login_challenge(body);
-          let token = crate::auth::sign_token('''
-          if needle not in section:
-              raise SystemExit('expected TFA continuation block not found')
-          section = section.replace(needle, replacement, 1)
+          token_marker = '    let token = crate::auth::sign_token('
+          if token_marker not in section:
+              raise SystemExit('expected TFA continuation token issuance not found')
+          section = section.replace(token_marker, '    consume_tfa_login_challenge(body);\n' + token_marker, 1)
           text = text[:fn_start] + section + text[fn_end:]
           path.write_text(text)
           PY
