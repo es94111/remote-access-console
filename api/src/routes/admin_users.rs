@@ -272,6 +272,7 @@ pub async fn delete_user(
     Path(guid): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "users:delete").await?;
+    super::require_user_in_scope(&state.pool, user.0.sub, user.0.is_admin, &guid).await?;
     let res = sqlx::query("DELETE FROM users WHERE guid = ?")
         .bind(&guid)
         .execute(&state.pool)
@@ -290,11 +291,17 @@ pub async fn delete_user(
 }
 
 async fn set_user_status(state: &AppState, guid: &str, status: i8) -> Result<(), ApiError> {
-    let res = sqlx::query("UPDATE users SET status = ? WHERE guid = ?")
-        .bind(status)
-        .bind(guid)
-        .execute(&state.pool)
-        .await?;
+    // 停用帳號時同步遞增 token_version，使既有 JWT 立即失效。
+    let res = sqlx::query(
+        "UPDATE users
+         SET status = ?, token_version = token_version + IF(? = 0, 1, 0)
+         WHERE guid = ?",
+    )
+    .bind(status)
+    .bind(status)
+    .bind(guid)
+    .execute(&state.pool)
+    .await?;
     if res.rows_affected() == 0 {
         return Err(ApiError::not_found("使用者不存在"));
     }
@@ -313,6 +320,7 @@ pub async fn disable_user(
         "users:enable_disable",
     )
     .await?;
+    super::require_user_in_scope(&state.pool, user.0.sub, user.0.is_admin, &guid).await?;
     set_user_status(&state, &guid, 0).await?;
     super::log_console(
         &state.pool,
@@ -336,6 +344,7 @@ pub async fn enable_user(
         "users:enable_disable",
     )
     .await?;
+    super::require_user_in_scope(&state.pool, user.0.sub, user.0.is_admin, &guid).await?;
     set_user_status(&state, &guid, 1).await?;
     super::log_console(
         &state.pool,
@@ -368,6 +377,7 @@ pub async fn assign_user_group(
         "users:update_group",
     )
     .await?;
+    super::require_user_in_scope(&state.pool, user.0.sub, user.0.is_admin, &guid).await?;
     let group_id: Option<i64> = if body.group_guid.is_empty() {
         None
     } else {
@@ -409,6 +419,7 @@ pub async fn force_logout(
         "users:force_logout",
     )
     .await?;
+    super::require_user_in_scope(&state.pool, user.0.sub, user.0.is_admin, &guid).await?;
     let res = sqlx::query("UPDATE users SET token_version = token_version + 1 WHERE guid = ?")
         .bind(&guid)
         .execute(&state.pool)
@@ -448,6 +459,10 @@ pub async fn assign_user_role(
         "users:update_role",
     )
     .await?;
+    if !user.0.is_admin {
+        return Err(ApiError::forbidden("Admin permission required"));
+    }
+    super::require_user_in_scope(&state.pool, user.0.sub, user.0.is_admin, &guid).await?;
     let uid: (i64,) = sqlx::query_as("SELECT id FROM users WHERE guid = ?")
         .bind(&guid)
         .fetch_optional(&state.pool)
@@ -513,6 +528,7 @@ pub async fn list_user_roles(
         "users:update_role",
     )
     .await?;
+    super::require_user_in_scope(&state.pool, user.0.sub, user.0.is_admin, &guid).await?;
     let uid: (i64,) = sqlx::query_as("SELECT id FROM users WHERE guid = ?")
         .bind(&guid)
         .fetch_optional(&state.pool)
@@ -545,6 +561,10 @@ pub async fn set_user_roles(
         "users:update_role",
     )
     .await?;
+    if !user.0.is_admin {
+        return Err(ApiError::forbidden("Admin permission required"));
+    }
+    super::require_user_in_scope(&state.pool, user.0.sub, user.0.is_admin, &guid).await?;
     let uid: (i64,) = sqlx::query_as("SELECT id FROM users WHERE guid = ?")
         .bind(&guid)
         .fetch_optional(&state.pool)
@@ -609,6 +629,7 @@ pub async fn assign_devices_to_user(
         "devices:update_group",
     )
     .await?;
+    super::require_user_in_scope(&state.pool, user.0.sub, user.0.is_admin, &guid).await?;
     let uid: (i64,) = sqlx::query_as("SELECT id FROM users WHERE guid = ?")
         .bind(&guid)
         .fetch_optional(&state.pool)
@@ -616,6 +637,7 @@ pub async fn assign_devices_to_user(
         .ok_or_else(|| ApiError::not_found("使用者不存在"))?;
     let mut assigned = 0usize;
     for dg in &body.device_guids {
+        super::require_device_in_scope(&state.pool, user.0.sub, user.0.is_admin, dg).await?;
         let res = sqlx::query("UPDATE devices SET owner_user_id = ? WHERE guid = ?")
             .bind(uid.0)
             .bind(dg)
@@ -648,6 +670,7 @@ pub async fn set_ip_whitelist(
     Json(body): Json<IpWhitelistReq>,
 ) -> Result<Json<Value>, ApiError> {
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "users:edit").await?;
+    super::require_user_in_scope(&state.pool, user.0.sub, user.0.is_admin, &guid).await?;
     let whitelist = if body.whitelist.trim().is_empty() {
         None
     } else {
@@ -685,6 +708,7 @@ pub async fn set_email_2fa(
     Json(body): Json<Email2faReq>,
 ) -> Result<Json<Value>, ApiError> {
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "users:manage_2fa").await?;
+    super::require_user_in_scope(&state.pool, user.0.sub, user.0.is_admin, &guid).await?;
     let row: (String, bool) =
         sqlx::query_as("SELECT email, email_verified FROM users WHERE guid = ?")
             .bind(&guid)

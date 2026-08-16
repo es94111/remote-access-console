@@ -592,6 +592,9 @@ pub async fn export_settings(
     user: ConsoleUser,
 ) -> Result<axum::response::Response, ApiError> {
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "settings:view").await?;
+    if !user.0.is_admin {
+        return Err(ApiError::forbidden("Admin permission required"));
+    }
 
     let settings: Vec<(String, String)> =
         sqlx::query_as("SELECT skey, svalue FROM settings ORDER BY skey")
@@ -681,6 +684,9 @@ pub async fn import_settings(
     Json(body): Json<SettingsBackup>,
 ) -> Result<Json<Value>, ApiError> {
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "settings:update").await?;
+    if !user.0.is_admin {
+        return Err(ApiError::forbidden("Admin permission required"));
+    }
     let mut settings = 0u64;
     for (k, v) in &body.settings {
         set_setting(&state.pool, k, v).await?;

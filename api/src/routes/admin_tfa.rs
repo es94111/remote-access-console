@@ -20,6 +20,7 @@ pub async fn status(
     Path(guid): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "users:manage_2fa").await?;
+    super::require_user_in_scope(&state.pool, user.0.sub, user.0.is_admin, &guid).await?;
     let u: User = sqlx::query_as("SELECT * FROM users WHERE guid = ?")
         .bind(&guid)
         .fetch_optional(&state.pool)
@@ -58,6 +59,7 @@ pub async fn generate(
     Path(guid): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "users:manage_2fa").await?;
+    super::require_user_in_scope(&state.pool, user.0.sub, user.0.is_admin, &guid).await?;
     let u: User = sqlx::query_as("SELECT * FROM users WHERE guid = ?")
         .bind(&guid)
         .fetch_optional(&state.pool)
@@ -90,6 +92,7 @@ pub async fn enable(
     Json(body): Json<EnableReq>,
 ) -> Result<Json<Value>, ApiError> {
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "users:manage_2fa").await?;
+    super::require_user_in_scope(&state.pool, user.0.sub, user.0.is_admin, &guid).await?;
     let u: User = sqlx::query_as("SELECT * FROM users WHERE guid = ?")
         .bind(&guid)
         .fetch_optional(&state.pool)
@@ -103,10 +106,14 @@ pub async fn enable(
         return Err(ApiError::bad_request("驗證碼錯誤"));
     }
 
-    sqlx::query("UPDATE users SET tfa_enabled = TRUE, tfa_enabled_at = NOW() WHERE id = ?")
-        .bind(u.id)
-        .execute(&state.pool)
-        .await?;
+    sqlx::query(
+        "UPDATE users
+         SET tfa_enabled = TRUE, tfa_enabled_at = NOW(), token_version = token_version + 1
+         WHERE id = ?",
+    )
+    .bind(u.id)
+    .execute(&state.pool)
+    .await?;
     super::log_console(
         &state.pool,
         user.0.sub,
@@ -124,10 +131,16 @@ pub async fn disable(
     Path(guid): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "users:manage_2fa").await?;
-    sqlx::query("UPDATE users SET tfa_enabled = FALSE, tfa_secret = '', tfa_enabled_at = NULL WHERE guid = ?")
-        .bind(&guid)
-        .execute(&state.pool)
-        .await?;
+    super::require_user_in_scope(&state.pool, user.0.sub, user.0.is_admin, &guid).await?;
+    sqlx::query(
+        "UPDATE users
+         SET tfa_enabled = FALSE, tfa_secret = '', tfa_enabled_at = NULL,
+             token_version = token_version + 1
+         WHERE guid = ?",
+    )
+    .bind(&guid)
+    .execute(&state.pool)
+    .await?;
     // 一併清除該使用者的備用碼
     let uid: Option<(i64,)> = sqlx::query_as("SELECT id FROM users WHERE guid = ?")
         .bind(&guid)
@@ -156,6 +169,7 @@ pub async fn generate_backup_codes(
     Path(guid): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "users:manage_2fa").await?;
+    super::require_user_in_scope(&state.pool, user.0.sub, user.0.is_admin, &guid).await?;
     let uid: (i64,) = sqlx::query_as("SELECT id FROM users WHERE guid = ?")
         .bind(&guid)
         .fetch_optional(&state.pool)

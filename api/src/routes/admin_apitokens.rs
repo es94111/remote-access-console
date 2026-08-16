@@ -35,13 +35,24 @@ pub async fn list_tokens(
         "api-tokens:manage",
     )
     .await?;
-    let rows: Vec<ApiTokenOut> = sqlx::query_as(
-        "SELECT guid, name, DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%s') AS created_at,
-                DATE_FORMAT(last_used_at, '%Y-%m-%dT%H:%i:%s') AS last_used_at
-         FROM api_tokens ORDER BY id DESC",
-    )
-    .fetch_all(&state.pool)
-    .await?;
+    let rows: Vec<ApiTokenOut> = if user.0.is_admin {
+        sqlx::query_as(
+            "SELECT guid, name, DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%s') AS created_at,
+                    DATE_FORMAT(last_used_at, '%Y-%m-%dT%H:%i:%s') AS last_used_at
+             FROM api_tokens ORDER BY id DESC",
+        )
+        .fetch_all(&state.pool)
+        .await?
+    } else {
+        sqlx::query_as(
+            "SELECT guid, name, DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%s') AS created_at,
+                    DATE_FORMAT(last_used_at, '%Y-%m-%dT%H:%i:%s') AS last_used_at
+             FROM api_tokens WHERE created_by = ? ORDER BY id DESC",
+        )
+        .bind(user.0.sub)
+        .fetch_all(&state.pool)
+        .await?
+    };
     Ok(Json(rows))
 }
 
@@ -103,10 +114,18 @@ pub async fn delete_token(
         "api-tokens:manage",
     )
     .await?;
-    let res = sqlx::query("DELETE FROM api_tokens WHERE guid = ?")
-        .bind(&guid)
-        .execute(&state.pool)
-        .await?;
+    let res = if user.0.is_admin {
+        sqlx::query("DELETE FROM api_tokens WHERE guid = ?")
+            .bind(&guid)
+            .execute(&state.pool)
+            .await?
+    } else {
+        sqlx::query("DELETE FROM api_tokens WHERE guid = ? AND created_by = ?")
+            .bind(&guid)
+            .bind(user.0.sub)
+            .execute(&state.pool)
+            .await?
+    };
     if res.rows_affected() == 0 {
         return Err(ApiError::not_found("token 不存在"));
     }
@@ -169,7 +188,31 @@ pub async fn query_by_token(
         Some(id) => id,
         None => return Err(ApiError::unauthorized("Invalid token")),
     };
-    // 更新 last_used_at
+
+    let creator: Option<(i64, bool, i8)> = sqlx::query_as(
+        "SELECT u.id, u.is_admin, u.status
+         FROM api_tokens t
+         JOIN users u ON u.id = t.created_by
+         WHERE t.id = ?",
+    )
+    .bind(token_id)
+    .fetch_optional(&state.pool)
+    .await?;
+    let Some((user_id, is_admin, status)) = creator else {
+        return Err(ApiError::unauthorized("Invalid token"));
+    };
+    if status == 0 {
+        return Err(ApiError::unauthorized("Invalid token"));
+    }
+    let _ = require_perm(&state.pool, user_id, is_admin, "logs:view").await?;
+    let only_admin = super::admin_settings::get_setting(&state.pool, "only_admin_can_view_logs")
+        .await
+        .and_then(|s| s.parse::<bool>().ok())
+        .unwrap_or(false);
+    if only_admin && !is_admin {
+        return Err(ApiError::forbidden("只有管理員可以存取日誌"));
+    }
+
     let _ = sqlx::query("UPDATE api_tokens SET last_used_at = NOW() WHERE id = ?")
         .bind(token_id)
         .execute(&state.pool)
@@ -178,20 +221,43 @@ pub async fn query_by_token(
     let limit = q.limit.unwrap_or(50).clamp(1, 1000);
     let offset = q.offset.unwrap_or(0).max(0);
     let kind = q.kind.unwrap_or_else(|| "conn".to_string());
-    let logs: Vec<crate::routes::admin_audits::AuditLogOut> = sqlx::query_as(
-        "SELECT a.id, DATE_FORMAT(a.created_at, '%Y-%m-%dT%H:%i:%s') AS created_at,
-                a.user_id, a.device_id, a.kind, a.action, a.detail, a.note,
-                COALESCE(NULLIF(u.display_name, ''), u.name) AS user_name,
-                NULLIF(d.name, '') AS device_name
-         FROM audit_logs a
-         LEFT JOIN users u ON u.id = a.user_id
-         LEFT JOIN devices d ON d.id = a.device_id
-         WHERE a.kind = ? ORDER BY a.id DESC LIMIT ? OFFSET ?",
-    )
-    .bind(&kind)
-    .bind(limit)
-    .bind(offset)
-    .fetch_all(&state.pool)
-    .await?;
+    let scope = super::load_scope(&state.pool, user_id, is_admin).await;
+    let logs: Vec<crate::routes::admin_audits::AuditLogOut> = if is_admin || scope.has_global {
+        sqlx::query_as(
+            "SELECT a.id, DATE_FORMAT(a.created_at, '%Y-%m-%dT%H:%i:%s') AS created_at,
+                    a.user_id, a.device_id, a.kind, a.action, a.detail, a.note,
+                    COALESCE(NULLIF(u.display_name, ''), u.name) AS user_name,
+                    NULLIF(d.name, '') AS device_name
+             FROM audit_logs a
+             LEFT JOIN users u ON u.id = a.user_id
+             LEFT JOIN devices d ON d.id = a.device_id
+             WHERE a.kind = ? ORDER BY a.id DESC LIMIT ? OFFSET ?",
+        )
+        .bind(&kind)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&state.pool)
+        .await?
+    } else {
+        sqlx::query_as(
+            "SELECT a.id, DATE_FORMAT(a.created_at, '%Y-%m-%dT%H:%i:%s') AS created_at,
+                    a.user_id, a.device_id, a.kind, a.action, a.detail, a.note,
+                    COALESCE(NULLIF(u.display_name, ''), u.name) AS user_name,
+                    NULLIF(d.name, '') AS device_name
+             FROM audit_logs a
+             LEFT JOIN users u ON u.id = a.user_id
+             LEFT JOIN devices d ON d.id = a.device_id
+             WHERE a.kind = ?
+               AND (a.user_id = ? OR a.device_id IN (SELECT id FROM devices WHERE owner_user_id = ?))
+             ORDER BY a.id DESC LIMIT ? OFFSET ?",
+        )
+        .bind(&kind)
+        .bind(user_id)
+        .bind(user_id)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&state.pool)
+        .await?
+    };
     Ok(Json(json!({ "logs": logs })))
 }

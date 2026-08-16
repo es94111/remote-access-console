@@ -82,6 +82,11 @@ pub async fn list_devices(
             scope_conds.push("d.owner_user_id IS NULL".to_string());
         }
     }
+    // 空的 delegated scope 不得退化成「看全部」；回退只看自己的設備。
+    if !scope.has_global && scope_conds.is_empty() {
+        scope_conds.push("d.owner_user_id = ?".to_string());
+        binds.push(json!(user.0.sub));
+    }
     let mut where_clause: Option<String> = None;
     if !scope_conds.is_empty() {
         where_clause = Some(format!("({})", scope_conds.join(" OR ")));
@@ -164,6 +169,7 @@ pub async fn delete_device(
     Path(guid): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "devices:delete").await?;
+    super::require_device_in_scope(&state.pool, user.0.sub, user.0.is_admin, &guid).await?;
     let res = sqlx::query("DELETE FROM devices WHERE guid = ?")
         .bind(&guid)
         .execute(&state.pool)
@@ -205,6 +211,7 @@ pub async fn disable_device(
         "devices:enable_disable",
     )
     .await?;
+    super::require_device_in_scope(&state.pool, user.0.sub, user.0.is_admin, &guid).await?;
     set_device_status(&state, &guid, 0).await?;
     super::log_console(
         &state.pool,
@@ -228,6 +235,7 @@ pub async fn enable_device(
         "devices:enable_disable",
     )
     .await?;
+    super::require_device_in_scope(&state.pool, user.0.sub, user.0.is_admin, &guid).await?;
     set_device_status(&state, &guid, 1).await?;
     super::log_console(
         &state.pool,
@@ -260,6 +268,7 @@ pub async fn assign_device_group(
         "devices:update_group",
     )
     .await?;
+    super::require_device_in_scope(&state.pool, user.0.sub, user.0.is_admin, &guid).await?;
     let group_id: Option<i64> = if body.group_guid.is_empty() {
         None
     } else {

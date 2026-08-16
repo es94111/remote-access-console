@@ -129,6 +129,44 @@ pub async fn login_options(State(state): State<AppState>) -> Result<Json<Value>,
     })))
 }
 
+/// RustDesk 用戶端的 TOTP 續接不會重送密碼；用短效伺服器端 challenge
+/// 證明同一帳號剛剛已通過第一因素，避免 username + TOTP 直接換 JWT。
+fn tfa_login_challenges() -> &'static std::sync::Mutex<std::collections::HashMap<String, i64>> {
+    static CHALLENGES: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, i64>>,
+    > = std::sync::OnceLock::new();
+    CHALLENGES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+const TFA_LOGIN_CHALLENGE_TTL_SECS: i64 = 120;
+
+fn tfa_challenge_key(body: &LoginRequest) -> String {
+    body.username.trim().to_ascii_lowercase()
+}
+
+fn issue_tfa_login_challenge(body: &LoginRequest) {
+    let now = chrono::Utc::now().timestamp();
+    let mut challenges = tfa_login_challenges().lock().unwrap();
+    challenges.retain(|_, created| now - *created <= TFA_LOGIN_CHALLENGE_TTL_SECS);
+    challenges.insert(tfa_challenge_key(body), now);
+}
+
+fn has_tfa_login_challenge(body: &LoginRequest) -> bool {
+    let now = chrono::Utc::now().timestamp();
+    let mut challenges = tfa_login_challenges().lock().unwrap();
+    challenges.retain(|_, created| now - *created <= TFA_LOGIN_CHALLENGE_TTL_SECS);
+    challenges
+        .get(&tfa_challenge_key(body))
+        .is_some_and(|created| now - *created <= TFA_LOGIN_CHALLENGE_TTL_SECS)
+}
+
+fn consume_tfa_login_challenge(body: &LoginRequest) {
+    tfa_login_challenges()
+        .lock()
+        .unwrap()
+        .remove(&tfa_challenge_key(body));
+}
+
 pub async fn login(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,
@@ -313,6 +351,7 @@ pub async fn login(
 
     // 2FA：若使用者已啟用 TOTP，且本次未帶 tfaCode，則要求 2FA。
     if user.tfa_enabled && body.tfaCode.is_empty() {
+        issue_tfa_login_challenge(&body);
         // 官方 RustDesk 用戶端只認得 type:"email_check" 的 2FA 續接（見 rustdesk/src/ui/index.tis
         // login()：只有 email_check 會進入 on_2fa_check，其他 type 一律視為登入成功）。
         // tfa_type 非 "email_check" 時，用戶端顯示「2FA code」輸入框，並在續接請求把驗證碼
@@ -336,6 +375,12 @@ pub async fn login(
         let otp_ok = crate::tfa::verify_otp(&user.tfa_secret, &body.tfaCode);
         let backup_ok = verify_backup_code(&state, user.id, &body.tfaCode).await;
         if !otp_ok && !backup_ok {
+            detect_brute_force(&state, &body.username).await;
+            if check_login_locked(&state, &body.username).await {
+                return Err(ApiError::forbidden(
+                    "Too many failed attempts, please try later",
+                ));
+            }
             return Err(ApiError::bad_request("驗證碼錯誤"));
         }
     }
@@ -596,12 +641,19 @@ async fn tfa_continuation_login(
         detect_brute_force(state, &body.username).await;
         return Err(ApiError::bad_request("此帳號未啟用兩步驟驗證"));
     }
+    if !has_tfa_login_challenge(body) {
+        detect_brute_force(state, &body.username).await;
+        return Err(ApiError::bad_request(
+            "2FA challenge 已過期，請重新以密碼登入",
+        ));
+    }
     let otp_ok = crate::tfa::verify_otp(&user.tfa_secret, &body.tfaCode);
     let backup_ok = verify_backup_code(state, user.id, &body.tfaCode).await;
     if !otp_ok && !backup_ok {
         detect_brute_force(state, &body.username).await;
         return Err(ApiError::bad_request("驗證碼錯誤"));
     }
+    consume_tfa_login_challenge(body);
     let token = crate::auth::sign_token(
         &state.cfg.jwt_secret,
         user.id,
@@ -1014,13 +1066,14 @@ async fn resolve_bearer_identity(
     }
     // 先試使用者 JWT
     if let Ok(claims) = crate::auth::verify_token(&state.cfg.jwt_secret, token) {
-        let ver: Option<(i32,)> = sqlx::query_as("SELECT token_version FROM users WHERE id = ?")
-            .bind(claims.sub)
-            .fetch_optional(&state.pool)
-            .await
-            .map_err(|_| ApiError::unauthorized("Invalid token"))?;
+        let ver: Option<(i32, i8)> =
+            sqlx::query_as("SELECT token_version, status FROM users WHERE id = ?")
+                .bind(claims.sub)
+                .fetch_optional(&state.pool)
+                .await
+                .map_err(|_| ApiError::unauthorized("Invalid token"))?;
         match ver {
-            Some((db_ver,)) if db_ver == claims.ver => {
+            Some((db_ver, status)) if db_ver == claims.ver && status != 0 => {
                 return Ok((claims.sub, claims.is_admin));
             }
             _ => return Err(ApiError::unauthorized("Invalid token")),
@@ -1032,17 +1085,17 @@ async fn resolve_bearer_identity(
             .bind(token_id)
             .execute(&state.pool)
             .await;
-        let created_by: Option<(i64, bool)> = sqlx::query_as(
-            "SELECT COALESCE(u.id, 0), COALESCE(u.is_admin, FALSE)
-             FROM api_tokens t LEFT JOIN users u ON u.id = t.created_by
+        let created_by: Option<(i64, bool, i8)> = sqlx::query_as(
+            "SELECT u.id, u.is_admin, u.status
+             FROM api_tokens t JOIN users u ON u.id = t.created_by
              WHERE t.id = ?",
         )
         .bind(token_id)
         .fetch_optional(&state.pool)
         .await
         .map_err(|_| ApiError::unauthorized("Invalid token"))?;
-        if let Some((uid, is_admin)) = created_by {
-            if uid != 0 {
+        if let Some((uid, is_admin, status)) = created_by {
+            if status != 0 {
                 return Ok((uid, is_admin));
             }
         }
@@ -1092,8 +1145,10 @@ pub async fn devices_cli(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    let (user_id, _is_admin) = resolve_bearer_identity(&state, &headers).await?;
+    let (user_id, is_admin) = resolve_bearer_identity(&state, &headers).await?;
+    let _ = super::require_perm(&state.pool, user_id, is_admin, "devices:update_group").await?;
     let guid = find_or_create_cli_device(&state, &body, user_id).await?;
+    super::require_device_in_scope(&state.pool, user_id, is_admin, &guid).await?;
 
     // 指派使用者
     if let Some(name) = body["user_name"]

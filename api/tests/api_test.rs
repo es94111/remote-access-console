@@ -3106,3 +3106,270 @@ async fn user_timezone_preference() {
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["timezone"], "");
 }
+
+// ---------- Security regression tests ----------
+
+#[tokio::test]
+async fn delegated_scope_blocks_out_of_scope_mutations() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+    let delegate_guid = create_user(&app, &admin, "delegate-sec", "password123").await;
+    let victim_guid = create_user(&app, &admin, "victim-sec", "password123").await;
+
+    let (s_role, role) = post_json(
+        &app,
+        "/api/admin/roles",
+        Some(&admin),
+        json!({
+            "name":"individual-security-delegate",
+            "perms":"users:delete,users:manage_2fa,devices:delete,devices:update_group,roles:update,settings:view,api-tokens:manage,logs:view",
+            "role_type":"individual"
+        }),
+    )
+    .await;
+    assert_eq!(s_role, StatusCode::OK, "{role}");
+    let role_guid = role["guid"].as_str().unwrap();
+    let (s_assign, v_assign) = post_json(
+        &app,
+        &format!("/api/users/{delegate_guid}/admin-roles"),
+        Some(&admin),
+        json!({"role_guids":[role_guid]}),
+    )
+    .await;
+    assert_eq!(s_assign, StatusCode::OK, "{v_assign}");
+
+    let (s_login, login) = post_json(
+        &app,
+        "/api/admin/login",
+        None,
+        json!({"username":"delegate-sec","password":"password123"}),
+    )
+    .await;
+    assert_eq!(s_login, StatusCode::OK, "{login}");
+    let delegated = login["access_token"].as_str().unwrap().to_string();
+
+    let (s_delete, _) =
+        delete_json(&app, &format!("/api/users/{victim_guid}"), Some(&delegated)).await;
+    assert_eq!(s_delete, StatusCode::FORBIDDEN);
+
+    let (s_tfa, _) = post_json(
+        &app,
+        &format!("/api/admin/users/{victim_guid}/tfa/generate"),
+        Some(&delegated),
+        json!({}),
+    )
+    .await;
+    assert_eq!(s_tfa, StatusCode::FORBIDDEN);
+
+    let (s_victim_login, victim_login) = post_json(
+        &app,
+        "/api/login",
+        None,
+        json!({
+            "username":"victim-sec","password":"password123",
+            "id":"victim-device-sec","uuid":"victim-device-sec","type":"account"
+        }),
+    )
+    .await;
+    assert_eq!(s_victim_login, StatusCode::OK, "{victim_login}");
+    let (s_device_delete, _) =
+        delete_json(&app, "/api/devices/victim-device-sec", Some(&delegated)).await;
+    assert_eq!(s_device_delete, StatusCode::FORBIDDEN);
+
+    let (s_escalate, _) = post_json(
+        &app,
+        &format!("/api/admin/roles/{role_guid}"),
+        Some(&delegated),
+        json!({
+            "name":"individual-security-delegate",
+            "perms":"users:delete,settings:update,roles:update",
+            "role_type":"global"
+        }),
+    )
+    .await;
+    assert_eq!(s_escalate, StatusCode::FORBIDDEN);
+
+    let response = get_response(&app, "/api/admin/settings/export", Some(&delegated)).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn api_token_query_cannot_expand_creator_audit_scope() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+    let delegate_guid = create_user(&app, &admin, "api-token-sec", "password123").await;
+    let _ = create_user(&app, &admin, "secret-victim", "password123").await;
+
+    let (_, role) = post_json(
+        &app,
+        "/api/admin/roles",
+        Some(&admin),
+        json!({
+            "name":"api-token-individual",
+            "perms":"api-tokens:manage,logs:view",
+            "role_type":"individual"
+        }),
+    )
+    .await;
+    let role_guid = role["guid"].as_str().unwrap();
+    let (s_assign, _) = post_json(
+        &app,
+        &format!("/api/users/{delegate_guid}/admin-roles"),
+        Some(&admin),
+        json!({"role_guids":[role_guid]}),
+    )
+    .await;
+    assert_eq!(s_assign, StatusCode::OK);
+
+    let (_, login) = post_json(
+        &app,
+        "/api/admin/login",
+        None,
+        json!({"username":"api-token-sec","password":"password123"}),
+    )
+    .await;
+    let delegated = login["access_token"].as_str().unwrap();
+    let (s_token, token_json) = post_json(
+        &app,
+        "/api/admin/api-tokens",
+        Some(delegated),
+        json!({"name":"scoped-token"}),
+    )
+    .await;
+    assert_eq!(s_token, StatusCode::OK, "{token_json}");
+    let api_token = token_json["token"].as_str().unwrap();
+
+    let req = Request::builder()
+        .method("GET")
+        .uri("/api/audits/query?kind=console&limit=100")
+        .header("x-api-token", api_token)
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let body = String::from_utf8(bytes.to_vec()).unwrap();
+    assert!(!body.contains("secret-victim"), "scope leak: {body}");
+}
+
+#[tokio::test]
+async fn disabling_user_revokes_existing_jwt() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+    let guid = create_user(&app, &admin, "revoke-sec", "password123").await;
+    let (s_login, login) = post_json(
+        &app,
+        "/api/login",
+        None,
+        json!({
+            "username":"revoke-sec","password":"password123",
+            "id":"revoke-dev","uuid":"revoke-dev","type":"account"
+        }),
+    )
+    .await;
+    assert_eq!(s_login, StatusCode::OK, "{login}");
+    let old_token = login["access_token"].as_str().unwrap();
+    let (s_disable, v_disable) = post_json(
+        &app,
+        &format!("/api/users/{guid}/disable"),
+        Some(&admin),
+        json!({}),
+    )
+    .await;
+    assert_eq!(s_disable, StatusCode::OK, "{v_disable}");
+    let (s_current, _) = post_json(
+        &app,
+        "/api/currentUser",
+        Some(old_token),
+        json!({"id":"x","uuid":"y"}),
+    )
+    .await;
+    assert_eq!(s_current, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn tfa_continuation_requires_recent_password_challenge() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+    let guid = create_user(&app, &admin, "tfa-challenge-sec", "password123").await;
+    let (_, generated) = post_json(
+        &app,
+        &format!("/api/admin/users/{guid}/tfa/generate"),
+        Some(&admin),
+        json!({}),
+    )
+    .await;
+    let secret = generated["secret"].as_str().unwrap();
+    let raw = data_encoding::BASE32_NOPAD
+        .decode(secret.as_bytes())
+        .unwrap();
+    let totp =
+        totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 0, 30, raw, None, String::new()).unwrap();
+    let code = totp.generate(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    );
+    let (s_enable, v_enable) = post_json(
+        &app,
+        &format!("/api/admin/users/{guid}/tfa/enable"),
+        Some(&admin),
+        json!({"code":code}),
+    )
+    .await;
+    assert_eq!(s_enable, StatusCode::OK, "{v_enable}");
+
+    let code = totp.generate(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    );
+    let (s_direct, direct) = post_json(
+        &app,
+        "/api/login",
+        None,
+        json!({
+            "username":"tfa-challenge-sec","type":"email_code",
+            "tfaCode":code,"verificationCode":code
+        }),
+    )
+    .await;
+    assert_eq!(s_direct, StatusCode::BAD_REQUEST, "{direct}");
+    assert!(direct.get("access_token").is_none());
+
+    let (s_first, first) = post_json(
+        &app,
+        "/api/login",
+        None,
+        json!({
+            "username":"tfa-challenge-sec","password":"password123",
+            "id":"tfa-dev","uuid":"tfa-dev","type":"account"
+        }),
+    )
+    .await;
+    assert_eq!(s_first, StatusCode::OK, "{first}");
+    assert_eq!(first["type"], "email_check");
+
+    let code2 = totp.generate(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    );
+    let (s_second, second) = post_json(
+        &app,
+        "/api/login",
+        None,
+        json!({
+            "username":"tfa-challenge-sec","type":"email_code",
+            "id":"tfa-dev","uuid":"tfa-dev",
+            "tfaCode":code2,"verificationCode":code2
+        }),
+    )
+    .await;
+    assert_eq!(s_second, StatusCode::OK, "{second}");
+    assert_eq!(second["type"], "access_token");
+    assert!(second["access_token"].is_string());
+}

@@ -381,6 +381,9 @@ pub async fn create_role(
     Json(body): Json<CreateRoleReq>,
 ) -> Result<Json<Value>, ApiError> {
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "roles:create").await?;
+    if !user.0.is_admin {
+        return Err(ApiError::forbidden("Admin permission required"));
+    }
     if body.name.is_empty() {
         return Err(ApiError::bad_request("name 不能為空"));
     }
@@ -420,6 +423,9 @@ pub async fn delete_role(
     Path(guid): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "roles:delete").await?;
+    if !user.0.is_admin {
+        return Err(ApiError::forbidden("Admin permission required"));
+    }
     let res = sqlx::query("DELETE FROM admin_roles WHERE guid = ?")
         .bind(&guid)
         .execute(&state.pool)
@@ -444,6 +450,9 @@ pub async fn update_role(
     Json(body): Json<CreateRoleReq>,
 ) -> Result<Json<Value>, ApiError> {
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "roles:update").await?;
+    if !user.0.is_admin {
+        return Err(ApiError::forbidden("Admin permission required"));
+    }
     if !matches!(
         body.role_type.as_str(),
         "global" | "individual" | "group_scoped"

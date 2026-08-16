@@ -640,16 +640,17 @@ where
         })?;
 
         // 強制登出檢查：比對 DB 的 token_version，不符則拒絕
-        let ver: Option<(i32,)> = sqlx::query_as("SELECT token_version FROM users WHERE id = ?")
-            .bind(claims.sub)
-            .fetch_optional(&state.pool)
-            .await
-            .map_err(|_| ApiError {
-                status: StatusCode::UNAUTHORIZED,
-                message: "Invalid token".into(),
-            })?;
+        let ver: Option<(i32, i8)> =
+            sqlx::query_as("SELECT token_version, status FROM users WHERE id = ?")
+                .bind(claims.sub)
+                .fetch_optional(&state.pool)
+                .await
+                .map_err(|_| ApiError {
+                    status: StatusCode::UNAUTHORIZED,
+                    message: "Invalid token".into(),
+                })?;
         match ver {
-            Some((db_ver,)) if db_ver == claims.ver => {}
+            Some((db_ver, status)) if db_ver == claims.ver && status != 0 => {}
             _ => {
                 return Err(ApiError {
                     status: StatusCode::UNAUTHORIZED,
@@ -694,13 +695,14 @@ where
         }
 
         // 強制登出檢查
-        let ver: Option<(i32,)> = sqlx::query_as("SELECT token_version FROM users WHERE id = ?")
-            .bind(claims.sub)
-            .fetch_optional(&app_state.pool)
-            .await
-            .map_err(|_| ApiError::unauthorized("Invalid token"))?;
+        let ver: Option<(i32, i8)> =
+            sqlx::query_as("SELECT token_version, status FROM users WHERE id = ?")
+                .bind(claims.sub)
+                .fetch_optional(&app_state.pool)
+                .await
+                .map_err(|_| ApiError::unauthorized("Invalid token"))?;
         match ver {
-            Some((db_ver,)) if db_ver == claims.ver => {}
+            Some((db_ver, status)) if db_ver == claims.ver && status != 0 => {}
             _ => return Err(ApiError::unauthorized("Invalid token")),
         }
 
@@ -758,13 +760,14 @@ where
         })?;
 
         // 強制登出檢查
-        let ver: Option<(i32,)> = sqlx::query_as("SELECT token_version FROM users WHERE id = ?")
-            .bind(claims.sub)
-            .fetch_optional(&app_state.pool)
-            .await
-            .map_err(|_| ApiError::unauthorized("Invalid token"))?;
+        let ver: Option<(i32, i8)> =
+            sqlx::query_as("SELECT token_version, status FROM users WHERE id = ?")
+                .bind(claims.sub)
+                .fetch_optional(&app_state.pool)
+                .await
+                .map_err(|_| ApiError::unauthorized("Invalid token"))?;
         match ver {
-            Some((db_ver,)) if db_ver == claims.ver => {}
+            Some((db_ver, status)) if db_ver == claims.ver && status != 0 => {}
             _ => return Err(ApiError::unauthorized("Invalid token")),
         }
 
@@ -883,6 +886,87 @@ pub async fn load_scope(pool: &MySqlPool, user_id: i64, is_admin: bool) -> Scope
         }
     }
     info
+}
+
+/// 確認目標使用者位於目前委派角色可管理的 scope。
+/// 非管理員永遠不可管理真正的系統管理員帳號。
+pub async fn require_user_in_scope(
+    pool: &MySqlPool,
+    actor_id: i64,
+    is_admin: bool,
+    target_guid: &str,
+) -> Result<i64, ApiError> {
+    let target: Option<(i64, Option<i64>, bool)> =
+        sqlx::query_as("SELECT id, group_id, is_admin FROM users WHERE guid = ?")
+            .bind(target_guid)
+            .fetch_optional(pool)
+            .await?;
+    let Some((target_id, target_group_id, target_is_admin)) = target else {
+        return Err(ApiError::not_found("使用者不存在"));
+    };
+    if is_admin {
+        return Ok(target_id);
+    }
+    if target_is_admin {
+        return Err(ApiError::forbidden("Insufficient permission"));
+    }
+    let scope = load_scope(pool, actor_id, false).await;
+    if scope.has_global {
+        return Ok(target_id);
+    }
+    let self_allowed =
+        target_id == actor_id && (scope.has_individual || scope.user_group_ids.is_empty());
+    let group_allowed =
+        target_group_id.is_some_and(|group_id| scope.user_group_ids.contains(&group_id));
+    if self_allowed || group_allowed {
+        Ok(target_id)
+    } else {
+        Err(ApiError::forbidden("Insufficient permission"))
+    }
+}
+
+/// 確認目標設備位於目前委派角色可管理的 scope。
+pub async fn require_device_in_scope(
+    pool: &MySqlPool,
+    actor_id: i64,
+    is_admin: bool,
+    target_guid: &str,
+) -> Result<i64, ApiError> {
+    type DeviceScopeTarget = (i64, Option<i64>, Option<i64>, Option<i64>);
+    let target: Option<DeviceScopeTarget> = sqlx::query_as(
+        "SELECT d.id, d.owner_user_id, d.device_group_id, u.group_id
+         FROM devices d
+         LEFT JOIN users u ON u.id = d.owner_user_id
+         WHERE d.guid = ?",
+    )
+    .bind(target_guid)
+    .fetch_optional(pool)
+    .await?;
+    let Some((target_id, owner_user_id, device_group_id, owner_group_id)) = target else {
+        return Err(ApiError::not_found("設備不存在"));
+    };
+    if is_admin {
+        return Ok(target_id);
+    }
+    let scope = load_scope(pool, actor_id, false).await;
+    if scope.has_global {
+        return Ok(target_id);
+    }
+    let has_explicit_scope = scope.has_individual
+        || !scope.device_group_ids.is_empty()
+        || !scope.user_group_ids.is_empty()
+        || scope.include_unassigned;
+    let own_allowed =
+        owner_user_id == Some(actor_id) && (scope.has_individual || !has_explicit_scope);
+    let device_group_allowed =
+        device_group_id.is_some_and(|id| scope.device_group_ids.contains(&id));
+    let owner_group_allowed = owner_group_id.is_some_and(|id| scope.user_group_ids.contains(&id));
+    let unassigned_allowed = owner_user_id.is_none() && scope.include_unassigned;
+    if own_allowed || device_group_allowed || owner_group_allowed || unassigned_allowed {
+        Ok(target_id)
+    } else {
+        Err(ApiError::forbidden("Insufficient permission"))
+    }
 }
 
 /// 檢查非管理員是否有指定權限；管理員一律通過。無權限回 Err(forbidden)。
