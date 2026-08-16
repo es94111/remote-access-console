@@ -1,0 +1,48 @@
+name: Fix nanoid lockfile
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/fix-nanoid-lock.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Repair package lock
+        working-directory: web
+        run: npm audit fix --package-lock-only
+
+      - name: Verify clean install
+        working-directory: web
+        run: npm ci
+
+      - name: Verify high-severity audit
+        working-directory: web
+        run: npm audit --audit-level=high
+
+      - name: Commit repaired lockfile
+        run: |
+          if git diff --quiet -- web/package-lock.json; then
+            echo "package-lock.json did not change"
+            exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add web/package-lock.json
+          git commit -m "fix(web): update vulnerable nanoid lockfile"
+          git push origin HEAD:main
