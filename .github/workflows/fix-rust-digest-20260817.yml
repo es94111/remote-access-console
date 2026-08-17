@@ -1,0 +1,70 @@
+name: Fix Rust digest compatibility
+
+on:
+  push:
+    branches: [chore/update-dependencies-20260817]
+    paths: [.github/workflows/fix-rust-digest-20260817.yml]
+
+permissions:
+  contents: write
+
+jobs:
+  fix-and-validate:
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8
+        env:
+          MYSQL_ROOT_PASSWORD: testroot
+          MYSQL_DATABASE: rustdesk_test
+          MYSQL_USER: test
+          MYSQL_PASSWORD: testpass
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+    defaults:
+      run:
+        working-directory: api
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: chore/update-dependencies-20260817
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy,rustfmt
+      - name: Replace deprecated GenericArray slice access
+        shell: bash
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          path = Path('src/routes/client.rs')
+          text = path.read_text()
+          old = 'if digest.as_slice() != expected.as_slice() {'
+          new = 'if &digest[..] != expected.as_slice() {'
+          if old not in text:
+              raise SystemExit('Expected deprecated digest comparison not found')
+          path.write_text(text.replace(old, new, 1))
+          PY
+      - name: Rustfmt
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Tests
+        env:
+          DATABASE_URL: mysql://test:testpass@127.0.0.1:3306/rustdesk_test
+        run: cargo test --all-targets
+      - name: Commit validated source fix
+        shell: bash
+        working-directory: .
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git rm .github/workflows/fix-rust-digest-20260817.yml
+          git add api/src/routes/client.rs
+          git commit -m "fix(api): remove deprecated digest slice access"
+          git push origin HEAD:chore/update-dependencies-20260817
