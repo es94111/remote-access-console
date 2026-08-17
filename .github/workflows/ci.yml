@@ -12,21 +12,6 @@ jobs:
   rust:
     name: Rust API
     runs-on: [self-hosted, Linux, X64]
-    services:
-      mysql:
-        image: mysql:8
-        env:
-          MYSQL_ROOT_PASSWORD: testroot
-          MYSQL_DATABASE: rustdesk_test
-          MYSQL_USER: test
-          MYSQL_PASSWORD: testpass
-        ports:
-          - 3306:3306
-        options: >-
-          --health-cmd="mysqladmin ping"
-          --health-interval=5s
-          --health-timeout=5s
-          --health-retries=20
     steps:
       - name: Checkout repository
         shell: bash
@@ -43,6 +28,75 @@ jobs:
           git -c http.extraheader="AUTHORIZATION: basic $auth" fetch --no-tags --prune --depth=1 origin "$GITHUB_REF"
           git checkout --force --detach "$GITHUB_SHA" 2>/dev/null || git checkout --force --detach FETCH_HEAD
           git clean -ffdx
+
+      - name: Set up native MySQL
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # GitHub Actions service containers require Docker.  On this
+          # self-hosted Ubuntu runner we install/start MySQL directly instead.
+          if ! command -v mysqld >/dev/null 2>&1; then
+            if ! sudo -n true 2>/dev/null; then
+              echo "MySQL is not installed and the runner user does not have passwordless sudo." >&2
+              echo "Install mysql-server once on the runner, or allow passwordless sudo for apt." >&2
+              exit 1
+            fi
+            sudo apt-get update
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y mysql-server mysql-client
+          fi
+
+          if command -v systemctl >/dev/null 2>&1; then
+            sudo systemctl start mysql 2>/dev/null || sudo systemctl start mariadb 2>/dev/null || true
+          fi
+          if ! mysqladmin ping --silent >/dev/null 2>&1; then
+            sudo service mysql start 2>/dev/null || sudo service mariadb start 2>/dev/null || true
+          fi
+
+          # Wait for the local server to accept connections.
+          for i in {1..30}; do
+            if sudo mysqladmin ping --silent >/dev/null 2>&1 || sudo mariadb-admin ping --silent >/dev/null 2>&1; then
+              break
+            fi
+            if [ "$i" -eq 30 ]; then
+              echo "MySQL/MariaDB did not become ready." >&2
+              exit 1
+            fi
+            sleep 2
+          done
+
+          if command -v mysql >/dev/null 2>&1; then
+            db_admin=(sudo mysql)
+          elif command -v mariadb >/dev/null 2>&1; then
+            db_admin=(sudo mariadb)
+          else
+            echo "No MySQL-compatible client found." >&2
+            exit 1
+          fi
+
+          "${db_admin[@]}" <<'SQL'
+          DROP DATABASE IF EXISTS rustdesk_test;
+          CREATE DATABASE rustdesk_test CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+          DROP USER IF EXISTS 'test'@'127.0.0.1';
+          DROP USER IF EXISTS 'test'@'localhost';
+          CREATE USER 'test'@'127.0.0.1' IDENTIFIED BY 'testpass';
+          CREATE USER 'test'@'localhost' IDENTIFIED BY 'testpass';
+          GRANT ALL PRIVILEGES ON rustdesk_test.* TO 'test'@'127.0.0.1';
+          GRANT ALL PRIVILEGES ON rustdesk_test.* TO 'test'@'localhost';
+          FLUSH PRIVILEGES;
+          SQL
+
+          for i in {1..30}; do
+            if mysqladmin --protocol=tcp -h127.0.0.1 -utest -ptestpass ping --silent >/dev/null 2>&1; then
+              mysql --protocol=tcp -h127.0.0.1 -utest -ptestpass -e 'SELECT VERSION();'
+              exit 0
+            fi
+            if [ "$i" -eq 30 ]; then
+              echo "Test database user could not connect to MySQL." >&2
+              exit 1
+            fi
+            sleep 1
+          done
 
       - name: Set up stable Rust
         shell: bash
