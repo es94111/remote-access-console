@@ -55,8 +55,8 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Tests
         env:
-          DATABASE_URL: mysql://test:testpass@127.0.0.1:3306/rustdesk_test
-        run: cargo test --all-targets
+          TEST_DATABASE_URL: mysql://test:testpass@127.0.0.1:3306/rustdesk_test
+        run: cargo test --all-targets -- --test-threads=1
       - name: Commit validated source fix
         shell: bash
         working-directory: .
