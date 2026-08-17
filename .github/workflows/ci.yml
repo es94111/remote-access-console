@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   rust:
     name: Rust API
@@ -24,49 +27,130 @@ jobs:
           --health-interval=5s
           --health-timeout=5s
           --health-retries=20
-    defaults:
-      run:
-        working-directory: api
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: api
+      - name: Checkout repository
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git init
+          git remote remove origin 2>/dev/null || true
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          git -c http.extraheader="AUTHORIZATION: basic $auth" fetch --no-tags --prune --depth=1 origin "$GITHUB_REF"
+          git checkout --force --detach "$GITHUB_SHA" 2>/dev/null || git checkout --force --detach FETCH_HEAD
+          git clean -ffdx
+
+      - name: Set up stable Rust
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          if ! command -v rustup >/dev/null 2>&1; then
+            command -v curl >/dev/null 2>&1 || { echo "curl is required to install Rust" >&2; exit 1; }
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install stable --profile minimal --component clippy --component rustfmt
+          rustup default stable
+          rustc --version
+          cargo --version
+          cargo clippy --version
+          rustfmt --version
+
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        shell: bash
+        run: cd api && cargo clippy --all-targets -- -D warnings
+
       - name: Fmt check
-        run: cargo fmt --check
+        shell: bash
+        run: cd api && cargo fmt --check
+
       - name: Unit tests
-        run: cargo test --lib
+        shell: bash
+        run: cd api && cargo test --lib
+
       - name: Integration tests
+        shell: bash
         env:
           TEST_DATABASE_URL: mysql://test:testpass@127.0.0.1:3306/rustdesk_test
-        run: cargo test --test api_test -- --test-threads=1
+        run: cd api && cargo test --test api_test -- --test-threads=1
+
       - name: Install cargo-audit
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-audit
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          if ! command -v cargo-audit >/dev/null 2>&1; then
+            cargo install cargo-audit --locked
+          fi
+          cargo audit --version
+
       - name: Audit dependencies
-        run: cargo audit
+        shell: bash
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cd api
+          cargo audit
 
   web:
     name: Web admin
     runs-on: [self-hosted, Linux, X64]
-    defaults:
-      run:
-        working-directory: web
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-      - run: npm ci
-      - run: npm run lint
-      - run: npm run build
+      - name: Checkout repository
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git init
+          git remote remove origin 2>/dev/null || true
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          git -c http.extraheader="AUTHORIZATION: basic $auth" fetch --no-tags --prune --depth=1 origin "$GITHUB_REF"
+          git checkout --force --detach "$GITHUB_SHA" 2>/dev/null || git checkout --force --detach FETCH_HEAD
+          git clean -ffdx
+
+      - name: Set up Node.js 22
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v curl >/dev/null 2>&1 || { echo "curl is required to install Node.js" >&2; exit 1; }
+          base_url="https://nodejs.org/dist/latest-v22.x"
+          sums="$(curl -fsSL "$base_url/SHASUMS256.txt")"
+          archive="$(printf '%s\n' "$sums" | awk '$2 ~ /^node-v[0-9.]+-linux-x64\.tar\.xz$/ {print $2; exit}')"
+          checksum="$(printf '%s\n' "$sums" | awk -v archive="$archive" '$2 == archive {print $1; exit}')"
+          test -n "$archive"
+          test -n "$checksum"
+          archive_path="$RUNNER_TEMP/$archive"
+          install_dir="$RUNNER_TEMP/node22"
+          curl -fsSL "$base_url/$archive" -o "$archive_path"
+          printf '%s  %s\n' "$checksum" "$archive_path" | sha256sum -c -
+          rm -rf "$install_dir"
+          mkdir -p "$install_dir"
+          tar -xJf "$archive_path" -C "$install_dir" --strip-components=1
+          echo "$install_dir/bin" >> "$GITHUB_PATH"
+          export PATH="$install_dir/bin:$PATH"
+          node --version
+          npm --version
+
+      - name: Install dependencies
+        shell: bash
+        run: cd web && npm ci
+
+      - name: Lint
+        shell: bash
+        run: cd web && npm run lint
+
+      - name: Build
+        shell: bash
+        run: cd web && npm run build
+
       - name: Audit dependencies
-        run: npm audit --audit-level=high
+        shell: bash
+        run: cd web && npm audit --audit-level=high
