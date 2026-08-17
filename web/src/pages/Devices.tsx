@@ -11,6 +11,19 @@ const KIND_LABEL: Record<string, string> = {
   conn: '連線', file: '檔案', alarm: '警報', console: '主控台',
 };
 
+// 與後端總覽頁一致：最近 5 分鐘有心跳的設備視為線上。
+const ONLINE_WINDOW_MS = 5 * 60 * 1000;
+const SERVER_UTC_RE = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?$/;
+
+function isDeviceOnline(lastOnline: string | null, now: number): boolean {
+  if (!lastOnline) return false;
+  const value = SERVER_UTC_RE.test(lastOnline)
+    ? `${lastOnline.replace(' ', 'T')}Z`
+    : lastOnline;
+  const elapsed = now - Date.parse(value);
+  return !Number.isNaN(elapsed) && elapsed <= ONLINE_WINDOW_MS;
+}
+
 export default function Devices() {
   const [devices, setDevices] = useState<Device[]>([]);
   const [deviceGroups, setDeviceGroups] = useState<DeviceGroup[]>([]);
@@ -22,6 +35,7 @@ export default function Devices() {
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState('');
   const [search, setSearch] = useState('');
+  const [now, setNow] = useState(() => Date.now());
   const timezone = useTimezone();
 
   const load = useCallback(async (q?: string) => {
@@ -42,6 +56,12 @@ export default function Devices() {
   }, []);
 
   useEffect(() => { load(); }, [load]);
+
+  // 讓線上標示在頁面停留時也能隨 5 分鐘門檻更新。
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 30_000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   async function run(fn: () => Promise<unknown>, fallback: string) {
     setActionError('');
@@ -79,7 +99,8 @@ export default function Devices() {
   const assignGroup = (d: Device, groupGuid: string) =>
     run(() => api.assignDeviceGroup(d.guid, groupGuid), '指派設備群組失敗');
 
-  const onlineCount = devices.filter((d) => d.status !== 0).length;
+  const onlineCount = devices.filter((d) => isDeviceOnline(d.last_online, now)).length;
+  const enabledCount = devices.filter((d) => d.status !== 0).length;
 
   return (
     <>
@@ -97,7 +118,7 @@ export default function Devices() {
 
       <Card
         title="設備清單"
-        description={loading ? undefined : `共 ${devices.length} 台，其中 ${onlineCount} 台為啟用狀態`}
+        description={loading ? undefined : `共 ${devices.length} 台，其中 ${onlineCount} 台在線上、${enabledCount} 台為啟用狀態`}
         flush
       >
         <div className="card__toolbar">
@@ -145,6 +166,7 @@ export default function Devices() {
                   <th scope="col">平台</th>
                   <th scope="col">群組</th>
                   <th scope="col">最後上線</th>
+                  <th scope="col">連線</th>
                   <th scope="col">狀態</th>
                   <th scope="col" className="table__actions">操作</th>
                 </tr>
@@ -174,6 +196,11 @@ export default function Devices() {
                     </td>
                     <td className="table__time">
                       {d.last_online ? formatDateTime(d.last_online, timezone) : '從未上線'}
+                    </td>
+                    <td>
+                      <StatusBadge tone={isDeviceOnline(d.last_online, now) ? 'success' : 'neutral'}>
+                        {isDeviceOnline(d.last_online, now) ? '線上' : '離線'}
+                      </StatusBadge>
                     </td>
                     <td>
                       <StatusBadge tone={d.status === 0 ? 'danger' : 'success'}>
