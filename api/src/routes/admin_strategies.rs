@@ -8,7 +8,7 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::{require_perm, AppState, ConsoleUser};
+use super::{AppState, Session};
 use crate::error::ApiError;
 
 #[derive(Serialize, sqlx::FromRow)]
@@ -38,9 +38,9 @@ pub struct AssignReq {
 /// 列出所有策略。
 pub async fn list_strategies(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
 ) -> Result<Json<Vec<Strategy>>, ApiError> {
-    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "strategies:list").await?;
+    let _ = session.require_perm(&state.pool, "strategies:list").await?;
     let rows: Vec<Strategy> =
         sqlx::query_as("SELECT guid, name, enabled, settings FROM strategies ORDER BY id")
             .fetch_all(&state.pool)
@@ -51,16 +51,12 @@ pub async fn list_strategies(
 /// 建立策略。
 pub async fn create_strategy(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Json(body): Json<CreateStrategyReq>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(
-        &state.pool,
-        user.0.sub,
-        user.0.is_admin,
-        "strategies:create",
-    )
-    .await?;
+    let _ = session
+        .require_perm(&state.pool, "strategies:create")
+        .await?;
     if body.name.trim().is_empty() {
         return Err(ApiError::bad_request("name 不能為空"));
     }
@@ -82,7 +78,7 @@ pub async fn create_strategy(
         .await?;
     super::log_console(
         &state.pool,
-        user.0.sub,
+        session.sub,
         "strategy_create",
         &format!("建立策略 {}", body.name.trim()),
     )
@@ -93,17 +89,13 @@ pub async fn create_strategy(
 /// 更新策略（含 enabled）。
 pub async fn update_strategy(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Path(guid): Path<String>,
     Json(body): Json<CreateStrategyReq>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(
-        &state.pool,
-        user.0.sub,
-        user.0.is_admin,
-        "strategies:update",
-    )
-    .await?;
+    let _ = session
+        .require_perm(&state.pool, "strategies:update")
+        .await?;
     let settings = if body.settings.trim().is_empty() {
         "{}".to_string()
     } else {
@@ -124,7 +116,7 @@ pub async fn update_strategy(
     }
     super::log_console(
         &state.pool,
-        user.0.sub,
+        session.sub,
         "strategy_update",
         &format!("更新策略 {}", body.name.trim()),
     )
@@ -135,16 +127,12 @@ pub async fn update_strategy(
 /// 刪除策略（指派關係會因 FK CASCADE 自動清除）。
 pub async fn delete_strategy(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Path(guid): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(
-        &state.pool,
-        user.0.sub,
-        user.0.is_admin,
-        "strategies:delete",
-    )
-    .await?;
+    let _ = session
+        .require_perm(&state.pool, "strategies:delete")
+        .await?;
     let res = sqlx::query("DELETE FROM strategies WHERE guid = ?")
         .bind(&guid)
         .execute(&state.pool)
@@ -154,7 +142,7 @@ pub async fn delete_strategy(
     }
     super::log_console(
         &state.pool,
-        user.0.sub,
+        session.sub,
         "strategy_delete",
         &format!("刪除策略 {guid}"),
     )
@@ -165,17 +153,13 @@ pub async fn delete_strategy(
 /// 複製策略：以新名稱建立相同設定的新策略（不複製指派關係）。
 pub async fn duplicate_strategy(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Path(guid): Path<String>,
     Json(body): Json<DuplicateStrategyReq>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(
-        &state.pool,
-        user.0.sub,
-        user.0.is_admin,
-        "strategies:create",
-    )
-    .await?;
+    let _ = session
+        .require_perm(&state.pool, "strategies:create")
+        .await?;
     let src: Option<(String, bool, String)> =
         sqlx::query_as("SELECT name, enabled, settings FROM strategies WHERE guid = ?")
             .bind(&guid)
@@ -199,7 +183,7 @@ pub async fn duplicate_strategy(
         .await?;
     super::log_console(
         &state.pool,
-        user.0.sub,
+        session.sub,
         "strategy_duplicate",
         &format!("複製策略 {guid} 為 {new_name}"),
     )
@@ -216,17 +200,13 @@ pub struct DuplicateStrategyReq {
 /// 指派策略給使用者/設備/設備群組。每個目標同時只受一個策略管理。
 pub async fn assign_strategy(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Path(guid): Path<String>,
     Json(body): Json<AssignReq>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(
-        &state.pool,
-        user.0.sub,
-        user.0.is_admin,
-        "strategies:update",
-    )
-    .await?;
+    let _ = session
+        .require_perm(&state.pool, "strategies:update")
+        .await?;
     let strategy_id: (i64,) = sqlx::query_as("SELECT id FROM strategies WHERE guid = ?")
         .bind(&guid)
         .fetch_optional(&state.pool)
@@ -282,7 +262,7 @@ pub async fn assign_strategy(
     }
     super::log_console(
         &state.pool,
-        user.0.sub,
+        session.sub,
         "strategy_assign",
         &format!(
             "指派策略 {guid} 給 {} {}",
@@ -296,17 +276,13 @@ pub async fn assign_strategy(
 /// 移除指派。
 pub async fn unassign_strategy(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Path(guid): Path<String>,
     Json(body): Json<AssignReq>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(
-        &state.pool,
-        user.0.sub,
-        user.0.is_admin,
-        "strategies:update",
-    )
-    .await?;
+    let _ = session
+        .require_perm(&state.pool, "strategies:update")
+        .await?;
     match body.target_type.as_str() {
         "user" => {
             let uid: (i64,) = sqlx::query_as("SELECT id FROM users WHERE guid = ?")
@@ -344,7 +320,7 @@ pub async fn unassign_strategy(
     }
     super::log_console(
         &state.pool,
-        user.0.sub,
+        session.sub,
         "strategy_unassign",
         &format!(
             "移除策略 {guid} 對 {} {} 的指派",
@@ -358,10 +334,10 @@ pub async fn unassign_strategy(
 /// 查詢某策略目前的指派對象。
 pub async fn list_assignments(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Path(guid): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "strategies:list").await?;
+    let _ = session.require_perm(&state.pool, "strategies:list").await?;
     let sid: (i64,) = sqlx::query_as("SELECT id FROM strategies WHERE guid = ?")
         .bind(&guid)
         .fetch_optional(&state.pool)
@@ -392,9 +368,9 @@ pub async fn list_assignments(
 /// 可用的用戶端設定鍵目錄（供前端勾選/填寫）。
 pub async fn catalog(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "strategies:list").await?;
+    let _ = session.require_perm(&state.pool, "strategies:list").await?;
     // 常見的用戶端設定鍵（對應 RustDesk 用戶端「安全/其他」設定）
     Ok(Json(json!({
         "options": [

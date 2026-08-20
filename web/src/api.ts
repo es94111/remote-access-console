@@ -293,8 +293,11 @@ export const api = {
   listApiTokens() {
     return request<ApiToken[]>('/admin/api-tokens');
   },
-  createApiToken(name: string) {
-    return request<{ guid: string; name: string; token: string }>('/admin/api-tokens', { method: 'POST', body: JSON.stringify({ name }) });
+  createApiToken(name: string, permissions?: string[], expires_at?: string) {
+    return request<{ guid: string; name: string; token: string; permissions: string }>('/admin/api-tokens', {
+      method: 'POST',
+      body: JSON.stringify({ name, permissions, expires_at }),
+    });
   },
   deleteApiToken(guid: string) {
     return request<unknown>(`/admin/api-tokens/${guid}`, { method: 'DELETE' });
@@ -906,6 +909,8 @@ export interface ApiToken {
   name: string;
   created_at: string;
   last_used_at: string | null;
+  permissions: string;
+  expires_at: string | null;
 }
 
 export interface DeploymentPreset {

@@ -753,6 +753,17 @@ pub async fn ab_set(
 /// 因此此端點刻意不做 JWT 驗證，僅以 body 內的設備 id/uuid 對應設備。
 /// 設備擁有者仍由登入流程的 register_device 設定，此處不會改寫既有的擁有者；
 /// 心跳 body 不含 name，故名稱只在首次建立時以 guid 暫代，之後由登入流程補上。
+/// 設備是否已被管理端停用（status=0）。停用設備不回寫 last_online，
+/// 避免停用後又因心跳/登入復活為在線狀態。
+async fn device_is_disabled(pool: &sqlx::MySqlPool, guid: &str) -> bool {
+    let row: Option<(i8,)> = sqlx::query_as("SELECT status FROM devices WHERE guid = ?")
+        .bind(guid)
+        .fetch_optional(pool)
+        .await
+        .unwrap_or(None);
+    matches!(row, Some((0,)))
+}
+
 pub async fn heartbeat(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,
@@ -760,6 +771,10 @@ pub async fn heartbeat(
 ) -> Result<Json<Value>, ApiError> {
     let guid = body["id"].as_str().or_else(|| body["uuid"].as_str());
     if let Some(guid) = guid {
+        // 停用設備：不更新 last_online / 不復活。協定上仍回成功避免用戶端重試。
+        if device_is_disabled(&state.pool, guid).await {
+            return Ok(Json(json!({})));
+        }
         let os = body["os"].as_str().unwrap_or("").to_string();
         let platform = body["platform"].as_str().unwrap_or("").to_string();
         let name = body["name"].as_str().unwrap_or("").to_string();
@@ -811,6 +826,10 @@ pub async fn sysinfo(
 ) -> Result<String, ApiError> {
     let guid = body["id"].as_str().or_else(|| body["uuid"].as_str());
     if let Some(guid) = guid {
+        // 停用設備：不更新 last_online、不復活。回傳成功字串維持協定。
+        if device_is_disabled(&state.pool, guid).await {
+            return Ok("SYSINFO_UPDATED".to_string());
+        }
         let os = body["os"].as_str().unwrap_or("").to_string();
         let platform = body["platform"].as_str().unwrap_or("").to_string();
         let name = body["name"].as_str().unwrap_or("").to_string();
@@ -1049,11 +1068,11 @@ pub async fn switch_grant(
 // ---------- 設備註冊（CLI / 部署 token） ----------
 
 /// 解析 `Authorization: Bearer <token>`：先試使用者 JWT，再試 API token。
-/// 回傳 (user_id, is_admin)。API token 以建立者（created_by）的使用者身分執行。
+/// 回傳 `Session`。API token 以建立者（created_by）身分 + token 權限執行。
 async fn resolve_bearer_identity(
     state: &AppState,
     headers: &HeaderMap,
-) -> Result<(i64, bool), ApiError> {
+) -> Result<super::Session, ApiError> {
     let header = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -1074,31 +1093,26 @@ async fn resolve_bearer_identity(
                 .map_err(|_| ApiError::unauthorized("Invalid token"))?;
         match ver {
             Some((db_ver, status)) if db_ver == claims.ver && status != 0 => {
-                return Ok((claims.sub, claims.is_admin));
+                return Ok(super::Session {
+                    sub: claims.sub,
+                    is_admin: claims.is_admin,
+                    token_perms: None,
+                });
             }
             _ => return Err(ApiError::unauthorized("Invalid token")),
         }
     }
-    // 再試 API token
-    if let Some(token_id) = super::admin_apitokens::verify_api_token(&state.pool, token).await {
+    // 再試 API token（resolve_api_token 已檢查 hash、過期、建立者是否停用）
+    if let Some(s) = super::admin_apitokens::resolve_api_token(&state.pool, token).await {
         let _ = sqlx::query("UPDATE api_tokens SET last_used_at = NOW() WHERE id = ?")
-            .bind(token_id)
+            .bind(s.token_id)
             .execute(&state.pool)
             .await;
-        let created_by: Option<(i64, bool, i8)> = sqlx::query_as(
-            "SELECT u.id, u.is_admin, u.status
-             FROM api_tokens t JOIN users u ON u.id = t.created_by
-             WHERE t.id = ?",
-        )
-        .bind(token_id)
-        .fetch_optional(&state.pool)
-        .await
-        .map_err(|_| ApiError::unauthorized("Invalid token"))?;
-        if let Some((uid, is_admin, status)) = created_by {
-            if status != 0 {
-                return Ok((uid, is_admin));
-            }
-        }
+        return Ok(super::Session {
+            sub: s.user_id,
+            is_admin: s.is_admin,
+            token_perms: Some(s.permissions),
+        });
     }
     Err(ApiError::unauthorized("Invalid token"))
 }
@@ -1145,10 +1159,12 @@ pub async fn devices_cli(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    let (user_id, is_admin) = resolve_bearer_identity(&state, &headers).await?;
-    let _ = super::require_perm(&state.pool, user_id, is_admin, "devices:update_group").await?;
-    let guid = find_or_create_cli_device(&state, &body, user_id).await?;
-    super::require_device_in_scope(&state.pool, user_id, is_admin, &guid).await?;
+    let session = resolve_bearer_identity(&state, &headers).await?;
+    session
+        .require_perm(&state.pool, "devices:update_group")
+        .await?;
+    let guid = find_or_create_cli_device(&state, &body, session.sub).await?;
+    session.require_device_in_scope(&state.pool, &guid).await?;
 
     // 指派使用者
     if let Some(name) = body["user_name"]
@@ -1261,7 +1277,7 @@ pub async fn devices_cli(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let ab = find_or_create_ab(&state, user_id).await?;
+        let ab = find_or_create_ab(&state, session.sub).await?;
         let ab_id = ab.id;
         sqlx::query("UPDATE address_books SET name = ?, is_shared = TRUE WHERE id = ?")
             .bind(ab_name)
@@ -1358,7 +1374,7 @@ pub async fn devices_deploy(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    let (user_id, _is_admin) = resolve_bearer_identity(&state, &headers).await?;
+    let session = resolve_bearer_identity(&state, &headers).await?;
 
     // 「Require deployment for new devices」開關：關閉時回 NOT_ENABLED
     let require_deploy = super::admin_settings::get_setting(&state.pool, "require_deploy")
@@ -1404,11 +1420,11 @@ pub async fn devices_deploy(
     )
     .bind(&guid)
     .bind(&name)
-    .bind(user_id)
+    .bind(session.sub)
     .bind(note)
     .execute(&state.pool)
     .await?;
-    let _ = apply_deployment_preset(&state, user_id, &guid, &preset).await;
+    let _ = apply_deployment_preset(&state, session.sub, &guid, &preset).await;
 
     Ok(Json(json!({ "result": "OK" })))
 }
@@ -1654,6 +1670,10 @@ async fn register_device(state: &AppState, user: &User, body: &LoginRequest) {
         body.id.clone()
     };
     if guid.is_empty() {
+        return;
+    }
+    // 停用設備：不更新 last_online、不重新指派擁有者，維持停用狀態。
+    if device_is_disabled(&state.pool, &guid).await {
         return;
     }
     let device_info = body.deviceInfo.clone().unwrap_or(json!({}));

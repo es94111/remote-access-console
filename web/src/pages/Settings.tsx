@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
-  api, ApiToken, ClientBundleRequest, ClientConfigPayload, DeploymentPreset, EmailLog, LdapConfig, LoginPolicy, OidcConfig, OtherSwitches, RelayGeoipStatus, RelayServer, SamlConfig, SmtpConfig,
+  api, ApiToken, ClientBundleRequest, ClientConfigPayload, DeploymentPreset, EmailLog, LdapConfig, LoginPolicy, OidcConfig, OtherSwitches, PermCatalog, RelayGeoipStatus, RelayServer, SamlConfig, SmtpConfig,
 } from '../api';
 import Icon, { type IconName } from '../components/Icon';
 import { Alert, ErrorState } from '../components/Feedback';
 import { CheckField, Field, SelectField, SubmitButton } from '../components/Form';
+import PermissionGrid from '../components/PermissionGrid';
 import { Card, PageHeader, StatusBadge } from '../components/Page';
 import { formatDateTime, TIMEZONE_OPTIONS, useTimezone } from '../timezone';
 import { setTimezoneLocal } from '../api';
@@ -119,6 +120,9 @@ export default function Settings() {
   const [tokenName, setTokenName] = useState('');
   const [newToken, setNewToken] = useState('');
   const [copied, setCopied] = useState(false);
+  const [permCatalog, setPermCatalog] = useState<PermCatalog>({ groups: [] });
+  const [tokenPerms, setTokenPerms] = useState<Set<string>>(new Set());
+  const [tokenExpiry, setTokenExpiry] = useState('');
   // 用戶端配置字串與 hbbs 公鑰
   const [hbbsKey, setHbbsKey] = useState('');
   const [clientConfig, setClientConfig] = useState<ClientConfigPayload | null>(null);
@@ -140,7 +144,7 @@ export default function Settings() {
     setLoading(true);
     setLoadError('');
     try {
-      const [ret, tf, pol, sm, oi, sa, br, ld, ot, pr, tk, el, rl, rg, cc] = await Promise.all([
+      const [ret, tf, pol, sm, oi, sa, br, ld, ot, pr, tk, el, rl, rg, cc, cat] = await Promise.all([
         api.getAuditRetention(), api.getTfaEnforced(), api.getLoginPolicy(), api.getSmtpConfig(),
         api.getOidcConfig(), api.getSamlConfig().catch(() => ({
           saml_enabled: false, saml_entity_id: '', saml_idp_metadata_url: '', saml_idp_sso_url: '', saml_acs_url: '', saml_display_name: 'SAML SSO', has_cert: false,
@@ -150,6 +154,7 @@ export default function Settings() {
         api.getRelayConfig().catch(() => ({ servers: [], hbbs_command: '' })),
         api.getRelayGeoipStatus().catch(() => null),
         api.getClientConfig().catch(() => null),
+        api.listPermCatalog().catch(() => ({ groups: [] })),
       ]);
       setDays(ret.audit_retention_days);
       setTfaEnforced(tf.tfa_enforced);
@@ -163,6 +168,7 @@ export default function Settings() {
       setPreset(pr);
       setTokens(tk);
       setEmailLogs(el.logs);
+      setPermCatalog(cat);
       setRelayServers(rl.servers);
       setRelayHbbsCommand(rl.hbbs_command);
       setRelayGeoip(rg);
@@ -402,8 +408,11 @@ export default function Settings() {
   });
   const createToken = submitter('apiToken', async () => {
     if (!tokenName.trim()) throw new Error('請輸入 Token 名稱');
-    const created = await api.createApiToken(tokenName.trim());
+    const perms = Array.from(tokenPerms);
+    const created = await api.createApiToken(tokenName.trim(), perms, tokenExpiry || undefined);
     setTokenName('');
+    setTokenPerms(new Set());
+    setTokenExpiry('');
     setNewToken(created.token);
     setCopied(false);
     setTokens(await api.listApiTokens());
@@ -853,14 +862,32 @@ export default function Settings() {
           </SettingsCategoryGroup>
 
           <SettingsCategoryGroup active={activeCategory === 'security'}>
-        <Card title="API Token" description="提供外部系統以唯讀方式查詢審計日誌。明文只在建立後顯示一次。">
+        <Card title="API Token" description="提供外部系統以程式化方式存取 API（查詢審計日誌、管理資源）。明文只在建立後顯示一次。">
           {newToken && <Alert tone="warning"><div className="stack"><strong>請立即複製 Token，關閉或重新整理後無法再次查看。</strong><div className="secret-block">{newToken}</div><button type="button" className="btn btn--sm" onClick={async () => { await navigator.clipboard.writeText(newToken); setCopied(true); }}><Icon name="copy" size={14} />{copied ? '已複製' : '複製 Token'}</button></div></Alert>}
-          <form onSubmit={createToken} className="row" style={{ marginBottom: 'var(--space-4)' }}>
-            <Field label="Token 名稱" value={tokenName} onChange={(e) => setTokenName(e.target.value)} placeholder="例如：SIEM 匯入" required />
-            <div className="form-actions"><SubmitButton loading={busy === 'apiToken'} loadingText="建立中…">建立 Token</SubmitButton></div>
+          <form onSubmit={createToken} className="stack" style={{ marginBottom: 'var(--space-4)' }}>
+            <div className="row">
+              <Field label="Token 名稱" value={tokenName} onChange={(e) => setTokenName(e.target.value)} placeholder="例如：SIEM 匯入" required />
+              <Field label="到期時間（選填）" value={tokenExpiry} onChange={(e) => setTokenExpiry(e.target.value)} type="datetime-local" hint="留空 = 永不過期" />
+              <div className="form-actions"><SubmitButton loading={busy === 'apiToken'} loadingText="建立中…">建立 Token</SubmitButton></div>
+            </div>
+            <div>
+              <span className="field__label">權限</span>
+              {permCatalog.groups.length === 0
+                ? <p className="text-muted text-sm">無法讀取權限目錄。</p>
+                : <PermissionGrid
+                    catalog={permCatalog}
+                    selected={tokenPerms}
+                    onToggle={(k) => setTokenPerms((prev) => {
+                      const next = new Set(prev);
+                      if (next.has(k)) next.delete(k); else next.add(k);
+                      return next;
+                    })}
+                  />}
+              <p className="text-muted text-sm">未勾選 = 僅可查詢審計日誌（向後相容）。</p>
+            </div>
           </form>
-          {tokens.length === 0 ? <p className="text-muted text-sm">尚未建立 API Token。</p> : <div className="table-wrap"><table className="table"><caption className="sr-only">API Token 清單</caption><thead><tr><th scope="col">名稱</th><th scope="col">建立時間</th><th scope="col">上次使用</th><th scope="col" className="table__actions">操作</th></tr></thead><tbody>
-            {tokens.map((token) => <tr key={token.guid}><td>{token.name}</td><td className="table__time">{formatDateTime(token.created_at, timezone)}</td><td className="table__time">{token.last_used_at ? formatDateTime(token.last_used_at, timezone) : '尚未使用'}</td><td className="table__actions"><button type="button" className="btn btn--sm btn--danger" onClick={() => deleteToken(token)}><Icon name="trash" size={14} />刪除</button></td></tr>)}
+          {tokens.length === 0 ? <p className="text-muted text-sm">尚未建立 API Token。</p> : <div className="table-wrap"><table className="table"><caption className="sr-only">API Token 清單</caption><thead><tr><th scope="col">名稱</th><th scope="col">權限</th><th scope="col">到期</th><th scope="col">建立時間</th><th scope="col">上次使用</th><th scope="col" className="table__actions">操作</th></tr></thead><tbody>
+            {tokens.map((token) => <tr key={token.guid}><td>{token.name}</td><td className="table__time">{token.permissions ? <span className="text-muted text-sm">{token.permissions.split(',').join('、')}</span> : <span className="text-muted text-sm">唯讀稽核</span>}</td><td className="table__time">{token.expires_at ? formatDateTime(token.expires_at, timezone) : <span className="text-muted">永不過期</span>}</td><td className="table__time">{formatDateTime(token.created_at, timezone)}</td><td className="table__time">{token.last_used_at ? formatDateTime(token.last_used_at, timezone) : '尚未使用'}</td><td className="table__actions"><button type="button" className="btn btn--sm btn--danger" onClick={() => deleteToken(token)}><Icon name="trash" size={14} />刪除</button></td></tr>)}
           </tbody></table></div>}
         </Card>
           </SettingsCategoryGroup>

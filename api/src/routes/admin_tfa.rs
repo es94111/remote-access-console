@@ -5,7 +5,7 @@ use axum::extract::{Path, State};
 use axum::Json;
 use serde_json::{json, Value};
 
-use super::{require_perm, AppState, ConsoleUser};
+use super::{AppState, Session};
 use crate::error::ApiError;
 use crate::models::User;
 
@@ -16,11 +16,13 @@ const TFA_EXPIRE_DAYS: i64 = 180;
 /// 官方 2FA 有 3 種狀態：未啟用、已啟用、已過期（180 天未更新密鑰）。
 pub async fn status(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Path(guid): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "users:manage_2fa").await?;
-    super::require_user_in_scope(&state.pool, user.0.sub, user.0.is_admin, &guid).await?;
+    let _ = session
+        .require_perm(&state.pool, "users:manage_2fa")
+        .await?;
+    session.require_user_in_scope(&state.pool, &guid).await?;
     let u: User = sqlx::query_as("SELECT * FROM users WHERE guid = ?")
         .bind(&guid)
         .fetch_optional(&state.pool)
@@ -55,11 +57,13 @@ pub async fn status(
 /// 產生新的 TOTP 密鑰與 QR URI（不立即啟用；需驗證碼後才啟用）。
 pub async fn generate(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Path(guid): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "users:manage_2fa").await?;
-    super::require_user_in_scope(&state.pool, user.0.sub, user.0.is_admin, &guid).await?;
+    let _ = session
+        .require_perm(&state.pool, "users:manage_2fa")
+        .await?;
+    session.require_user_in_scope(&state.pool, &guid).await?;
     let u: User = sqlx::query_as("SELECT * FROM users WHERE guid = ?")
         .bind(&guid)
         .fetch_optional(&state.pool)
@@ -87,12 +91,14 @@ pub struct EnableReq {
 /// 用驗證碼確認後啟用 2FA。
 pub async fn enable(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Path(guid): Path<String>,
     Json(body): Json<EnableReq>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "users:manage_2fa").await?;
-    super::require_user_in_scope(&state.pool, user.0.sub, user.0.is_admin, &guid).await?;
+    let _ = session
+        .require_perm(&state.pool, "users:manage_2fa")
+        .await?;
+    session.require_user_in_scope(&state.pool, &guid).await?;
     let u: User = sqlx::query_as("SELECT * FROM users WHERE guid = ?")
         .bind(&guid)
         .fetch_optional(&state.pool)
@@ -116,7 +122,7 @@ pub async fn enable(
     .await?;
     super::log_console(
         &state.pool,
-        user.0.sub,
+        session.sub,
         "tfa_enable",
         &format!("啟用使用者 {guid} 的 2FA"),
     )
@@ -127,11 +133,13 @@ pub async fn enable(
 /// 停用 2FA（管理員操作）。
 pub async fn disable(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Path(guid): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "users:manage_2fa").await?;
-    super::require_user_in_scope(&state.pool, user.0.sub, user.0.is_admin, &guid).await?;
+    let _ = session
+        .require_perm(&state.pool, "users:manage_2fa")
+        .await?;
+    session.require_user_in_scope(&state.pool, &guid).await?;
     sqlx::query(
         "UPDATE users
          SET tfa_enabled = FALSE, tfa_secret = '', tfa_enabled_at = NULL,
@@ -154,7 +162,7 @@ pub async fn disable(
     }
     super::log_console(
         &state.pool,
-        user.0.sub,
+        session.sub,
         "tfa_disable",
         &format!("停用使用者 {guid} 的 2FA"),
     )
@@ -165,11 +173,13 @@ pub async fn disable(
 /// 產生新的 2FA 備用碼（一次性顯示明文）。會先清掉舊的備用碼。
 pub async fn generate_backup_codes(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Path(guid): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "users:manage_2fa").await?;
-    super::require_user_in_scope(&state.pool, user.0.sub, user.0.is_admin, &guid).await?;
+    let _ = session
+        .require_perm(&state.pool, "users:manage_2fa")
+        .await?;
+    session.require_user_in_scope(&state.pool, &guid).await?;
     let uid: (i64,) = sqlx::query_as("SELECT id FROM users WHERE guid = ?")
         .bind(&guid)
         .fetch_optional(&state.pool)
@@ -192,7 +202,7 @@ pub async fn generate_backup_codes(
     }
     super::log_console(
         &state.pool,
-        user.0.sub,
+        session.sub,
         "tfa_backup_codes",
         &format!("為使用者 {guid} 產生新的 2FA 備用碼"),
     )

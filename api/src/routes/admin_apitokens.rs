@@ -16,11 +16,19 @@ pub struct ApiTokenOut {
     pub name: String,
     pub created_at: String,
     pub last_used_at: Option<String>,
+    pub permissions: String,
+    pub expires_at: Option<String>,
 }
 
 #[derive(Deserialize)]
 pub struct CreateTokenReq {
     pub name: String,
+    /// 授權的權限鍵清單（與 admin_roles 同詞彙）；空 = 僅可唯讀查詢稽核日誌。
+    #[serde(default)]
+    pub permissions: Option<Vec<String>>,
+    /// 到期時間（選填，ISO-8601）。缺省 = 永不過期。
+    #[serde(default)]
+    pub expires_at: Option<String>,
 }
 
 /// 列出所有 token（不含 hash）。
@@ -38,7 +46,9 @@ pub async fn list_tokens(
     let rows: Vec<ApiTokenOut> = if user.0.is_admin {
         sqlx::query_as(
             "SELECT guid, name, DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%s') AS created_at,
-                    DATE_FORMAT(last_used_at, '%Y-%m-%dT%H:%i:%s') AS last_used_at
+                    DATE_FORMAT(last_used_at, '%Y-%m-%dT%H:%i:%s') AS last_used_at,
+                    permissions,
+                    DATE_FORMAT(expires_at, '%Y-%m-%dT%H:%i:%s') AS expires_at
              FROM api_tokens ORDER BY id DESC",
         )
         .fetch_all(&state.pool)
@@ -46,7 +56,9 @@ pub async fn list_tokens(
     } else {
         sqlx::query_as(
             "SELECT guid, name, DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%s') AS created_at,
-                    DATE_FORMAT(last_used_at, '%Y-%m-%dT%H:%i:%s') AS last_used_at
+                    DATE_FORMAT(last_used_at, '%Y-%m-%dT%H:%i:%s') AS last_used_at,
+                    permissions,
+                    DATE_FORMAT(expires_at, '%Y-%m-%dT%H:%i:%s') AS expires_at
              FROM api_tokens WHERE created_by = ? ORDER BY id DESC",
         )
         .bind(user.0.sub)
@@ -72,6 +84,33 @@ pub async fn create_token(
     if body.name.trim().is_empty() {
         return Err(ApiError::bad_request("name 不能為空"));
     }
+    // 驗證權限鍵都在目錄內；非管理員只能授予自己擁有的權限子集。
+    let allowed = super::admin_roles::perm_catalog()
+        .into_iter()
+        .flat_map(|g| g.perms.into_iter().map(|p| p.key.to_string()))
+        .collect::<Vec<String>>();
+    let perms = match &body.permissions {
+        None => String::new(),
+        Some(list) => {
+            for p in list {
+                if !allowed.contains(p) {
+                    return Err(ApiError::bad_request(format!("無效的權限鍵：{p}")));
+                }
+            }
+            if !user.0.is_admin {
+                let own = super::load_perms(&state.pool, user.0.sub, false).await;
+                if !list.iter().all(|p| own.contains(p)) {
+                    return Err(ApiError::forbidden("只能授予自己擁有的權限"));
+                }
+            }
+            list.join(",")
+        }
+    };
+    // 解析過期時間（選填）
+    let expires = match &body.expires_at {
+        None => None,
+        Some(s) => Some(parse_expiry(s)?),
+    };
     let guid = uuid::Uuid::new_v4().to_string();
     // 產生隨機明文 token（48 bytes base64url），用 OsRng 避免版本相依
     let token = {
@@ -82,13 +121,18 @@ pub async fn create_token(
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
     };
     let hash = crate::tfa::hash_code(&token).map_err(|e| ApiError::internal(e.to_string()))?;
-    sqlx::query("INSERT INTO api_tokens (guid, name, token_hash, created_by) VALUES (?, ?, ?, ?)")
-        .bind(&guid)
-        .bind(body.name.trim())
-        .bind(&hash)
-        .bind(user.0.sub)
-        .execute(&state.pool)
-        .await?;
+    sqlx::query(
+        "INSERT INTO api_tokens (guid, name, token_hash, created_by, permissions, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&guid)
+    .bind(body.name.trim())
+    .bind(&hash)
+    .bind(user.0.sub)
+    .bind(&perms)
+    .bind(expires)
+    .execute(&state.pool)
+    .await?;
     super::log_console(
         &state.pool,
         user.0.sub,
@@ -97,7 +141,34 @@ pub async fn create_token(
     )
     .await;
     Ok(Json(
-        json!({ "guid": guid, "name": body.name.trim(), "token": token }),
+        json!({ "guid": guid, "name": body.name.trim(), "token": token, "permissions": perms }),
+    ))
+}
+
+/// 解析 ISO-8601 到期字串為 chrono NaiveDateTime（無時區，與 DB DATETIME 一致）。
+/// 接受 `YYYY-MM-DDTHH:MM:SS`、`YYYY-MM-DDTHH:MM`（datetime-local 輸出）或只給日期。無效回 400。
+fn parse_expiry(s: &str) -> Result<chrono::NaiveDateTime, ApiError> {
+    let s = s.trim();
+    if s.is_empty() {
+        return Err(ApiError::bad_request("expires_at 不能為空"));
+    }
+    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S") {
+        return Ok(dt);
+    }
+    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M") {
+        return Ok(dt);
+    }
+    if let Ok(d) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+        return Ok(d.and_hms_opt(23, 59, 59).unwrap());
+    }
+    if let Ok(secs) = s.parse::<i64>() {
+        // Unix 時間戳（秒）
+        if let Some(dt) = chrono::DateTime::from_timestamp(secs, 0) {
+            return Ok(dt.naive_utc());
+        }
+    }
+    Err(ApiError::bad_request(
+        "expires_at 格式錯誤，請用 YYYY-MM-DDTHH:MM:SS 或 YYYY-MM-DD",
     ))
 }
 
@@ -149,9 +220,19 @@ pub struct ApiTokenQuery {
     pub kind: Option<String>,
 }
 
-/// 比對 API token 明文，回傳對應的 token id；無匹配回 None。
-/// 供 `/api/devices/cli`、`/api/devices/deploy` 等用戶端指令列端點共用。
-pub async fn verify_api_token(pool: &sqlx::MySqlPool, token: &str) -> Option<i64> {
+/// 解析成功的 API token 身分。`perms` 為逗號分隔的權限鍵（空 = 僅稽核查詢）。
+#[derive(Clone)]
+pub struct ApiTokenSession {
+    pub token_id: i64,
+    pub user_id: i64,
+    pub is_admin: bool,
+    pub permissions: Vec<String>,
+}
+
+/// 比對 API token 明文並回傳完整 session（含 creator 身分與權限）。
+/// 檢查：hash 匹配、未過期（expires_at）、creator 未被停用。
+/// 供 `/api/devices/cli`、`/api/devices/deploy`、Session extractor 共用。
+pub async fn resolve_api_token(pool: &sqlx::MySqlPool, token: &str) -> Option<ApiTokenSession> {
     let token = token.trim();
     if token.is_empty() {
         return None;
@@ -161,12 +242,50 @@ pub async fn verify_api_token(pool: &sqlx::MySqlPool, token: &str) -> Option<i64
             .fetch_all(pool)
             .await
             .ok()?;
+    let mut token_id = None;
     for (id, hash) in rows {
         if crate::tfa::verify_code(token, &hash) {
-            return Some(id);
+            token_id = Some(id);
+            break;
         }
     }
-    None
+    let token_id = token_id?;
+    let row: Option<(i64, i8, Option<chrono::NaiveDateTime>, String, i64, bool)> = sqlx::query_as(
+        "SELECT t.id, u.status, t.expires_at, t.permissions, u.id, u.is_admin
+             FROM api_tokens t
+             JOIN users u ON u.id = t.created_by
+             WHERE t.id = ?",
+    )
+    .bind(token_id)
+    .fetch_optional(pool)
+    .await
+    .ok()?;
+    let (_, creator_status, expires_at, perms, user_id, is_admin) = row?;
+    if creator_status == 0 {
+        return None;
+    }
+    if let Some(exp) = expires_at {
+        if chrono::Utc::now().naive_utc() > exp {
+            return None; // 已過期
+        }
+    }
+    let permissions = if perms.trim().is_empty() {
+        Vec::new()
+    } else {
+        perms.split(',').map(|s| s.trim().to_string()).collect()
+    };
+    Some(ApiTokenSession {
+        token_id,
+        user_id,
+        is_admin,
+        permissions,
+    })
+}
+
+/// 舊版簡易查詢（僅回傳 token id），保留給 `/api/audits/query` 等既有呼叫點；
+/// 已含過期檢查。新程式請用 `resolve_api_token`。
+pub async fn verify_api_token(pool: &sqlx::MySqlPool, token: &str) -> Option<i64> {
+    resolve_api_token(pool, token).await.map(|s| s.token_id)
 }
 
 /// 以 API token 查詢稽核日誌（程式化存取，不需 Bearer）。
@@ -184,27 +303,18 @@ pub async fn query_by_token(
         .unwrap_or("")
         .trim()
         .to_string();
-    let token_id = match verify_api_token(&state.pool, &api_token).await {
-        Some(id) => id,
+    let session = match resolve_api_token(&state.pool, &api_token).await {
+        Some(s) => s,
         None => return Err(ApiError::unauthorized("Invalid token")),
     };
-
-    let creator: Option<(i64, bool, i8)> = sqlx::query_as(
-        "SELECT u.id, u.is_admin, u.status
-         FROM api_tokens t
-         JOIN users u ON u.id = t.created_by
-         WHERE t.id = ?",
-    )
-    .bind(token_id)
-    .fetch_optional(&state.pool)
-    .await?;
-    let Some((user_id, is_admin, status)) = creator else {
-        return Err(ApiError::unauthorized("Invalid token"));
-    };
-    if status == 0 {
-        return Err(ApiError::unauthorized("Invalid token"));
+    let (user_id, is_admin) = (session.user_id, session.is_admin);
+    // 權限：token 若指定了權限鍵，必須含 logs:view；未指定（舊 token）沿用建立者角色權限。
+    if !session.permissions.is_empty() && !session.permissions.iter().any(|p| p == "logs:view") {
+        return Err(ApiError::forbidden("Insufficient permission"));
     }
-    let _ = require_perm(&state.pool, user_id, is_admin, "logs:view").await?;
+    if session.permissions.is_empty() {
+        let _ = require_perm(&state.pool, user_id, is_admin, "logs:view").await?;
+    }
     let only_admin = super::admin_settings::get_setting(&state.pool, "only_admin_can_view_logs")
         .await
         .and_then(|s| s.parse::<bool>().ok())
@@ -214,7 +324,7 @@ pub async fn query_by_token(
     }
 
     let _ = sqlx::query("UPDATE api_tokens SET last_used_at = NOW() WHERE id = ?")
-        .bind(token_id)
+        .bind(session.token_id)
         .execute(&state.pool)
         .await;
 

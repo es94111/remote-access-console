@@ -8,7 +8,7 @@ use chrono::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::{require_perm, AppState, ConsoleUser};
+use super::{AppState, Session};
 use crate::error::ApiError;
 
 #[derive(Serialize)]
@@ -40,10 +40,10 @@ pub struct CreateInviteReq {
 /// 建立邀請。回 token 與邀請連結（不含主機前綴，前端自行組）。
 pub async fn create_invite(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Json(body): Json<CreateInviteReq>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "users:invite").await?;
+    let _ = session.require_perm(&state.pool, "users:invite").await?;
     if body.name.trim().is_empty() {
         return Err(ApiError::bad_request("name 不能為空"));
     }
@@ -74,7 +74,7 @@ pub async fn create_invite(
 
     // 安全：只有真正的管理員才能建立管理員邀請。否則具 users:invite 權限的
     // 委派使用者可建立 is_admin=true 的邀請，受邀者註冊後即成為管理員（提權）。
-    let is_admin = user.0.is_admin && body.is_admin;
+    let is_admin = session.is_admin && body.is_admin;
     sqlx::query(
         "INSERT INTO invites (token, name, email, role_id, group_id, is_admin, expires_at, used)
          VALUES (?, ?, ?, ?, ?, ?, ?, FALSE)",
@@ -91,7 +91,7 @@ pub async fn create_invite(
 
     super::log_console(
         &state.pool,
-        user.0.sub,
+        session.sub,
         "invite_create",
         &format!("建立使用者邀請 {}", body.name.trim()),
     )
@@ -107,9 +107,9 @@ pub async fn create_invite(
 /// 列出所有邀請。
 pub async fn list_invites(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
 ) -> Result<Json<Vec<InviteOut>>, ApiError> {
-    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "users:invite").await?;
+    let _ = session.require_perm(&state.pool, "users:invite").await?;
     let rows = sqlx::query_as::<_, (String, String, String, bool, chrono::NaiveDateTime, bool)>(
         "SELECT token, name, email, is_admin, expires_at, used FROM invites ORDER BY id DESC",
     )
@@ -134,10 +134,10 @@ pub async fn list_invites(
 /// 撤銷邀請（刪除）。
 pub async fn revoke_invite(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Path(token): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "users:invite").await?;
+    let _ = session.require_perm(&state.pool, "users:invite").await?;
     let res = sqlx::query("DELETE FROM invites WHERE token = ? AND used = FALSE")
         .bind(&token)
         .execute(&state.pool)
@@ -147,7 +147,7 @@ pub async fn revoke_invite(
     }
     super::log_console(
         &state.pool,
-        user.0.sub,
+        session.sub,
         "invite_revoke",
         &format!("撤銷使用者邀請 {token}"),
     )

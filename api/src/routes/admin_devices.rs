@@ -5,7 +5,7 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::{require_perm, AppState, ConsoleUser};
+use super::{AppState, Session};
 use crate::error::ApiError;
 
 /// 設備列表查詢參數。`q` 支援 % 萬用字元（官方：名稱/ID 模糊搜尋）。
@@ -37,13 +37,13 @@ pub struct DeviceList {
 
 pub async fn list_devices(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Query(query): Query<DeviceListQuery>,
 ) -> Result<Json<DeviceList>, ApiError> {
-    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "devices:list").await?;
+    let _ = session.require_perm(&state.pool, "devices:list").await?;
     // 依 Admin Role 範圍過濾：global 全看；individual 只看自己的設備；
     // group_scoped 看所選設備群組 + 所選使用者群組成員的設備 +（若開）未指派設備。
-    let scope = super::load_scope(&state.pool, user.0.sub, user.0.is_admin).await;
+    let scope = super::load_scope(&state.pool, session.sub, session.is_admin).await;
     let mut sql = String::from(
         "SELECT d.guid, d.name, d.owner_user_id, d.os, d.platform, d.last_online,
                 d.note, d.status, d.device_group_id, g.name AS device_group_name,
@@ -57,7 +57,7 @@ pub async fn list_devices(
     if !scope.has_global {
         if scope.has_individual {
             scope_conds.push("d.owner_user_id = ?".to_string());
-            binds.push(json!(user.0.sub));
+            binds.push(json!(session.sub));
         }
         if !scope.device_group_ids.is_empty() {
             scope_conds.push(format!(
@@ -85,7 +85,7 @@ pub async fn list_devices(
     // 空的 delegated scope 不得退化成「看全部」；回退只看自己的設備。
     if !scope.has_global && scope_conds.is_empty() {
         scope_conds.push("d.owner_user_id = ?".to_string());
-        binds.push(json!(user.0.sub));
+        binds.push(json!(session.sub));
     }
     let mut where_clause: Option<String> = None;
     if !scope_conds.is_empty() {
@@ -170,11 +170,11 @@ pub async fn list_devices(
 
 pub async fn delete_device(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Path(guid): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "devices:delete").await?;
-    super::require_device_in_scope(&state.pool, user.0.sub, user.0.is_admin, &guid).await?;
+    let _ = session.require_perm(&state.pool, "devices:delete").await?;
+    session.require_device_in_scope(&state.pool, &guid).await?;
     let res = sqlx::query("DELETE FROM devices WHERE guid = ?")
         .bind(&guid)
         .execute(&state.pool)
@@ -184,7 +184,7 @@ pub async fn delete_device(
     }
     super::log_console(
         &state.pool,
-        user.0.sub,
+        session.sub,
         "device_delete",
         &format!("刪除設備 {guid}"),
     )
@@ -206,21 +206,17 @@ async fn set_device_status(state: &AppState, guid: &str, status: i8) -> Result<(
 
 pub async fn disable_device(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Path(guid): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(
-        &state.pool,
-        user.0.sub,
-        user.0.is_admin,
-        "devices:enable_disable",
-    )
-    .await?;
-    super::require_device_in_scope(&state.pool, user.0.sub, user.0.is_admin, &guid).await?;
+    let _ = session
+        .require_perm(&state.pool, "devices:enable_disable")
+        .await?;
+    session.require_device_in_scope(&state.pool, &guid).await?;
     set_device_status(&state, &guid, 0).await?;
     super::log_console(
         &state.pool,
-        user.0.sub,
+        session.sub,
         "device_disable",
         &format!("停用設備 {guid}"),
     )
@@ -230,21 +226,17 @@ pub async fn disable_device(
 
 pub async fn enable_device(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Path(guid): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(
-        &state.pool,
-        user.0.sub,
-        user.0.is_admin,
-        "devices:enable_disable",
-    )
-    .await?;
-    super::require_device_in_scope(&state.pool, user.0.sub, user.0.is_admin, &guid).await?;
+    let _ = session
+        .require_perm(&state.pool, "devices:enable_disable")
+        .await?;
+    session.require_device_in_scope(&state.pool, &guid).await?;
     set_device_status(&state, &guid, 1).await?;
     super::log_console(
         &state.pool,
-        user.0.sub,
+        session.sub,
         "device_enable",
         &format!("啟用設備 {guid}"),
     )
@@ -262,18 +254,14 @@ pub struct AssignDeviceGroupReq {
 /// 指派設備到設備群組（group_guid 為空則移除）。
 pub async fn assign_device_group(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Path(guid): Path<String>,
     Json(body): Json<AssignDeviceGroupReq>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(
-        &state.pool,
-        user.0.sub,
-        user.0.is_admin,
-        "devices:update_group",
-    )
-    .await?;
-    super::require_device_in_scope(&state.pool, user.0.sub, user.0.is_admin, &guid).await?;
+    let _ = session
+        .require_perm(&state.pool, "devices:update_group")
+        .await?;
+    session.require_device_in_scope(&state.pool, &guid).await?;
     let group_id: Option<i64> = if body.group_guid.is_empty() {
         None
     } else {
@@ -294,7 +282,7 @@ pub async fn assign_device_group(
     }
     super::log_console(
         &state.pool,
-        user.0.sub,
+        session.sub,
         "device_update_group",
         &format!("變更設備 {guid} 的設備群組"),
     )
@@ -312,11 +300,11 @@ const HISTORY_MAX_LIMIT: i64 = 500;
 #[allow(clippy::type_complexity)]
 pub async fn device_history(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Path(guid): Path<String>,
     axum::extract::Query(query): axum::extract::Query<HistoryQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "devices:list").await?;
+    let _ = session.require_perm(&state.pool, "devices:list").await?;
     // guid → device_id；不存在則回空
     let device_id: Option<i64> =
         sqlx::query_as::<_, (i64,)>("SELECT id FROM devices WHERE guid = ?")
@@ -330,13 +318,13 @@ pub async fn device_history(
 
     // 安全：非管理員只能看自己範圍內的設備歷史（與 list_devices 相同的範圍條件）。
     // 否則具 devices:list 權限的委派使用者可越權讀取任意設備的審計日誌（IDOR）。
-    let scope = super::load_scope(&state.pool, user.0.sub, user.0.is_admin).await;
+    let scope = super::load_scope(&state.pool, session.sub, session.is_admin).await;
     if !scope.has_global {
         let mut conds: Vec<String> = Vec::new();
         let mut binds: Vec<i64> = Vec::new();
         if scope.has_individual {
             conds.push("owner_user_id = ?".to_string());
-            binds.push(user.0.sub);
+            binds.push(session.sub);
         }
         if !scope.device_group_ids.is_empty() {
             conds.push(format!(
@@ -358,7 +346,7 @@ pub async fn device_history(
         if conds.is_empty() {
             // 只有 individual（或無範圍）：只看自己的設備
             conds.push("owner_user_id = ?".to_string());
-            binds.push(user.0.sub);
+            binds.push(session.sub);
         }
         let sql = format!(
             "SELECT id FROM devices WHERE guid = ? AND ({})",

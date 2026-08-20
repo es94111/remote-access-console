@@ -13,7 +13,7 @@ use crate::models::AdminRole;
 
 /// 可用權限鍵的常數目錄，供前端勾選 UI 渲染。
 /// 新增頁面時在此加群組；後端 `require_perm` 仍以字串比對，不依賴此清單。
-fn perm_catalog() -> Vec<PermGroup> {
+pub(crate) fn perm_catalog() -> Vec<PermGroup> {
     vec![
         PermGroup {
             key: "dashboard",
@@ -287,16 +287,16 @@ fn perm_catalog() -> Vec<PermGroup> {
 }
 
 #[derive(Serialize)]
-struct Perm {
-    key: &'static str,
-    label: &'static str,
+pub(crate) struct Perm {
+    pub(crate) key: &'static str,
+    pub(crate) label: &'static str,
 }
 
 #[derive(Serialize)]
-struct PermGroup {
-    key: &'static str,
-    label: &'static str,
-    perms: Vec<Perm>,
+pub(crate) struct PermGroup {
+    pub(crate) key: &'static str,
+    pub(crate) label: &'static str,
+    pub(crate) perms: Vec<Perm>,
 }
 
 /// 回傳可用權限鍵的目錄，供前端勾選 UI 渲染。

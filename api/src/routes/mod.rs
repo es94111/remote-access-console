@@ -775,6 +775,113 @@ where
     }
 }
 
+/// 主控台工作階段：JWT 使用者或 API token。
+/// - `sub`/`is_admin`：JWT = 使用者本身；API token = 建立者身分。
+/// - `token_perms`：`Some` 表示以 API token 認證，權限以此為準（不能靠 is_admin 跳過）。
+pub struct Session {
+    pub sub: i64,
+    pub is_admin: bool,
+    pub token_perms: Option<Vec<String>>,
+}
+
+impl Session {
+    /// 檢查權限。
+    /// - token 有指定權限（非空）：權限以此為準，不含該鍵即 403（不因 is_admin 跳過）。
+    /// - token 未指定權限（空，相容舊 token）：沿用建立者的角色權限（`require_perm`）。
+    /// - JWT 使用者：沿用角色權限（管理員全權）。
+    pub async fn require_perm(
+        &self,
+        pool: &MySqlPool,
+        perm: &str,
+    ) -> Result<Vec<String>, ApiError> {
+        if let Some(tp) = &self.token_perms {
+            if !tp.is_empty() {
+                if !tp.iter().any(|p| p == perm) {
+                    return Err(ApiError::forbidden("Insufficient permission"));
+                }
+                return Ok(tp.clone());
+            }
+            // 空權限 token：沿用建立者權限（向後相容）。
+        }
+        require_perm(pool, self.sub, self.is_admin, perm).await
+    }
+
+    /// 依角色範圍檢查資源（與 `require_user_in_scope` / `require_device_in_scope` 同語意，
+    /// 但接受 Session）。token 以建立者身分套用範圍。
+    pub async fn require_user_in_scope(
+        &self,
+        pool: &MySqlPool,
+        target_guid: &str,
+    ) -> Result<i64, ApiError> {
+        require_user_in_scope(pool, self.sub, self.is_admin, target_guid).await
+    }
+
+    pub async fn require_device_in_scope(
+        &self,
+        pool: &MySqlPool,
+        target_guid: &str,
+    ) -> Result<i64, ApiError> {
+        require_device_in_scope(pool, self.sub, self.is_admin, target_guid).await
+    }
+}
+
+#[async_trait::async_trait]
+impl<S> FromRequestParts<S> for Session
+where
+    AppState: FromRef<S>,
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let app_state = AppState::from_ref(state);
+        let header = parts
+            .headers
+            .get(axum::http::header::AUTHORIZATION)
+            .ok_or_else(|| ApiError::unauthorized("Invalid token"))?
+            .to_str()
+            .map_err(|_| ApiError::unauthorized("Invalid token"))?;
+        let token = header
+            .strip_prefix("Bearer ")
+            .ok_or_else(|| ApiError::unauthorized("Invalid token"))?;
+
+        // 先試使用者 JWT
+        if let Ok(claims) = verify_token(&app_state.cfg.jwt_secret, token) {
+            let ver: Option<(i32, i8)> =
+                sqlx::query_as("SELECT token_version, status FROM users WHERE id = ?")
+                    .bind(claims.sub)
+                    .fetch_optional(&app_state.pool)
+                    .await
+                    .map_err(|_| ApiError::unauthorized("Invalid token"))?;
+            match ver {
+                Some((db_ver, status)) if db_ver == claims.ver && status != 0 => {
+                    return Ok(Self {
+                        sub: claims.sub,
+                        is_admin: claims.is_admin,
+                        token_perms: None,
+                    });
+                }
+                _ => return Err(ApiError::unauthorized("Invalid token")),
+            }
+        }
+
+        // 再試 API token
+        if let Some(session) = admin_apitokens::resolve_api_token(&app_state.pool, token).await {
+            let _ = sqlx::query("UPDATE api_tokens SET last_used_at = NOW() WHERE id = ?")
+                .bind(session.token_id)
+                .execute(&app_state.pool)
+                .await;
+            return Ok(Session {
+                sub: session.user_id,
+                is_admin: session.is_admin,
+                token_perms: Some(session.permissions),
+            });
+        }
+
+        Err(ApiError::unauthorized("Invalid token"))
+    }
+}
+
 /// 依角色權限鍵檢查。管理員一律通過；非管理員檢查其 role 的 perms 是否含 perm。
 /// 回傳 (bool, Vec<String>)，bool 是否為管理員，Vec 為該使用者全部權限鍵。
 /// 此函式供管理端點在「AdminUser 已通過」後，進一步限制非管理員可做的範圍。

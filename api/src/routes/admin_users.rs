@@ -5,7 +5,7 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::{require_perm, AppState, ConsoleUser};
+use super::{AppState, Session};
 use crate::error::ApiError;
 use crate::models::UserOut;
 
@@ -44,12 +44,12 @@ type AccessibleUserRow = (
 
 pub async fn list_users(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Query(query): Query<UserListQuery>,
 ) -> Result<Json<Value>, ApiError> {
     if query.accessible.is_some() {
         let status = query.status.unwrap_or(1);
-        let rows: Vec<AccessibleUserRow> = if user.0.is_admin {
+        let rows: Vec<AccessibleUserRow> = if session.is_admin {
             sqlx::query_as(
                 "SELECT name, display_name, avatar, email, guid, note, status, is_admin
                      FROM users WHERE status = ? ORDER BY id",
@@ -71,7 +71,7 @@ pub async fn list_users(
                             OR ga.id IS NOT NULL)
                      ORDER BY u.name",
             )
-            .bind(user.0.sub)
+            .bind(session.sub)
             .bind(status)
             .fetch_all(&state.pool)
             .await?
@@ -103,7 +103,7 @@ pub async fn list_users(
         return Ok(Json(json!({ "total": total, "data": data })));
     }
 
-    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "users:list").await?;
+    let _ = session.require_perm(&state.pool, "users:list").await?;
     #[derive(sqlx::FromRow)]
     struct UserListRow {
         guid: String,
@@ -126,7 +126,7 @@ pub async fn list_users(
         email_2fa_enabled: bool,
     }
     // 依 Admin Role 範圍過濾：global 全看；individual 只看自己；group_scoped 看所選使用者群組。
-    let scope = super::load_scope(&state.pool, user.0.sub, user.0.is_admin).await;
+    let scope = super::load_scope(&state.pool, session.sub, session.is_admin).await;
     let mut sql = String::from(
         "SELECT u.guid, u.name, u.display_name, u.avatar, u.email, u.note,
                 u.is_admin, u.status, u.tfa_enabled, u.tfa_enabled_at, u.email_verified, u.group_id,
@@ -154,9 +154,9 @@ pub async fn list_users(
     let mut q = sqlx::query_as::<_, UserListRow>(&sql);
     if !scope.has_global {
         if scope.user_group_ids.is_empty() {
-            q = q.bind(user.0.sub);
+            q = q.bind(session.sub);
         } else if scope.has_individual {
-            q = q.bind(user.0.sub);
+            q = q.bind(session.sub);
             for g in &scope.user_group_ids {
                 q = q.bind(*g);
             }
@@ -219,10 +219,10 @@ pub async fn list_users(
 
 pub async fn create_user(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Json(body): Json<CreateUserReq>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "users:create").await?;
+    let _ = session.require_perm(&state.pool, "users:create").await?;
     if body.name.is_empty() || body.password.is_empty() {
         return Err(ApiError::bad_request("name 和 password 不能為空"));
     }
@@ -242,7 +242,7 @@ pub async fn create_user(
 
     // 安全：只有真正的管理員才能建立管理員帳號。否則具 users:create 權限的
     // 委派使用者可建立 is_admin=true 的使用者，直接提權為管理員。
-    let is_admin = user.0.is_admin && body.is_admin;
+    let is_admin = session.is_admin && body.is_admin;
     sqlx::query(
         "INSERT INTO users (guid, name, password_hash, email, display_name, is_admin, status)
          VALUES (?, ?, ?, ?, ?, ?, 1)",
@@ -258,7 +258,7 @@ pub async fn create_user(
 
     super::log_console(
         &state.pool,
-        user.0.sub,
+        session.sub,
         "user_create",
         &format!("建立使用者 {}", body.name),
     )
@@ -268,11 +268,11 @@ pub async fn create_user(
 
 pub async fn delete_user(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Path(guid): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "users:delete").await?;
-    super::require_user_in_scope(&state.pool, user.0.sub, user.0.is_admin, &guid).await?;
+    let _ = session.require_perm(&state.pool, "users:delete").await?;
+    session.require_user_in_scope(&state.pool, &guid).await?;
     let res = sqlx::query("DELETE FROM users WHERE guid = ?")
         .bind(&guid)
         .execute(&state.pool)
@@ -282,7 +282,7 @@ pub async fn delete_user(
     }
     super::log_console(
         &state.pool,
-        user.0.sub,
+        session.sub,
         "user_delete",
         &format!("刪除使用者 {guid}"),
     )
@@ -310,21 +310,17 @@ async fn set_user_status(state: &AppState, guid: &str, status: i8) -> Result<(),
 
 pub async fn disable_user(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Path(guid): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(
-        &state.pool,
-        user.0.sub,
-        user.0.is_admin,
-        "users:enable_disable",
-    )
-    .await?;
-    super::require_user_in_scope(&state.pool, user.0.sub, user.0.is_admin, &guid).await?;
+    let _ = session
+        .require_perm(&state.pool, "users:enable_disable")
+        .await?;
+    session.require_user_in_scope(&state.pool, &guid).await?;
     set_user_status(&state, &guid, 0).await?;
     super::log_console(
         &state.pool,
-        user.0.sub,
+        session.sub,
         "user_disable",
         &format!("停用使用者 {guid}"),
     )
@@ -334,21 +330,17 @@ pub async fn disable_user(
 
 pub async fn enable_user(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Path(guid): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(
-        &state.pool,
-        user.0.sub,
-        user.0.is_admin,
-        "users:enable_disable",
-    )
-    .await?;
-    super::require_user_in_scope(&state.pool, user.0.sub, user.0.is_admin, &guid).await?;
+    let _ = session
+        .require_perm(&state.pool, "users:enable_disable")
+        .await?;
+    session.require_user_in_scope(&state.pool, &guid).await?;
     set_user_status(&state, &guid, 1).await?;
     super::log_console(
         &state.pool,
-        user.0.sub,
+        session.sub,
         "user_enable",
         &format!("啟用使用者 {guid}"),
     )
@@ -366,18 +358,14 @@ pub struct AssignGroupReq {
 /// 指派使用者到群組（group_guid 為空則移除）。
 pub async fn assign_user_group(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Path(guid): Path<String>,
     Json(body): Json<AssignGroupReq>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(
-        &state.pool,
-        user.0.sub,
-        user.0.is_admin,
-        "users:update_group",
-    )
-    .await?;
-    super::require_user_in_scope(&state.pool, user.0.sub, user.0.is_admin, &guid).await?;
+    let _ = session
+        .require_perm(&state.pool, "users:update_group")
+        .await?;
+    session.require_user_in_scope(&state.pool, &guid).await?;
     let group_id: Option<i64> = if body.group_guid.is_empty() {
         None
     } else {
@@ -398,7 +386,7 @@ pub async fn assign_user_group(
     }
     super::log_console(
         &state.pool,
-        user.0.sub,
+        session.sub,
         "user_update_group",
         &format!("變更使用者 {guid} 的群組"),
     )
@@ -409,17 +397,13 @@ pub async fn assign_user_group(
 /// 強制登出：遞增 token_version，使該使用者所有既有 JWT 失效。
 pub async fn force_logout(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Path(guid): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(
-        &state.pool,
-        user.0.sub,
-        user.0.is_admin,
-        "users:force_logout",
-    )
-    .await?;
-    super::require_user_in_scope(&state.pool, user.0.sub, user.0.is_admin, &guid).await?;
+    let _ = session
+        .require_perm(&state.pool, "users:force_logout")
+        .await?;
+    session.require_user_in_scope(&state.pool, &guid).await?;
     let res = sqlx::query("UPDATE users SET token_version = token_version + 1 WHERE guid = ?")
         .bind(&guid)
         .execute(&state.pool)
@@ -429,7 +413,7 @@ pub async fn force_logout(
     }
     super::log_console(
         &state.pool,
-        user.0.sub,
+        session.sub,
         "user_force_logout",
         &format!("強制登出使用者 {guid}"),
     )
@@ -448,21 +432,17 @@ pub struct AssignRoleReq {
 /// 相容舊版單一角色：同時寫 users.role_id 與 user_admin_roles join 表。
 pub async fn assign_user_role(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Path(guid): Path<String>,
     Json(body): Json<AssignRoleReq>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(
-        &state.pool,
-        user.0.sub,
-        user.0.is_admin,
-        "users:update_role",
-    )
-    .await?;
-    if !user.0.is_admin {
+    let _ = session
+        .require_perm(&state.pool, "users:update_role")
+        .await?;
+    if !session.is_admin {
         return Err(ApiError::forbidden("Admin permission required"));
     }
-    super::require_user_in_scope(&state.pool, user.0.sub, user.0.is_admin, &guid).await?;
+    session.require_user_in_scope(&state.pool, &guid).await?;
     let uid: (i64,) = sqlx::query_as("SELECT id FROM users WHERE guid = ?")
         .bind(&guid)
         .fetch_optional(&state.pool)
@@ -500,7 +480,7 @@ pub async fn assign_user_role(
     }
     super::log_console(
         &state.pool,
-        user.0.sub,
+        session.sub,
         "user_update_role",
         &format!("變更使用者 {guid} 的管理角色"),
     )
@@ -518,17 +498,13 @@ pub struct SetUserRolesReq {
 /// 列出使用者已指派的管理角色 guid。
 pub async fn list_user_roles(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Path(guid): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(
-        &state.pool,
-        user.0.sub,
-        user.0.is_admin,
-        "users:update_role",
-    )
-    .await?;
-    super::require_user_in_scope(&state.pool, user.0.sub, user.0.is_admin, &guid).await?;
+    let _ = session
+        .require_perm(&state.pool, "users:update_role")
+        .await?;
+    session.require_user_in_scope(&state.pool, &guid).await?;
     let uid: (i64,) = sqlx::query_as("SELECT id FROM users WHERE guid = ?")
         .bind(&guid)
         .fetch_optional(&state.pool)
@@ -550,21 +526,17 @@ pub async fn list_user_roles(
 /// 設定使用者的多個管理角色（取代既有指派）。
 pub async fn set_user_roles(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Path(guid): Path<String>,
     Json(body): Json<SetUserRolesReq>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(
-        &state.pool,
-        user.0.sub,
-        user.0.is_admin,
-        "users:update_role",
-    )
-    .await?;
-    if !user.0.is_admin {
+    let _ = session
+        .require_perm(&state.pool, "users:update_role")
+        .await?;
+    if !session.is_admin {
         return Err(ApiError::forbidden("Admin permission required"));
     }
-    super::require_user_in_scope(&state.pool, user.0.sub, user.0.is_admin, &guid).await?;
+    session.require_user_in_scope(&state.pool, &guid).await?;
     let uid: (i64,) = sqlx::query_as("SELECT id FROM users WHERE guid = ?")
         .bind(&guid)
         .fetch_optional(&state.pool)
@@ -600,7 +572,7 @@ pub async fn set_user_roles(
         .await?;
     super::log_console(
         &state.pool,
-        user.0.sub,
+        session.sub,
         "user_update_role",
         &format!("設定使用者 {guid} 的管理角色（{} 個）", role_ids.len()),
     )
@@ -618,18 +590,14 @@ pub struct AssignDevicesReq {
 /// 批次指派設備給使用者（官方 Users 頁「More → Assign Devices」）。
 pub async fn assign_devices_to_user(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Path(guid): Path<String>,
     Json(body): Json<AssignDevicesReq>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(
-        &state.pool,
-        user.0.sub,
-        user.0.is_admin,
-        "devices:update_group",
-    )
-    .await?;
-    super::require_user_in_scope(&state.pool, user.0.sub, user.0.is_admin, &guid).await?;
+    let _ = session
+        .require_perm(&state.pool, "devices:update_group")
+        .await?;
+    session.require_user_in_scope(&state.pool, &guid).await?;
     let uid: (i64,) = sqlx::query_as("SELECT id FROM users WHERE guid = ?")
         .bind(&guid)
         .fetch_optional(&state.pool)
@@ -637,7 +605,7 @@ pub async fn assign_devices_to_user(
         .ok_or_else(|| ApiError::not_found("使用者不存在"))?;
     let mut assigned = 0usize;
     for dg in &body.device_guids {
-        super::require_device_in_scope(&state.pool, user.0.sub, user.0.is_admin, dg).await?;
+        session.require_device_in_scope(&state.pool, dg).await?;
         let res = sqlx::query("UPDATE devices SET owner_user_id = ? WHERE guid = ?")
             .bind(uid.0)
             .bind(dg)
@@ -647,7 +615,7 @@ pub async fn assign_devices_to_user(
     }
     super::log_console(
         &state.pool,
-        user.0.sub,
+        session.sub,
         "user_assign_devices",
         &format!("指派 {assigned} 台設備給使用者 {guid}"),
     )
@@ -665,12 +633,12 @@ pub struct IpWhitelistReq {
 /// 設定使用者的 IP 白名單（逗號分隔 IP/CIDR）。
 pub async fn set_ip_whitelist(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Path(guid): Path<String>,
     Json(body): Json<IpWhitelistReq>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "users:edit").await?;
-    super::require_user_in_scope(&state.pool, user.0.sub, user.0.is_admin, &guid).await?;
+    let _ = session.require_perm(&state.pool, "users:edit").await?;
+    session.require_user_in_scope(&state.pool, &guid).await?;
     let whitelist = if body.whitelist.trim().is_empty() {
         None
     } else {
@@ -686,7 +654,7 @@ pub async fn set_ip_whitelist(
     }
     super::log_console(
         &state.pool,
-        user.0.sub,
+        session.sub,
         "user_update_ip_whitelist",
         &format!("變更使用者 {guid} 的 IP 白名單"),
     )
@@ -703,12 +671,14 @@ pub struct Email2faReq {
 /// 需使用者已設定並驗證 Email；TOTP 啟用後此設定不作用。
 pub async fn set_email_2fa(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Path(guid): Path<String>,
     Json(body): Json<Email2faReq>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "users:manage_2fa").await?;
-    super::require_user_in_scope(&state.pool, user.0.sub, user.0.is_admin, &guid).await?;
+    let _ = session
+        .require_perm(&state.pool, "users:manage_2fa")
+        .await?;
+    session.require_user_in_scope(&state.pool, &guid).await?;
     let row: (String, bool) =
         sqlx::query_as("SELECT email, email_verified FROM users WHERE guid = ?")
             .bind(&guid)
@@ -730,7 +700,7 @@ pub async fn set_email_2fa(
     }
     super::log_console(
         &state.pool,
-        user.0.sub,
+        session.sub,
         "user_update_email_2fa",
         &format!(
             "{} 使用者的主控台 Email 登入驗證",

@@ -362,6 +362,23 @@ async fn run_migrations(pool: &MySqlPool) -> anyhow::Result<()> {
     )
     .execute(pool)
     .await?;
+    // API token 資源範圍：逗號分隔的權限鍵（與 admin_roles.perms 同詞彙）；
+    // 空字串 = 舊行為，僅可唯讀查詢稽核日誌。
+    ensure_column(
+        pool,
+        "api_tokens",
+        "permissions",
+        "ADD COLUMN permissions VARCHAR(500) NOT NULL DEFAULT ''",
+    )
+    .await?;
+    // API token 到期時間（選填）；NULL = 永不過期。
+    ensure_column(
+        pool,
+        "api_tokens",
+        "expires_at",
+        "ADD COLUMN expires_at DATETIME",
+    )
+    .await?;
 
     // 全域設定表（key/value）：審計輪替天數等
     sqlx::query(

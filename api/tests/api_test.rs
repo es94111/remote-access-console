@@ -3373,3 +3373,252 @@ async fn tfa_continuation_requires_recent_password_challenge() {
     assert_eq!(second["type"], "access_token");
     assert!(second["access_token"].is_string());
 }
+
+/// API Token 資源範圍：指定 permissions 的 token 只能存取所授權資源；空權限 token 沿用建立者權限。
+#[tokio::test]
+async fn api_token_resource_scopes() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+
+    // 建立具 users:list 權限的 token
+    let (s0, created) = post_json(
+        &app,
+        "/api/admin/api-tokens",
+        Some(&admin),
+        json!({"name":"scoped","permissions":["users:list"]}),
+    )
+    .await;
+    assert_eq!(s0, StatusCode::OK, "{created}");
+    let token = created["token"].as_str().unwrap().to_string();
+    assert_eq!(created["permissions"], "users:list");
+
+    // 有 users:list → GET /api/users 成功
+    let (s1, users) = get_json(&app, "/api/users", Some(&token)).await;
+    assert_eq!(s1, StatusCode::OK, "{users}");
+
+    // 無 devices:list → GET /api/devices 403
+    let (s2, devices) = get_json(&app, "/api/devices", Some(&token)).await;
+    assert_eq!(s2, StatusCode::FORBIDDEN, "{devices}");
+
+    // 權限不含 logs:view 的 token 查稽核 → 403
+    let req = Request::builder()
+        .method("GET")
+        .uri("/api/audits/query")
+        .header("x-api-token", &token)
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // 空權限 token（向後相容）：沿用建立者（管理員）權限
+    let (s3, legacy) = post_json(
+        &app,
+        "/api/admin/api-tokens",
+        Some(&admin),
+        json!({"name":"legacy"}),
+    )
+    .await;
+    assert_eq!(s3, StatusCode::OK, "{legacy}");
+    let legacy_token = legacy["token"].as_str().unwrap().to_string();
+    let (s4, _) = get_json(&app, "/api/devices", Some(&legacy_token)).await;
+    assert_eq!(s4, StatusCode::OK);
+}
+
+/// API Token 過期（expires_at）後失效：Session 端點與 /api/audits/query 都拒絕。
+#[tokio::test]
+async fn api_token_expiry_enforced() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+
+    // 已過期 token（unix seconds，以字串傳遞）
+    let (s0, created) = post_json(
+        &app,
+        "/api/admin/api-tokens",
+        Some(&admin),
+        json!({"name":"expired","expires_at":format!("{}", now - 3600)}),
+    )
+    .await;
+    assert_eq!(s0, StatusCode::OK, "{created}");
+    let token = created["token"].as_str().unwrap().to_string();
+
+    // Session extractor（Bearer）→ 401
+    let (s1, _) = get_json(&app, "/api/users", Some(&token)).await;
+    assert_eq!(s1, StatusCode::UNAUTHORIZED);
+    // /api/audits/query（X-API-Token）→ 401
+    let req = Request::builder()
+        .method("GET")
+        .uri("/api/audits/query")
+        .header("x-api-token", &token)
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 未過期 token → 正常
+    let (s2, future) = post_json(
+        &app,
+        "/api/admin/api-tokens",
+        Some(&admin),
+        json!({"name":"future","permissions":["users:list"],"expires_at":format!("{}", now + 3600)}),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK, "{future}");
+    let f_token = future["token"].as_str().unwrap().to_string();
+    let (s3, _) = get_json(&app, "/api/users", Some(&f_token)).await;
+    assert_eq!(s3, StatusCode::OK);
+}
+
+/// 建立 token 的使用者被停用後，token 失效。
+#[tokio::test]
+async fn api_token_invalid_when_creator_disabled() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+
+    // 建立具 api-tokens:manage 的角色，指派給 bot
+    let (_, role) = post_json(
+        &app,
+        "/api/admin/roles",
+        Some(&admin),
+        json!({"name":"TokenMgr","perms":"api-tokens:manage,users:list","role_type":"global"}),
+    )
+    .await;
+    let role_guid = role["guid"]
+        .as_str()
+        .expect("建立角色應回 guid")
+        .to_string();
+    let bot_guid = create_user(&app, &admin, "bot", "password123").await;
+    let (s, _) = post_json(
+        &app,
+        &format!("/api/users/{bot_guid}/admin-roles"),
+        Some(&admin),
+        json!({"role_guids":[role_guid]}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+
+    // bot 登入並建立 token
+    let (_, login) = post_json(
+        &app,
+        "/api/admin/login",
+        None,
+        json!({"username":"bot","password":"password123"}),
+    )
+    .await;
+    let bot_token = login["access_token"]
+        .as_str()
+        .expect("bot 應登入")
+        .to_string();
+    let (s2, created) = post_json(
+        &app,
+        "/api/admin/api-tokens",
+        Some(&bot_token),
+        json!({"name":"bot-token","permissions":["users:list"]}),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK, "{created}");
+    let api_token = created["token"].as_str().unwrap().to_string();
+
+    // token 可用
+    let (s3, _) = get_json(&app, "/api/users", Some(&api_token)).await;
+    assert_eq!(s3, StatusCode::OK);
+
+    // 停用 bot
+    let (s4, _) = post_json(
+        &app,
+        &format!("/api/users/{bot_guid}/disable"),
+        Some(&admin),
+        json!({}),
+    )
+    .await;
+    assert_eq!(s4, StatusCode::OK);
+
+    // token 失效
+    let (s5, _) = get_json(&app, "/api/users", Some(&api_token)).await;
+    assert_eq!(s5, StatusCode::UNAUTHORIZED);
+}
+
+/// 設備停用：停用後 heartbeat/sysinfo 不復活（last_online 不更新），啟用後恢復。
+#[tokio::test]
+async fn disabled_device_heartbeat_does_not_revive() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+
+    // 首次 heartbeat 建立設備
+    let (s0, _) = post_json(
+        &app,
+        "/api/heartbeat",
+        None,
+        json!({"id":"dev-off","os":"linux","name":"PC1"}),
+    )
+    .await;
+    assert_eq!(s0, StatusCode::OK);
+    let (_, devices) = get_json(&app, "/api/devices", Some(&admin)).await;
+    let before = devices["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["guid"] == "dev-off")
+        .expect("設備應存在");
+    let last_online_1 = before["last_online"].as_str().unwrap().to_string();
+
+    // 停用設備
+    let (s1, _) = post_json(
+        &app,
+        "/api/devices/dev-off/disable",
+        Some(&admin),
+        json!({}),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK);
+
+    // 停用後隔 1.1 秒再 heartbeat：應被跳過，last_online 不更新、status 維持 0
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let (s2, _) = post_json(
+        &app,
+        "/api/heartbeat",
+        None,
+        json!({"id":"dev-off","os":"linux","name":"PC1"}),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK);
+    let (_, devices2) = get_json(&app, "/api/devices", Some(&admin)).await;
+    let after = devices2["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["guid"] == "dev-off")
+        .expect("設備應存在");
+    assert_eq!(after["status"], 0, "停用設備 heartbeat 後不應復活");
+    assert_eq!(
+        after["last_online"], last_online_1,
+        "停用設備 last_online 不應更新"
+    );
+
+    // 啟用後 heartbeat 恢復更新
+    let (s3, _) = post_json(&app, "/api/devices/dev-off/enable", Some(&admin), json!({})).await;
+    assert_eq!(s3, StatusCode::OK);
+    let (s4, _) = post_json(
+        &app,
+        "/api/heartbeat",
+        None,
+        json!({"id":"dev-off","os":"linux","name":"PC1"}),
+    )
+    .await;
+    assert_eq!(s4, StatusCode::OK);
+    let (_, devices3) = get_json(&app, "/api/devices", Some(&admin)).await;
+    let revived = devices3["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["guid"] == "dev-off")
+        .expect("設備應存在");
+    assert_eq!(revived["status"], 1);
+    assert_ne!(
+        revived["last_online"], last_online_1,
+        "啟用後 heartbeat 應更新 last_online"
+    );
+}

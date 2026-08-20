@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::admin_settings::get_setting;
-use super::{require_perm, AppState, ConsoleUser};
+use super::{AppState, Session};
 use crate::error::ApiError;
 
 #[derive(Deserialize)]
@@ -39,13 +39,13 @@ pub struct AuditLogOut {
 }
 
 /// 若 `only_admin_can_view_logs` 開關啟用，非管理員即使有 logs:view 權限也不能查。
-async fn check_logs_access(state: &AppState, user_id: i64, is_admin: bool) -> Result<(), ApiError> {
-    let _ = require_perm(&state.pool, user_id, is_admin, "logs:view").await?;
+async fn check_logs_access(state: &AppState, session: &Session) -> Result<(), ApiError> {
+    session.require_perm(&state.pool, "logs:view").await?;
     let only_admin = get_setting(&state.pool, "only_admin_can_view_logs")
         .await
         .and_then(|s| s.parse::<bool>().ok())
         .unwrap_or(false);
-    if only_admin && !is_admin {
+    if only_admin && !session.is_admin {
         return Err(ApiError::forbidden("只有管理員可以存取日誌"));
     }
     Ok(())
@@ -53,21 +53,20 @@ async fn check_logs_access(state: &AppState, user_id: i64, is_admin: bool) -> Re
 
 async fn list_audits(
     state: &AppState,
-    user_id: i64,
-    is_admin: bool,
+    session: &Session,
     kind: &str,
     q: QueryParams,
 ) -> Result<Json<AuditList>, ApiError> {
-    check_logs_access(state, user_id, is_admin).await?;
+    check_logs_access(state, session).await?;
     let limit = q.limit.unwrap_or(50).clamp(1, 500);
     let offset = q.offset.unwrap_or(0).max(0);
     // 個人日誌範圍：非管理員只能看與自己相關的日誌。
-    // - conn/file：自己擁有的設備當被控或主控（device_id 屬於自己），或自己是主控使用者（user_id = 自己）
+    // - conn/file：自己擁有的設備當被控或主控（device_id 屬於自己），或自己是主控（user_id = 自己）
     // - alarm：自己擁有的設備或自己登入帳號的警報
     // - console：自己執行的操作（user_id = 自己）
     // Global Admin Role（logs:view）→ 可看全部日誌（與管理員同）。
-    let scope = super::load_scope(&state.pool, user_id, is_admin).await;
-    let logs: Vec<AuditLogOut> = if is_admin || scope.has_global {
+    let scope = super::load_scope(&state.pool, session.sub, session.is_admin).await;
+    let logs: Vec<AuditLogOut> = if session.is_admin || scope.has_global {
         sqlx::query_as(
             "SELECT a.id, DATE_FORMAT(a.created_at, '%Y-%m-%dT%H:%i:%s') AS created_at,
                     a.user_id, a.device_id, a.kind, a.action, a.detail, a.note,
@@ -100,8 +99,8 @@ async fn list_audits(
              ORDER BY a.id DESC LIMIT ? OFFSET ?",
         )
         .bind(kind)
-        .bind(user_id)
-        .bind(user_id)
+        .bind(session.sub)
+        .bind(session.sub)
         .bind(limit)
         .bind(offset)
         .fetch_all(&state.pool)
@@ -112,49 +111,49 @@ async fn list_audits(
 
 pub async fn list_conn(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     q: Query<QueryParams>,
 ) -> Result<Json<AuditList>, ApiError> {
-    list_audits(&state, user.0.sub, user.0.is_admin, "conn", q.0).await
+    list_audits(&state, &session, "conn", q.0).await
 }
 pub async fn list_file(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     q: Query<QueryParams>,
 ) -> Result<Json<AuditList>, ApiError> {
-    list_audits(&state, user.0.sub, user.0.is_admin, "file", q.0).await
+    list_audits(&state, &session, "file", q.0).await
 }
 pub async fn list_alarm(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     q: Query<QueryParams>,
 ) -> Result<Json<AuditList>, ApiError> {
-    list_audits(&state, user.0.sub, user.0.is_admin, "alarm", q.0).await
+    list_audits(&state, &session, "alarm", q.0).await
 }
 pub async fn list_console(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     q: Query<QueryParams>,
 ) -> Result<Json<AuditList>, ApiError> {
-    list_audits(&state, user.0.sub, user.0.is_admin, "console", q.0).await
+    list_audits(&state, &session, "console", q.0).await
 }
 
 /// CSV 匯出。每批最多 1000 筆，遵循 limit/offset。
 pub async fn export_csv(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Path(kind): Path<String>,
     q: Query<QueryParams>,
 ) -> Result<axum::response::Response, ApiError> {
-    check_logs_access(&state, user.0.sub, user.0.is_admin).await?;
+    check_logs_access(&state, &session).await?;
     if !["conn", "file", "alarm", "console"].contains(&kind.as_str()) {
         return Err(ApiError::bad_request("未知的日誌類型"));
     }
-    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "audits:export").await?;
+    let _ = session.require_perm(&state.pool, "audits:export").await?;
     let limit = q.limit.unwrap_or(1000).clamp(1, 1000);
     let offset = q.offset.unwrap_or(0).max(0);
     // 個人日誌範圍：與 list_audits 相同，非管理員只匯出與自己相關的日誌。
-    let logs: Vec<AuditLogOut> = if user.0.is_admin {
+    let logs: Vec<AuditLogOut> = if session.is_admin {
         sqlx::query_as(
             "SELECT a.id, DATE_FORMAT(a.created_at, '%Y-%m-%dT%H:%i:%s') AS created_at,
                     a.user_id, a.device_id, a.kind, a.action, a.detail, a.note,
@@ -187,8 +186,8 @@ pub async fn export_csv(
              ORDER BY a.id DESC LIMIT ? OFFSET ?",
         )
         .bind(&kind)
-        .bind(user.0.sub)
-        .bind(user.0.sub)
+        .bind(session.sub)
+        .bind(session.sub)
         .bind(limit)
         .bind(offset)
         .fetch_all(&state.pool)
@@ -251,13 +250,13 @@ pub struct NoteReq {
 /// 非管理員只能編輯與自己相關的日誌（自己執行的操作，或自己擁有的設備）。
 pub async fn set_note(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Path(id): Path<i64>,
     Json(body): Json<NoteReq>,
 ) -> Result<Json<Value>, ApiError> {
-    check_logs_access(&state, user.0.sub, user.0.is_admin).await?;
+    check_logs_access(&state, &session).await?;
     // 非管理員：僅允許編輯自己相關的日誌，避免越權修改他人日誌備註
-    if !user.0.is_admin {
+    if !session.is_admin {
         let owned: Option<(i64,)> = sqlx::query_as(
             "SELECT id FROM audit_logs
              WHERE id = ?
@@ -265,8 +264,8 @@ pub async fn set_note(
                     OR device_id IN (SELECT id FROM devices WHERE owner_user_id = ?))",
         )
         .bind(id)
-        .bind(user.0.sub)
-        .bind(user.0.sub)
+        .bind(session.sub)
+        .bind(session.sub)
         .fetch_optional(&state.pool)
         .await?;
         if owned.is_none() {

@@ -6,7 +6,7 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use super::{require_perm, AppState, AuthUser, ConsoleUser};
+use super::{AppState, AuthUser, Session};
 use crate::error::ApiError;
 
 #[derive(Serialize)]
@@ -99,11 +99,11 @@ pub async fn shared_profiles_client(
 /// 避免具 ab:list 權限的委派使用者枚舉全系統的通訊錄。
 pub async fn all_profiles(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
 ) -> Result<Json<Vec<AbProfileOut>>, ApiError> {
-    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "ab:list").await?;
+    let _ = session.require_perm(&state.pool, "ab:list").await?;
 
-    if !user.0.is_admin {
+    if !session.is_admin {
         let mut rows: Vec<(String, String, Option<i64>, bool)> = Vec::new();
         // 自己擁有的通訊錄
         rows.extend(
@@ -111,12 +111,12 @@ pub async fn all_profiles(
                 "SELECT guid, name, owner_user_id, is_shared
                  FROM address_books WHERE owner_user_id = ? ORDER BY id",
             )
-            .bind(user.0.sub)
+            .bind(session.sub)
             .fetch_all(&state.pool)
             .await?,
         );
         // 共享給自己的通訊錄（accessible_shared_profiles 已排除自己擁有的）
-        for v in accessible_shared_profiles(&state, user.0.sub).await? {
+        for v in accessible_shared_profiles(&state, session.sub).await? {
             rows.push((
                 v["guid"].as_str().unwrap_or_default().to_owned(),
                 v["name"].as_str().unwrap_or_default().to_owned(),
@@ -293,15 +293,15 @@ pub struct SetAbPasswordReq {
 /// 設定通訊錄級密碼（共享通訊錄用）。設備級密碼優先於通訊錄級密碼。
 pub async fn set_ab_password(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Path(guid): Path<String>,
     Json(body): Json<SetAbPasswordReq>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "ab:share").await?;
+    let _ = session.require_perm(&state.pool, "ab:share").await?;
     // 安全：非管理員只能管理自己擁有（或有 control 權限）的通訊錄，
     // 避免具 ab:share 權限的委派使用者改動他人的通訊錄密碼/共享設定。
-    if !user.0.is_admin {
-        let level = ab_access_level(&state, user.0.sub, false, &guid).await?;
+    if !session.is_admin {
+        let level = ab_access_level(&state, session.sub, false, &guid).await?;
         if level < 3 {
             return Err(ApiError::forbidden("Insufficient permission"));
         }
@@ -316,7 +316,7 @@ pub async fn set_ab_password(
     }
     super::log_console(
         &state.pool,
-        user.0.sub,
+        session.sub,
         "ab_set_password",
         &format!("設定通訊錄 {guid} 的通訊錄級密碼"),
     )
@@ -326,10 +326,10 @@ pub async fn set_ab_password(
 
 pub async fn list_permissions(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Path(guid): Path<String>,
 ) -> Result<Json<Vec<Value>>, ApiError> {
-    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "ab:list").await?;
+    let _ = session.require_perm(&state.pool, "ab:list").await?;
     let rows = sqlx::query_as::<_, (String, String, Option<i64>, Option<String>, Option<String>)>(
         "SELECT abp.share_type, abp.perm, abp.target_id,
                 COALESCE(u.name, g.name) AS target_name,
@@ -360,15 +360,15 @@ pub async fn list_permissions(
 
 pub async fn share(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Path(guid): Path<String>,
     Json(body): Json<ShareReq>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "ab:share").await?;
+    let _ = session.require_perm(&state.pool, "ab:share").await?;
     // 安全：非管理員只能管理自己擁有（或有 control 權限）的通訊錄，
     // 避免具 ab:share 權限的委派使用者共享/取消共享他人的通訊錄。
-    if !user.0.is_admin {
-        let level = ab_access_level(&state, user.0.sub, false, &guid).await?;
+    if !session.is_admin {
+        let level = ab_access_level(&state, session.sub, false, &guid).await?;
         if level < 3 {
             return Err(ApiError::forbidden("Insufficient permission"));
         }
@@ -383,7 +383,7 @@ pub async fn share(
         return Err(ApiError::bad_request("perm 必須是 read/write/control"));
     }
     // 非管理員把通訊錄共享到「使用者群組」時，需檢查全域開關。
-    if !user.0.is_admin && share_type == "group" {
+    if !session.is_admin && share_type == "group" {
         let allow = super::admin_settings::get_setting(&state.pool, "allow_share_ab_cross_group")
             .await
             .and_then(|s| s.parse::<bool>().ok())
@@ -425,7 +425,7 @@ pub async fn share(
         .await?;
     super::log_console(
         &state.pool,
-        user.0.sub,
+        session.sub,
         "ab_share",
         &format!("共享通訊錄 {guid}（{share_type}，{perm}）"),
     )
@@ -435,15 +435,15 @@ pub async fn share(
 
 pub async fn unshare(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Path(guid): Path<String>,
     Json(body): Json<ShareReq>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "ab:share").await?;
+    let _ = session.require_perm(&state.pool, "ab:share").await?;
     // 安全：非管理員只能管理自己擁有（或有 control 權限）的通訊錄，
     // 避免具 ab:share 權限的委派使用者共享/取消共享他人的通訊錄。
-    if !user.0.is_admin {
-        let level = ab_access_level(&state, user.0.sub, false, &guid).await?;
+    if !session.is_admin {
+        let level = ab_access_level(&state, session.sub, false, &guid).await?;
         if level < 3 {
             return Err(ApiError::forbidden("Insufficient permission"));
         }
@@ -484,7 +484,7 @@ pub async fn unshare(
     .await?;
     super::log_console(
         &state.pool,
-        user.0.sub,
+        session.sub,
         "ab_unshare",
         &format!("取消共享通訊錄 {guid}（{share_type}）"),
     )

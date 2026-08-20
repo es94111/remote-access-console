@@ -7,7 +7,7 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::{require_perm, AppState, ConsoleUser};
+use super::{AppState, Session};
 use crate::error::ApiError;
 
 // ---------- 使用者群組 ----------
@@ -33,9 +33,9 @@ pub struct CreateGroupReq {
 /// 列表（含成員數）。
 pub async fn list_user_groups(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
 ) -> Result<Json<Vec<UserGroupOut>>, ApiError> {
-    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "groups:list").await?;
+    let _ = session.require_perm(&state.pool, "groups:list").await?;
     let rows = sqlx::query_as::<_, (String, String, Option<String>, i64)>(
         "SELECT g.guid, g.name, g.note, COUNT(u.id) AS member_count
          FROM user_groups g
@@ -59,10 +59,10 @@ pub async fn list_user_groups(
 
 pub async fn create_user_group(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Json(body): Json<CreateGroupReq>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "groups:create").await?;
+    let _ = session.require_perm(&state.pool, "groups:create").await?;
     if body.name.is_empty() {
         return Err(ApiError::bad_request("name 不能為空"));
     }
@@ -79,7 +79,7 @@ pub async fn create_user_group(
         .await?;
     super::log_console(
         &state.pool,
-        user.0.sub,
+        session.sub,
         "group_create",
         &format!("建立使用者群組 {}", body.name),
     )
@@ -89,10 +89,10 @@ pub async fn create_user_group(
 
 pub async fn delete_user_group(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Path(guid): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "groups:delete").await?;
+    let _ = session.require_perm(&state.pool, "groups:delete").await?;
     let res = sqlx::query("DELETE FROM user_groups WHERE guid = ?")
         .bind(&guid)
         .execute(&state.pool)
@@ -102,7 +102,7 @@ pub async fn delete_user_group(
     }
     super::log_console(
         &state.pool,
-        user.0.sub,
+        session.sub,
         "group_delete",
         &format!("刪除使用者群組 {guid}"),
     )
@@ -125,9 +125,9 @@ pub struct DeviceGroupOut {
 /// 列表（含設備數）。
 pub async fn list_device_groups(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
 ) -> Result<Json<Vec<DeviceGroupOut>>, ApiError> {
-    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "groups:list").await?;
+    let _ = session.require_perm(&state.pool, "groups:list").await?;
     let rows = sqlx::query_as::<_, (String, String, Option<String>, i64, String)>(
         "SELECT g.guid, g.name, g.note, COUNT(d.id) AS device_count, g.relay_region
          FROM device_groups g
@@ -154,10 +154,10 @@ pub async fn list_device_groups(
 
 pub async fn create_device_group(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Json(body): Json<CreateGroupReq>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "groups:create").await?;
+    let _ = session.require_perm(&state.pool, "groups:create").await?;
     if body.name.is_empty() {
         return Err(ApiError::bad_request("name 不能為空"));
     }
@@ -176,7 +176,7 @@ pub async fn create_device_group(
         .await?;
     super::log_console(
         &state.pool,
-        user.0.sub,
+        session.sub,
         "device_group_create",
         &format!("建立設備群組 {}", body.name),
     )
@@ -187,11 +187,11 @@ pub async fn create_device_group(
 /// 更新設備群組（目前用於設定中繼區域；名稱/備註一併可改）。
 pub async fn update_device_group(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Path(guid): Path<String>,
     Json(body): Json<CreateGroupReq>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "groups:update").await?;
+    let _ = session.require_perm(&state.pool, "groups:update").await?;
     if body.name.trim().is_empty() {
         return Err(ApiError::bad_request("name 不能為空"));
     }
@@ -213,7 +213,7 @@ pub async fn update_device_group(
     }
     super::log_console(
         &state.pool,
-        user.0.sub,
+        session.sub,
         "device_group_update",
         &format!(
             "更新設備群組 {}（中繼區域: {}）",
@@ -231,10 +231,10 @@ pub async fn update_device_group(
 
 pub async fn delete_device_group(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Path(guid): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "groups:delete").await?;
+    let _ = session.require_perm(&state.pool, "groups:delete").await?;
     let res = sqlx::query("DELETE FROM device_groups WHERE guid = ?")
         .bind(&guid)
         .execute(&state.pool)
@@ -244,7 +244,7 @@ pub async fn delete_device_group(
     }
     super::log_console(
         &state.pool,
-        user.0.sub,
+        session.sub,
         "device_group_delete",
         &format!("刪除設備群組 {guid}"),
     )
@@ -272,9 +272,9 @@ pub struct AccessReq {
 /// 列出所有跨群組存取規則（含群組名稱）。
 pub async fn list_access(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
 ) -> Result<Json<Vec<GroupAccessOut>>, ApiError> {
-    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "groups:list").await?;
+    let _ = session.require_perm(&state.pool, "groups:list").await?;
     let rows = sqlx::query_as::<_, (i64, String, String, String, String)>(
         "SELECT ga.id, f.guid, f.name, t.guid, t.name
          FROM group_access ga
@@ -300,10 +300,10 @@ pub async fn list_access(
 /// 新增一條跨群組存取規則。
 pub async fn add_access(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Json(body): Json<AccessReq>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "groups:update").await?;
+    let _ = session.require_perm(&state.pool, "groups:update").await?;
     if body.from_group_guid == body.to_group_guid {
         return Err(ApiError::bad_request("不能設定群組存取自身"));
     }
@@ -325,7 +325,7 @@ pub async fn add_access(
         .await?;
     super::log_console(
         &state.pool,
-        user.0.sub,
+        session.sub,
         "group_access_add",
         &format!(
             "新增跨群組存取規則 {} → {}",
@@ -339,10 +339,10 @@ pub async fn add_access(
 /// 移除一條跨群組存取規則。
 pub async fn remove_access(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Json(body): Json<AccessReq>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "groups:update").await?;
+    let _ = session.require_perm(&state.pool, "groups:update").await?;
     let from_id: (i64,) = sqlx::query_as("SELECT id FROM user_groups WHERE guid = ?")
         .bind(&body.from_group_guid)
         .fetch_optional(&state.pool)
@@ -361,7 +361,7 @@ pub async fn remove_access(
         .await?;
     super::log_console(
         &state.pool,
-        user.0.sub,
+        session.sub,
         "group_access_remove",
         &format!(
             "移除跨群組存取規則 {} → {}",
@@ -395,9 +395,9 @@ pub struct DeviceGroupAccessReq {
 /// 列出所有設備群組存取規則。
 pub async fn list_device_group_access(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
 ) -> Result<Json<Vec<DeviceGroupAccessOut>>, ApiError> {
-    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "groups:list").await?;
+    let _ = session.require_perm(&state.pool, "groups:list").await?;
     let rows = sqlx::query_as::<_, (i64, String, String, String, String, String)>(
         "SELECT dga.id, dg.guid, dg.name, dga.target_type,
                 COALESCE(u.guid, g.guid) AS target_guid,
@@ -431,10 +431,10 @@ pub async fn list_device_group_access(
 /// 新增設備群組存取規則。
 pub async fn add_device_group_access(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Json(body): Json<DeviceGroupAccessReq>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "groups:update").await?;
+    let _ = session.require_perm(&state.pool, "groups:update").await?;
     let dg_id: (i64,) = sqlx::query_as("SELECT id FROM device_groups WHERE guid = ?")
         .bind(&body.device_group_guid)
         .fetch_optional(&state.pool)
@@ -467,7 +467,7 @@ pub async fn add_device_group_access(
     .await?;
     super::log_console(
         &state.pool,
-        user.0.sub,
+        session.sub,
         "device_group_access_add",
         &format!(
             "新增設備群組 {} 的存取權限給 {} {}",
@@ -481,10 +481,10 @@ pub async fn add_device_group_access(
 /// 移除設備群組存取規則。
 pub async fn remove_device_group_access(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Json(body): Json<DeviceGroupAccessReq>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "groups:update").await?;
+    let _ = session.require_perm(&state.pool, "groups:update").await?;
     let dg_id: (i64,) = sqlx::query_as("SELECT id FROM device_groups WHERE guid = ?")
         .bind(&body.device_group_guid)
         .fetch_optional(&state.pool)
@@ -516,7 +516,7 @@ pub async fn remove_device_group_access(
     .await?;
     super::log_console(
         &state.pool,
-        user.0.sub,
+        session.sub,
         "device_group_access_remove",
         &format!(
             "移除設備群組 {} 對 {} {} 的存取權限",
