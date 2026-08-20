@@ -145,18 +145,23 @@ pub async fn list_devices(
                 device_group_id,
                 device_group_name,
                 device_username,
-            )| DeviceOut {
-                guid,
-                name,
-                owner_user_id,
-                os,
-                platform,
-                last_online: last_online.map(|t| t.to_string()),
-                note,
-                status,
-                device_group_id,
-                device_group_name,
-                device_username,
+            )| {
+                // 與對外 /peers 一致：os 缺省時退回 platform。
+                // --assign / --deploy 註冊的設備只寫 platform（'cli'/'deploy'），os 為空。
+                let os = if os.is_empty() { platform.clone() } else { os };
+                DeviceOut {
+                    guid,
+                    name,
+                    owner_user_id,
+                    os,
+                    platform,
+                    last_online: last_online.map(|t| t.to_string()),
+                    note,
+                    status,
+                    device_group_id,
+                    device_group_name,
+                    device_username,
+                }
             },
         )
         .collect();

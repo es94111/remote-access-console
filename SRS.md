@@ -4,6 +4,7 @@
 
 | 版本 | 日期 | 簡短說明 |
 |---|---|---|
+| 0.15.5 | 2026-08-20 | 設備管理頁「作業系統」欄位修正：`/api/devices` 的 `os` 為空時退回 `platform`（與對外 `/api/peers` 一致），前端 `Devices.tsx` 亦改以 `d.os \|\| d.platform` 顯示，--assign／--deploy 註冊或尚未上傳系統資訊的設備不再顯示「—」 |
 | 0.15.4 | 2026-08-17 | 設備管理頁新增線上狀態標示：清單依最近 5 分鐘設備心跳顯示每台設備的線上／離線狀態，線上設備統計與啟用／停用狀態分開計算，頁面停留時定期更新標示 |
 | 0.15.3 | 2026-08-12 | 安全性修正：非管理員（委派角色）的資料範圍限制——`all_profiles`/`set_ab_password`/`share`/`unshare` 只能存取自己擁有或有 control 權限的通訊錄（防枚舉與越權）；儀表板 `stats` 依 `load_scope` 範圍統計使用者/設備/線上設備/通訊錄/審計數與近期審計（防全系統資料洩漏）；`device_history` 加入設備範圍檢查（防 IDOR）；`create_invite`/`create_user` 只有真正管理員能建立管理員帳號/邀請（防提權）；`send_email_code` 加入 60 秒寄信頻率限制與統一成功回應（防 email 轟炸與帳號枚舉）；`admin_login` 的 TOTP/Email 驗證碼失敗計入暴力破解鎖定 |
 | 0.15.2 | 2026-08-11 | 審計日誌的使用者與設備改顯示完整名稱：`AuditLogOut` 新增 `user_name`/`device_name`，`list_audits`、`export_csv` 與 API Token 查詢（`admin_apitokens.rs::query_by_token`）的 SQL 改以 `LEFT JOIN users`/`devices` 撈取名稱（使用者優先取 `display_name`，未設定時退回 `name`；設備取 `name`），CSV 匯出新增 `user_name`/`device_name` 欄位；前端 `AuditLog` 介面與審計日誌頁改顯示名稱而非 `user_id`/`device_id` |

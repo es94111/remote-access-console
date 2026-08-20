@@ -176,7 +176,7 @@ export default function Devices() {
                   <tr key={d.guid}>
                     <td className="table__id">{d.guid}</td>
                     <td>{d.name || <span className="text-muted">未命名</span>}</td>
-                    <td>{d.os || '—'}</td>
+                    <td>{d.os || d.platform || '—'}</td>
                     <td>{d.platform || '—'}</td>
                     <td>
                       <SelectField

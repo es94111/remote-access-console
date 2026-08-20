@@ -1,6 +1,18 @@
 {
-  "currentVersion": "0.15.4",
+  "currentVersion": "0.15.5",
   "releases": [
+    {
+      "version": "0.15.5",
+      "date": "2026-08-20",
+      "title": "設備管理頁作業系統欄位缺省時退回平台",
+      "type": "fixed",
+      "changes": [
+        {
+          "tag": "fixed",
+          "text": "設備管理頁「作業系統」欄位，對透過 --assign／--deploy 註冊（只記錄平台、未回報作業系統）或尚未上傳系統資訊的設備，原本顯示「—」，現在會退回顯示平台資訊（cli／deploy 等），不再留白。"
+        }
+      ]
+    },
     {
       "version": "0.15.4",
       "date": "2026-08-17",
