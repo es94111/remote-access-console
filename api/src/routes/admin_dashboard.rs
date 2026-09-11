@@ -10,6 +10,9 @@ use crate::error::ApiError;
 
 /// 非管理員的設備範圍 WHERE 條件（與 list_devices 相同規則）。
 /// 回傳 (條件字串, 參數)；條件永非空（無範圍時只看自己的設備）。
+///
+/// 回傳字串僅由固定 SQL 片段與 `?` 佔位符組成，實際值一律走 bind 參數，
+/// 因此可安全交給 `sqlx::AssertSqlSafe`。
 fn device_scope_conditions(scope: &super::ScopeInfo, me: i64) -> (String, Vec<i64>) {
     let mut conds: Vec<String> = Vec::new();
     let mut binds: Vec<i64> = Vec::new();
@@ -105,7 +108,7 @@ pub async fn stats(
     } else if scope.has_individual {
         let ph = vec!["?"; scope.user_group_ids.len()].join(",");
         let sql = format!("SELECT COUNT(*) FROM users WHERE id = ? OR group_id IN ({ph})");
-        let mut q = sqlx::query_as::<_, (i64,)>(&sql).bind(me);
+        let mut q = sqlx::query_as::<_, (i64,)>(sqlx::AssertSqlSafe(sql)).bind(me);
         for g in &scope.user_group_ids {
             q = q.bind(*g);
         }
@@ -113,7 +116,7 @@ pub async fn stats(
     } else {
         let ph = vec!["?"; scope.user_group_ids.len()].join(",");
         let sql = format!("SELECT COUNT(*) FROM users WHERE group_id IN ({ph})");
-        let mut q = sqlx::query_as::<_, (i64,)>(&sql);
+        let mut q = sqlx::query_as::<_, (i64,)>(sqlx::AssertSqlSafe(sql));
         for g in &scope.user_group_ids {
             q = q.bind(*g);
         }
@@ -124,7 +127,7 @@ pub async fn stats(
     let (dev_cond, dev_binds) = device_scope_conditions(&scope, me);
     let devices: (i64,) = {
         let sql = format!("SELECT COUNT(*) FROM devices WHERE {dev_cond}");
-        let mut q = sqlx::query_as::<_, (i64,)>(&sql);
+        let mut q = sqlx::query_as::<_, (i64,)>(sqlx::AssertSqlSafe(sql));
         for b in &dev_binds {
             q = q.bind(*b);
         }
@@ -134,7 +137,7 @@ pub async fn stats(
         let sql = format!(
             "SELECT COUNT(*) FROM devices WHERE {dev_cond} AND last_online > NOW() - INTERVAL 5 MINUTE"
         );
-        let mut q = sqlx::query_as::<_, (i64,)>(&sql);
+        let mut q = sqlx::query_as::<_, (i64,)>(sqlx::AssertSqlSafe(sql));
         for b in &dev_binds {
             q = q.bind(*b);
         }
@@ -162,7 +165,7 @@ pub async fn stats(
         format!("a.user_id = ? OR a.device_id IN (SELECT id FROM devices WHERE {dev_cond})");
     let audits: (i64,) = {
         let sql = format!("SELECT COUNT(*) FROM audit_logs a WHERE {audit_where}");
-        let mut q = sqlx::query_as::<_, (i64,)>(&sql).bind(me);
+        let mut q = sqlx::query_as::<_, (i64,)>(sqlx::AssertSqlSafe(sql)).bind(me);
         for b in &dev_binds {
             q = q.bind(*b);
         }
@@ -176,8 +179,10 @@ pub async fn stats(
              WHERE {audit_where}
              ORDER BY a.id DESC LIMIT 10"
         );
-        let mut q =
-            sqlx::query_as::<_, (i64, String, String, String, Option<String>)>(&sql).bind(me);
+        let mut q = sqlx::query_as::<_, (i64, String, String, String, Option<String>)>(
+            sqlx::AssertSqlSafe(sql),
+        )
+        .bind(me);
         for b in &dev_binds {
             q = q.bind(*b);
         }

@@ -8,49 +8,51 @@ name = "rustdesk-api"
 path = "src/main.rs"
 
 [dependencies]
-axum = "0.7"
+axum = "0.8"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sqlx = { version = "0.8", features = ["runtime-tokio", "mysql", "macros", "migrate", "chrono"] }
-jsonwebtoken = { version = "10", features = ["rust_crypto"] }
-argon2 = "0.5"
-rand = "0.8"
+sqlx = { version = "0.9", features = ["runtime-tokio", "mysql", "macros", "migrate", "chrono"] }
+jsonwebtoken = { version = "11", features = ["rust_crypto"] }
+argon2 = "0.6"
+rand = "0.10"
 uuid = { version = "1", features = ["v4"] }
-tower-http = { version = "0.5", features = ["cors", "trace"] }
-async-trait = "0.1"
+tower-http = { version = "0.7", features = ["cors", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1"
 chrono = { version = "0.4", features = ["serde"] }
-totp-rs = { version = "5", features = ["otpauth", "gen_secret"] }
+totp-rs = { version = "6", features = ["otpauth", "gen_secret"] }
 data-encoding = "2"
 ipnet = "2"
 lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "builder", "tokio1", "rustls-tls", "tokio1-rustls-tls", "pool"] }
 # OIDC：用 reqwest 向 IdP 換 token / 取 userinfo
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "rustls-tls-native-roots"] }
+# reqwest 0.13 起 rustls 為預設 TLS backend，feature 更名 rustls-tls → rustls，
+# 憑證根改用 rustls-platform-verifier（系統信任庫），不再需要 native-roots feature。
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "form"] }
 # LDAP / Active Directory 驗證（ldap3 預設即 async，無需 async feature）
 ldap3 = { version = "0.12", default-features = false, features = ["tls-rustls-ring"] }
 # base64url（OIDC state/PKCE 用）
-base64 = "0.22"
+base64 = "0.23"
 # SAML SSO：解析 Assertion XML（quick-xml）+ 驗證 XMLDSig RSA-SHA256 簽章（rsa + x509-parser，純 Rust 無系統依賴）
-quick-xml = "0.41"
-rsa = "0.9"
-sha2 = "0.10"
-x509-parser = "0.16"
+quick-xml = "0.42"
+# rsa 0.9（最新）仍綁定 digest 0.10；啟用其 sha2 feature 以取得與 rsa 相容的 SHA-256 型別。
+rsa = { version = "0.9", features = ["sha2"] }
+sha2 = "0.11"
+x509-parser = "0.18"
 # 地理位置 relay 自動選擇：讀取 MaxMind/DB-IP mmdb 做國家查詢
-maxminddb = "0.30"
+maxminddb = "0.31"
 # GeoIP 庫下載/解壓（MaxMind tar.gz、DB-IP gz）
 flate2 = "1"
 tar = "0.4"
 # Windows 一鍵安裝包（ZIP，保留官方 MSI 原始位元）
-zip = { version = "2.4.2", default-features = false }
-oxixml-c14n = "0.1.1"
-oxixml-dom = "0.1.1"
+zip = { version = "8", default-features = false }
+oxixml-c14n = "0.1.2"
+oxixml-dom = "0.1.2"
 
 [dev-dependencies]
-tower = { version = "0.4", features = ["util"] }
+tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
-totp-rs = { version = "5", features = ["otpauth", "gen_secret"] }
+totp-rs = { version = "6", features = ["otpauth", "gen_secret"] }
 data-encoding = "2"
-base64 = "0.22"
+base64 = "0.23"

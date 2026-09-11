@@ -245,46 +245,49 @@ pub fn build_router(state: AppState) -> axum::Router {
             "/api/users",
             get(admin_users::list_users).post(admin_users::create_user),
         )
-        .route("/api/users/:guid", delete(admin_users::delete_user))
-        .route("/api/users/:guid/disable", post(admin_users::disable_user))
-        .route("/api/users/:guid/enable", post(admin_users::enable_user))
+        .route("/api/users/{guid}", delete(admin_users::delete_user))
+        .route("/api/users/{guid}/disable", post(admin_users::disable_user))
+        .route("/api/users/{guid}/enable", post(admin_users::enable_user))
         .route(
-            "/api/users/:guid/group",
+            "/api/users/{guid}/group",
             post(admin_users::assign_user_group),
         )
         .route(
-            "/api/users/:guid/force-logout",
+            "/api/users/{guid}/force-logout",
             post(admin_users::force_logout),
         )
-        .route("/api/users/:guid/role", post(admin_users::assign_user_role))
         .route(
-            "/api/users/:guid/admin-roles",
+            "/api/users/{guid}/role",
+            post(admin_users::assign_user_role),
+        )
+        .route(
+            "/api/users/{guid}/admin-roles",
             get(admin_users::list_user_roles).post(admin_users::set_user_roles),
         )
         .route(
-            "/api/users/:guid/assign-devices",
+            "/api/users/{guid}/assign-devices",
             post(admin_users::assign_devices_to_user),
         )
         .route(
-            "/api/users/:guid/email-2fa",
+            "/api/users/{guid}/email-2fa",
             post(admin_users::set_email_2fa),
         )
         .route(
-            "/api/users/:guid/ip-whitelist",
+            "/api/users/{guid}/ip-whitelist",
             post(admin_users::set_ip_whitelist),
         )
         .route("/api/devices", get(admin_devices::list_devices))
-        .route("/api/devices/:guid", delete(admin_devices::delete_device))
+        .route("/api/devices/{guid}", delete(admin_devices::delete_device))
         .route(
-            "/api/devices/:guid/disable",
+            "/api/devices/{guid}/disable",
             post(admin_devices::disable_device),
         )
         .route(
-            "/api/devices/:guid/enable",
+            "/api/devices/{guid}/enable",
             post(admin_devices::enable_device),
         )
         .route(
-            "/api/devices/:guid/group",
+            "/api/devices/{guid}/group",
             post(admin_devices::assign_device_group),
         )
         .route("/api/audits/conn", get(admin_audits::list_conn))
@@ -292,16 +295,16 @@ pub fn build_router(state: AppState) -> axum::Router {
         .route("/api/audits/alarm", get(admin_audits::list_alarm))
         .route("/api/audits/console", get(admin_audits::list_console))
         // 稽核 CSV 匯出
-        .route("/api/audits/export/:kind", get(admin_audits::export_csv))
+        .route("/api/audits/export/{kind}", get(admin_audits::export_csv))
         // 連線備註編輯
-        .route("/api/audits/:id/note", post(admin_audits::set_note))
+        .route("/api/audits/{id}/note", post(admin_audits::set_note))
         // API Token 管理
         .route(
             "/api/admin/api-tokens",
             get(admin_apitokens::list_tokens).post(admin_apitokens::create_token),
         )
         .route(
-            "/api/admin/api-tokens/:guid",
+            "/api/admin/api-tokens/{guid}",
             delete(admin_apitokens::delete_token),
         )
         // 以 API token 程式化查詢稽核日誌（不需 Bearer）
@@ -321,40 +324,43 @@ pub fn build_router(state: AppState) -> axum::Router {
         )
         .route("/api/admin/ab/all", get(admin_ab::all_profiles))
         .route(
-            "/api/admin/ab/:guid/permissions",
+            "/api/admin/ab/{guid}/permissions",
             get(admin_ab::list_permissions),
         )
-        .route("/api/admin/ab/:guid/share", post(admin_ab::share))
-        .route("/api/admin/ab/:guid/unshare", post(admin_ab::unshare))
+        .route("/api/admin/ab/{guid}/share", post(admin_ab::share))
+        .route("/api/admin/ab/{guid}/unshare", post(admin_ab::unshare))
         .route(
-            "/api/admin/ab/:guid/password",
+            "/api/admin/ab/{guid}/password",
             post(admin_ab::set_ab_password),
         )
         // 通訊錄內容（tags / peers）CRUD
         .route(
-            "/api/ab/tags/:guid",
+            "/api/ab/tags/{guid}",
             get(admin_ab::list_tags).post(admin_ab::list_tags_client),
         )
-        .route("/api/ab/tag/add/:guid", post(admin_ab::add_tag))
+        .route("/api/ab/tag/add/{guid}", post(admin_ab::add_tag))
         .route(
-            "/api/ab/tag/update/:guid",
+            "/api/ab/tag/update/{guid}",
             post(admin_ab::update_tag).put(admin_ab::update_tag),
         )
         .route(
-            "/api/ab/tag/rename/:guid",
+            "/api/ab/tag/rename/{guid}",
             axum::routing::put(admin_ab::rename_tag),
         )
-        .route("/api/ab/tag/:guid", delete(admin_ab::delete_tag))
-        .route("/api/ab/peers/:guid", get(admin_ab::list_peers))
-        .route("/api/ab/peer/add/:guid", post(admin_ab::add_peer))
+        .route("/api/ab/tag/{guid}", delete(admin_ab::delete_tag))
+        .route("/api/ab/peers/{guid}", get(admin_ab::list_peers))
+        .route("/api/ab/peer/add/{guid}", post(admin_ab::add_peer))
         .route(
-            "/api/ab/peer/update/:guid",
+            "/api/ab/peer/update/{guid}",
             post(admin_ab::update_peer).put(admin_ab::update_peer),
         )
-        .route("/api/ab/peer/:guid", delete(admin_ab::delete_peer))
-        .route("/api/ab/:guid/trash", get(admin_ab::list_trash))
-        .route("/api/ab/:guid/restore", post(admin_ab::restore_peer))
-        .route("/api/ab/:guid/trash/:peer_id", delete(admin_ab::purge_peer))
+        .route("/api/ab/peer/{guid}", delete(admin_ab::delete_peer))
+        .route("/api/ab/{guid}/trash", get(admin_ab::list_trash))
+        .route("/api/ab/{guid}/restore", post(admin_ab::restore_peer))
+        .route(
+            "/api/ab/{guid}/trash/{peer_id}",
+            delete(admin_ab::purge_peer),
+        )
         // 儀表板統計
         .route("/api/admin/dashboard/stats", get(admin_dashboard::stats))
         // 使用者邀請
@@ -363,7 +369,7 @@ pub fn build_router(state: AppState) -> axum::Router {
             get(admin_invites::list_invites).post(admin_invites::create_invite),
         )
         .route(
-            "/api/admin/invites/:token",
+            "/api/admin/invites/{token}",
             delete(admin_invites::revoke_invite),
         )
         .route("/api/invite/register", post(admin_invites::register))
@@ -372,8 +378,8 @@ pub fn build_router(state: AppState) -> axum::Router {
             "/api/admin/roles",
             get(admin_roles::list_roles).post(admin_roles::create_role),
         )
-        .route("/api/admin/roles/:guid", delete(admin_roles::delete_role))
-        .route("/api/admin/roles/:guid", post(admin_roles::update_role))
+        .route("/api/admin/roles/{guid}", delete(admin_roles::delete_role))
+        .route("/api/admin/roles/{guid}", post(admin_roles::update_role))
         // 可用權限鍵目錄（供前端勾選 UI）
         .route(
             "/api/admin/permissions/catalog",
@@ -385,7 +391,7 @@ pub fn build_router(state: AppState) -> axum::Router {
             get(admin_groups::list_user_groups).post(admin_groups::create_user_group),
         )
         .route(
-            "/api/admin/groups/users/:guid",
+            "/api/admin/groups/users/{guid}",
             delete(admin_groups::delete_user_group),
         )
         .route(
@@ -393,7 +399,7 @@ pub fn build_router(state: AppState) -> axum::Router {
             get(admin_groups::list_device_groups).post(admin_groups::create_device_group),
         )
         .route(
-            "/api/admin/groups/devices/:guid",
+            "/api/admin/groups/devices/{guid}",
             delete(admin_groups::delete_device_group).put(admin_groups::update_device_group),
         )
         .route(
@@ -419,23 +425,23 @@ pub fn build_router(state: AppState) -> axum::Router {
             get(admin_strategies::catalog),
         )
         .route(
-            "/api/admin/strategies/:guid",
+            "/api/admin/strategies/{guid}",
             put(admin_strategies::update_strategy),
         )
         .route(
-            "/api/admin/strategies/:guid",
+            "/api/admin/strategies/{guid}",
             delete(admin_strategies::delete_strategy),
         )
         .route(
-            "/api/admin/strategies/:guid/assign",
+            "/api/admin/strategies/{guid}/assign",
             post(admin_strategies::assign_strategy).delete(admin_strategies::unassign_strategy),
         )
         .route(
-            "/api/admin/strategies/:guid/assignments",
+            "/api/admin/strategies/{guid}/assignments",
             get(admin_strategies::list_assignments),
         )
         .route(
-            "/api/admin/strategies/:guid/duplicate",
+            "/api/admin/strategies/{guid}/duplicate",
             post(admin_strategies::duplicate_strategy),
         )
         // 控制角色
@@ -449,12 +455,12 @@ pub fn build_router(state: AppState) -> axum::Router {
             get(admin_control_roles::catalog),
         )
         .route(
-            "/api/admin/control-roles/:guid",
+            "/api/admin/control-roles/{guid}",
             put(admin_control_roles::update_control_role)
                 .delete(admin_control_roles::delete_control_role),
         )
         .route(
-            "/api/admin/users/:guid/control-role",
+            "/api/admin/users/{guid}/control-role",
             get(admin_control_roles::get_user_control_role)
                 .post(admin_control_roles::assign_user_control_role),
         )
@@ -473,18 +479,21 @@ pub fn build_router(state: AppState) -> axum::Router {
             get(admin_settings::get_deployment_preset).post(admin_settings::set_deployment_preset),
         )
         // 2FA 管理
-        .route("/api/admin/users/:guid/tfa", get(admin_tfa::status))
+        .route("/api/admin/users/{guid}/tfa", get(admin_tfa::status))
         .route(
-            "/api/admin/users/:guid/tfa/generate",
+            "/api/admin/users/{guid}/tfa/generate",
             post(admin_tfa::generate),
         )
-        .route("/api/admin/users/:guid/tfa/enable", post(admin_tfa::enable))
         .route(
-            "/api/admin/users/:guid/tfa/disable",
+            "/api/admin/users/{guid}/tfa/enable",
+            post(admin_tfa::enable),
+        )
+        .route(
+            "/api/admin/users/{guid}/tfa/disable",
             post(admin_tfa::disable),
         )
         .route(
-            "/api/admin/users/:guid/tfa/backup-codes",
+            "/api/admin/users/{guid}/tfa/backup-codes",
             post(admin_tfa::generate_backup_codes),
         )
         // TOTP 強制
@@ -512,7 +521,7 @@ pub fn build_router(state: AppState) -> axum::Router {
             get(admin_settings::list_email_logs),
         )
         .route(
-            "/api/admin/settings/emails/:id/status",
+            "/api/admin/settings/emails/{id}/status",
             get(admin_settings::email_log_status),
         )
         // 中繼伺服器設定
@@ -579,16 +588,16 @@ pub fn build_router(state: AppState) -> axum::Router {
             get(admin_alarm_rules::list).post(admin_alarm_rules::create),
         )
         .route(
-            "/api/admin/alarm-rules/:guid",
+            "/api/admin/alarm-rules/{guid}",
             put(admin_alarm_rules::update).delete(admin_alarm_rules::delete),
         )
         .route(
-            "/api/admin/alarm-rules/:guid/test",
+            "/api/admin/alarm-rules/{guid}/test",
             post(admin_alarm_rules::test_rule),
         )
         // 設備連線歷史
         .route(
-            "/api/devices/:guid/history",
+            "/api/devices/{guid}/history",
             get(admin_devices::device_history),
         )
         // 設定備份/還原
@@ -613,7 +622,6 @@ pub fn build_router(state: AppState) -> axum::Router {
 /// 從 Authorization: Bearer <token> 萃取 claims 的 axum extractor。
 pub struct AuthUser(pub Claims);
 
-#[async_trait::async_trait]
 impl<S> FromRequestParts<S> for AuthUser
 where
     AppState: FromRef<S>,
@@ -666,7 +674,6 @@ where
 /// 要求管理員權限。
 pub struct AdminUser(pub Claims);
 
-#[async_trait::async_trait]
 impl<S> FromRequestParts<S> for AdminUser
 where
     AppState: FromRef<S>,
@@ -714,7 +721,6 @@ where
 /// 若無（如測試用 oneshot 直接呼叫）則回退到預設 IP，避免 500。
 pub struct ClientIp(pub String);
 
-#[async_trait::async_trait]
 impl<S> FromRequestParts<S> for ClientIp
 where
     S: Send + Sync,
@@ -735,7 +741,6 @@ where
 /// 與 AdminUser 不同，此 extractor 不要求 is_admin，供角色權限委派使用。
 pub struct ConsoleUser(pub Claims);
 
-#[async_trait::async_trait]
 impl<S> FromRequestParts<S> for ConsoleUser
 where
     AppState: FromRef<S>,
@@ -825,7 +830,6 @@ impl Session {
     }
 }
 
-#[async_trait::async_trait]
 impl<S> FromRequestParts<S> for Session
 where
     AppState: FromRef<S>,

@@ -65,7 +65,10 @@ async fn reset_tables(pool: &sqlx::MySqlPool) {
         "admin_roles",
         "alarm_rules",
     ] {
-        let _ = sqlx::query(&format!("DELETE FROM {t}")).execute(pool).await;
+        // 資料表名稱皆為上方硬編碼字面值，非使用者輸入，故可安全內插。
+        let _ = sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {t}")))
+            .execute(pool)
+            .await;
     }
 }
 
@@ -564,13 +567,18 @@ async fn tfa_generate_and_enable() {
     let raw = data_encoding::BASE32_NOPAD
         .decode(secret.as_bytes())
         .unwrap();
-    let totp =
-        totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 0, 30, raw, None, String::new()).unwrap();
+    let totp = totp_rs::Builder::new()
+        .with_algorithm(totp_rs::Algorithm::SHA1)
+        .with_digits(6)
+        .with_step_duration(30)
+        .with_secret(raw)
+        .build()
+        .unwrap();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let code = totp.generate(now);
+    let code = totp.generate(now).to_string();
     let (s3, v3) = post_json(
         &app,
         &format!("/api/admin/users/{guid}/tfa/enable"),
@@ -2902,13 +2910,18 @@ async fn admin_login_requires_tfa_when_enabled() {
     let raw = data_encoding::BASE32_NOPAD
         .decode(secret.as_bytes())
         .unwrap();
-    let totp =
-        totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 0, 30, raw, None, String::new()).unwrap();
+    let totp = totp_rs::Builder::new()
+        .with_algorithm(totp_rs::Algorithm::SHA1)
+        .with_digits(6)
+        .with_step_duration(30)
+        .with_secret(raw)
+        .build()
+        .unwrap();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let code = totp.generate(now);
+    let code = totp.generate(now).to_string();
     let (s1, v1) = post_json(
         &app,
         &format!("/api/admin/users/{guid}/tfa/enable"),
@@ -2977,13 +2990,18 @@ async fn client_login_requires_email_check_flow_when_tfa_enabled() {
     let raw = data_encoding::BASE32_NOPAD
         .decode(secret.as_bytes())
         .unwrap();
-    let totp =
-        totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 0, 30, raw, None, String::new()).unwrap();
+    let totp = totp_rs::Builder::new()
+        .with_algorithm(totp_rs::Algorithm::SHA1)
+        .with_digits(6)
+        .with_step_duration(30)
+        .with_secret(raw)
+        .build()
+        .unwrap();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let code = totp.generate(now);
+    let code = totp.generate(now).to_string();
     let (s1, v1) = post_json(
         &app,
         &format!("/api/admin/users/{guid}/tfa/enable"),
@@ -3303,14 +3321,21 @@ async fn tfa_continuation_requires_recent_password_challenge() {
     let raw = data_encoding::BASE32_NOPAD
         .decode(secret.as_bytes())
         .unwrap();
-    let totp =
-        totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 0, 30, raw, None, String::new()).unwrap();
-    let code = totp.generate(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs(),
-    );
+    let totp = totp_rs::Builder::new()
+        .with_algorithm(totp_rs::Algorithm::SHA1)
+        .with_digits(6)
+        .with_step_duration(30)
+        .with_secret(raw)
+        .build()
+        .unwrap();
+    let code = totp
+        .generate(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .to_string();
     let (s_enable, v_enable) = post_json(
         &app,
         &format!("/api/admin/users/{guid}/tfa/enable"),
@@ -3320,12 +3345,14 @@ async fn tfa_continuation_requires_recent_password_challenge() {
     .await;
     assert_eq!(s_enable, StatusCode::OK, "{v_enable}");
 
-    let code = totp.generate(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs(),
-    );
+    let code = totp
+        .generate(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .to_string();
     let (s_direct, direct) = post_json(
         &app,
         "/api/login",
@@ -3352,12 +3379,14 @@ async fn tfa_continuation_requires_recent_password_challenge() {
     assert_eq!(s_first, StatusCode::OK, "{first}");
     assert_eq!(first["type"], "email_check");
 
-    let code2 = totp.generate(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs(),
-    );
+    let code2 = totp
+        .generate(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .to_string();
     let (s_second, second) = post_json(
         &app,
         "/api/login",

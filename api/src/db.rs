@@ -612,7 +612,8 @@ async fn ensure_column(pool: &MySqlPool, table: &str, col: &str, ddl: &str) -> a
     .await?;
     let n: i64 = row.try_get("n")?;
     if n == 0 {
-        sqlx::query(&format!("ALTER TABLE `{table}` {ddl}"))
+        // table/col/ddl 皆為本檔案內硬編碼的識別字，非使用者輸入。
+        sqlx::query(sqlx::AssertSqlSafe(format!("ALTER TABLE `{table}` {ddl}")))
             .execute(pool)
             .await?;
     }
@@ -631,7 +632,8 @@ async fn ensure_index(pool: &MySqlPool, table: &str, index: &str, ddl: &str) -> 
     .await?;
     let n: i64 = row.try_get("n")?;
     if n == 0 {
-        sqlx::query(&format!("ALTER TABLE `{table}` {ddl}"))
+        // table/index/ddl 皆為本檔案內硬編碼的識別字，非使用者輸入。
+        sqlx::query(sqlx::AssertSqlSafe(format!("ALTER TABLE `{table}` {ddl}")))
             .execute(pool)
             .await?;
     }

@@ -11,25 +11,12 @@ permissions:
 jobs:
   rust:
     name: Rust API
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: ubuntu-latest
     env:
       TEST_DATABASE_URL: ${{ secrets.TEST_DATABASE_URL }}
     steps:
       - name: Checkout repository
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          cd "$GITHUB_WORKSPACE"
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          git init
-          git remote remove origin 2>/dev/null || true
-          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
-          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
-          git -c http.extraheader="AUTHORIZATION: basic $auth" fetch --no-tags --prune --depth=1 origin "$GITHUB_REF"
-          git checkout --force --detach "$GITHUB_SHA" 2>/dev/null || git checkout --force --detach FETCH_HEAD
-          git clean -ffdx
+        uses: actions/checkout@v7
 
       - name: Set up stable Rust
         shell: bash
@@ -92,46 +79,17 @@ jobs:
 
   web:
     name: Web admin
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          cd "$GITHUB_WORKSPACE"
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          git init
-          git remote remove origin 2>/dev/null || true
-          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
-          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
-          git -c http.extraheader="AUTHORIZATION: basic $auth" fetch --no-tags --prune --depth=1 origin "$GITHUB_REF"
-          git checkout --force --detach "$GITHUB_SHA" 2>/dev/null || git checkout --force --detach FETCH_HEAD
-          git clean -ffdx
+        uses: actions/checkout@v7
 
       - name: Set up Node.js 22
-        shell: bash
-        run: |
-          set -euo pipefail
-          command -v curl >/dev/null 2>&1 || { echo "curl is required to install Node.js" >&2; exit 1; }
-          base_url="https://nodejs.org/dist/latest-v22.x"
-          sums="$(curl -fsSL "$base_url/SHASUMS256.txt")"
-          archive="$(printf '%s\n' "$sums" | awk '$2 ~ /^node-v[0-9.]+-linux-x64\.tar\.xz$/ {print $2; exit}')"
-          checksum="$(printf '%s\n' "$sums" | awk -v archive="$archive" '$2 == archive {print $1; exit}')"
-          test -n "$archive"
-          test -n "$checksum"
-          archive_path="$RUNNER_TEMP/$archive"
-          install_dir="$RUNNER_TEMP/node22"
-          curl -fsSL "$base_url/$archive" -o "$archive_path"
-          printf '%s  %s\n' "$checksum" "$archive_path" | sha256sum -c -
-          rm -rf "$install_dir"
-          mkdir -p "$install_dir"
-          tar -xJf "$archive_path" -C "$install_dir" --strip-components=1
-          echo "$install_dir/bin" >> "$GITHUB_PATH"
-          export PATH="$install_dir/bin:$PATH"
-          node --version
-          npm --version
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
 
       - name: Install dependencies
         shell: bash
