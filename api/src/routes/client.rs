@@ -2693,7 +2693,7 @@ fn verify_saml_digest(xml: &str, signed_info: &str) -> anyhow::Result<String> {
     let expected = base64::engine::general_purpose::STANDARD
         .decode(digest_value.trim())
         .map_err(|e| anyhow::anyhow!("DigestValue base64 解碼失敗: {e}"))?;
-    if digest.as_slice() != expected.as_slice() {
+    if digest[..] != expected[..] {
         anyhow::bail!("SAML Assertion digest 驗證失敗，內容可能被竄改");
     }
     Ok(id.to_string())

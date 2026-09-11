@@ -45,8 +45,8 @@ flate2 = "1"
 tar = "0.4"
 # Windows 一鍵安裝包（ZIP，保留官方 MSI 原始位元）
 zip = { version = "2.4.2", default-features = false }
-oxixml-c14n = "0.1.1"
-oxixml-dom = "0.1.1"
+oxixml-c14n = "0.1.2"
+oxixml-dom = "0.1.2"
 
 [dev-dependencies]
 tower = { version = "0.4", features = ["util"] }
