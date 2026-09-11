@@ -15,7 +15,7 @@ env:
 jobs:
   docker:
     name: Build & push images (${{ matrix.name }})
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
@@ -29,20 +29,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          cd "$GITHUB_WORKSPACE"
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          git init
-          git remote remove origin 2>/dev/null || true
-          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
-          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
-          git -c http.extraheader="AUTHORIZATION: basic $auth" fetch --no-tags --prune --depth=1 origin "$GITHUB_REF"
-          git checkout --force --detach "$GITHUB_SHA" 2>/dev/null || git checkout --force --detach FETCH_HEAD
-          git clean -ffdx
+        uses: actions/checkout@v7
 
       - name: Check Docker and Docker Hub credentials
         shell: bash
@@ -53,12 +40,12 @@ jobs:
           set -euo pipefail
 
           if ! command -v docker >/dev/null 2>&1; then
-            echo "Docker CLI is not installed on this self-hosted runner." >&2
+            echo "Docker CLI is not available on this runner." >&2
             exit 1
           fi
 
           if ! docker info >/dev/null 2>&1; then
-            echo "Docker is installed, but the runner user cannot access the Docker daemon." >&2
+            echo "Docker is installed, but the Docker daemon is not reachable." >&2
             exit 1
           fi
 
