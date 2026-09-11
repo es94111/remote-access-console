@@ -121,7 +121,7 @@ pub async fn list_devices(
             Option<String>,
             String,
         ),
-    >(&sql);
+    >(sqlx::AssertSqlSafe(sql));
     for b in &binds {
         if let Some(i) = b.as_i64() {
             q = q.bind(i);
@@ -352,7 +352,7 @@ pub async fn device_history(
             "SELECT id FROM devices WHERE guid = ? AND ({})",
             conds.join(" OR ")
         );
-        let mut q = sqlx::query_as::<_, (i64,)>(&sql).bind(&guid);
+        let mut q = sqlx::query_as::<_, (i64,)>(sqlx::AssertSqlSafe(sql)).bind(&guid);
         for b in &binds {
             q = q.bind(*b);
         }

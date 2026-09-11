@@ -453,7 +453,7 @@ async fn download_official_windows_installer() -> Result<OfficialWindowsInstalle
         bytes.extend_from_slice(&chunk);
     }
 
-    let actual_sha256 = format!("{:x}", Sha256::digest(&bytes));
+    let actual_sha256 = data_encoding::HEXLOWER.encode(&Sha256::digest(&bytes));
     if !actual_sha256.eq_ignore_ascii_case(RUSTDESK_WINDOWS_X64_MSI_SHA256) {
         tracing::error!(
             expected_sha256 = RUSTDESK_WINDOWS_X64_MSI_SHA256,

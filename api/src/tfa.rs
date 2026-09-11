@@ -3,29 +3,28 @@
 //! 用 totp-rs 產生標準 TOTP，可被 Google Authenticator / Aegis 等 App 掃描。
 
 use anyhow::Result;
-use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use argon2::Argon2;
 use data_encoding::BASE32_NOPAD;
-use rand::Rng;
-use totp_rs::{Algorithm, Secret, TOTP};
+use rand::RngExt;
+use totp_rs::{Algorithm, Builder, Secret};
 
 /// 產生新的 TOTP 密鑰（base32）與對應的 otpauth:// URI（供 QR code 掃描）。
 pub fn generate_secret(account: &str, issuer: &str) -> Result<(String, String)> {
-    // generate_secret() 回傳 Secret::Encoded(base32)，to_bytes() 取回原始位元組
-    let secret = Secret::generate_secret();
-    let raw = secret.to_bytes()?;
+    let secret = Secret::generate();
+    let raw = secret.as_bytes().to_vec();
     let secret_b32 = BASE32_NOPAD.encode(&raw).to_uppercase();
 
-    let totp = TOTP::new(
-        Algorithm::SHA1,
-        6,
-        0,  // skew（允許偏移窗口數，我們自己用 generate 驗證，設 0）
-        30, // step 秒
-        raw,
-        Some(issuer.to_string()),
-        account.to_string(),
-    )?;
-    let uri = totp.get_url();
+    let totp = Builder::new()
+        .with_algorithm(Algorithm::SHA1)
+        .with_digits(6)
+        .with_skew(0)
+        .with_step_duration(30)
+        .with_secret(raw)
+        .with_issuer(Some(issuer))
+        .with_account_name(account)
+        .build()?;
+    let uri = totp.to_url()?;
     Ok((secret_b32, uri))
 }
 
@@ -34,7 +33,14 @@ pub fn verify_otp(secret_b32: &str, code: &str) -> bool {
     let Ok(raw) = BASE32_NOPAD.decode(secret_b32.trim().as_bytes()) else {
         return false;
     };
-    let Ok(totp) = TOTP::new(Algorithm::SHA1, 6, 0, 30, raw, None, String::new()) else {
+    let Ok(totp) = Builder::new()
+        .with_algorithm(Algorithm::SHA1)
+        .with_digits(6)
+        .with_skew(1) // 容忍 ±1 個 30 秒窗口（時鐘偏移）
+        .with_step_duration(30)
+        .with_secret(raw)
+        .build()
+    else {
         return false;
     };
     let code = code.trim();
@@ -45,28 +51,19 @@ pub fn verify_otp(secret_b32: &str, code: &str) -> bool {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    // generate() 內部會除以 step(30)，這裡傳入秒數；±30 秒容忍時鐘偏移。
-    for offset in [-30i64, 0, 30] {
-        let slot = now as i64 + offset;
-        if slot < 0 {
-            continue;
-        }
-        if totp.generate(slot as u64) == code {
-            return true;
-        }
-    }
-    false
+    // check() 會除以 step(30)，這裡傳入秒數，並套用上面的 skew。
+    totp.check(code, now).is_some()
 }
 
 /// 產生 N 個隨機備用碼（每個 10 字元 A-Z0-9）。回明文清單供一次性顯示。
 pub fn generate_backup_codes(count: usize) -> Vec<String> {
     const CHARS: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // 排除易混淆的 0/O/1/I
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     (0..count)
         .map(|_| {
             (0..10)
                 .map(|_| {
-                    let idx = rng.gen_range(0..CHARS.len());
+                    let idx = rng.random_range(0..CHARS.len());
                     CHARS[idx] as char
                 })
                 .collect::<String>()
@@ -74,22 +71,18 @@ pub fn generate_backup_codes(count: usize) -> Vec<String> {
         .collect()
 }
 
-/// Hash 備用碼（argon2id，與密碼同法）。
+/// Hash 備用碼（argon2id，與密碼同法）。salt 由 argon2 自動產生。
 pub fn hash_code(code: &str) -> Result<String> {
-    let salt = SaltString::generate(&mut argon2::password_hash::rand_core::OsRng);
     Ok(Argon2::default()
-        .hash_password(code.as_bytes(), &salt)
+        .hash_password(code.as_bytes())
         .map_err(|e| anyhow::anyhow!("hash error: {e}"))?
         .to_string())
 }
 
 /// 驗證明文碼是否符合某個 hash。
 pub fn verify_code(code: &str, hash: &str) -> bool {
-    let Ok(parsed) = PasswordHash::new(hash) else {
-        return false;
-    };
     Argon2::default()
-        .verify_password(code.trim().as_bytes(), &parsed)
+        .verify_password(code.trim().as_bytes(), hash)
         .is_ok()
 }
 
@@ -116,12 +109,19 @@ mod tests {
         assert!(uri.starts_with("otpauth://"));
 
         let raw = BASE32_NOPAD.decode(secret.as_bytes()).unwrap();
-        let totp = TOTP::new(Algorithm::SHA1, 6, 0, 30, raw, None, String::new()).unwrap();
+        let totp = Builder::new()
+            .with_algorithm(Algorithm::SHA1)
+            .with_digits(6)
+            .with_skew(0)
+            .with_step_duration(30)
+            .with_secret(raw)
+            .build()
+            .unwrap();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let code = totp.generate(now);
+        let code = totp.generate(now).to_string();
         assert!(verify_otp(&secret, &code));
         assert!(!verify_otp(&secret, "000000"));
     }

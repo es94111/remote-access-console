@@ -421,9 +421,11 @@ pub(crate) async fn send_login_code(state: &AppState, email: &str) -> Result<(),
 
     // 產生 6 位數字驗證碼並 hash 儲存
     let code: String = {
-        use rand::Rng;
-        let mut rng = rand::thread_rng();
-        (0..6).map(|_| rng.gen_range(0..10).to_string()).collect()
+        use rand::RngExt;
+        let mut rng = rand::rng();
+        (0..6)
+            .map(|_| rng.random_range(0..10).to_string())
+            .collect()
     };
     let code_hash = crate::tfa::hash_code(&code).map_err(|e| ApiError::internal(e.to_string()))?;
     let expires_at = chrono::Utc::now().naive_utc() + chrono::Duration::minutes(5);
@@ -1264,7 +1266,7 @@ pub async fn devices_cli(
     }
     if !sets.is_empty() {
         let sql = format!("UPDATE devices SET {} WHERE guid = ?", sets.join(", "));
-        let mut q = sqlx::query(&sql);
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql));
         for b in &binds {
             q = q.bind(b.as_str().unwrap_or(""));
         }
@@ -1943,8 +1945,8 @@ fn oauth_states() -> &'static std::sync::Mutex<std::collections::HashMap<String,
 /// 產生隨機 state（base64url）。
 fn random_state() -> String {
     let mut bytes = [0u8; 24];
-    use rand::RngCore;
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    use rand::Rng;
+    rand::rng().fill_bytes(&mut bytes);
     use base64::Engine;
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
@@ -2521,7 +2523,7 @@ fn parse_saml_assertion(xml: &str, only_element_id: &str) -> (String, String) {
             Ok(Event::Eof) => break,
             Ok(Event::Start(e)) => {
                 let name = e.name();
-                let name_bytes = name.as_ref();
+                let name_str = name.as_ref();
                 if !in_target && element_has_id(&e, only_element_id) {
                     in_target = true;
                     target_depth = depth;
@@ -2530,12 +2532,12 @@ fn parse_saml_assertion(xml: &str, only_element_id: &str) -> (String, String) {
                 if !in_target {
                     continue;
                 }
-                if name_bytes.ends_with(b"NameID") {
+                if name_str.ends_with("NameID") {
                     in_nameid = true;
-                } else if name_bytes.ends_with(b"Attribute") {
+                } else if name_str.ends_with("Attribute") {
                     for attr in e.attributes().flatten() {
-                        if attr.key.as_ref().ends_with(b"Name") {
-                            let val = String::from_utf8_lossy(attr.value.as_ref()).to_string();
+                        if attr.key.as_ref().ends_with("Name") {
+                            let val = attr.value.as_ref().to_string();
                             let l = val.to_lowercase();
                             if l.contains("email") || l.contains("mail") {
                                 in_attr_email = true;
@@ -2546,7 +2548,7 @@ fn parse_saml_assertion(xml: &str, only_element_id: &str) -> (String, String) {
             }
             Ok(Event::End(e)) => {
                 let name = e.name();
-                let name_bytes = name.as_ref();
+                let name_str = name.as_ref();
                 if in_target && depth == target_depth {
                     in_target = false;
                 }
@@ -2554,18 +2556,18 @@ fn parse_saml_assertion(xml: &str, only_element_id: &str) -> (String, String) {
                 if !in_target {
                     continue;
                 }
-                if name_bytes.ends_with(b"NameID") {
+                if name_str.ends_with("NameID") {
                     in_nameid = false;
-                } else if name_bytes.ends_with(b"Attribute") {
+                } else if name_str.ends_with("Attribute") {
                     in_attr_email = false;
                 }
             }
             // quick-xml 0.41 起文字與實體參照會拆成不同事件：
-            // - Event::Text 為未含實體的純文字（直接 decode，不需 unescape）
+            // - Event::Text 為未含實體的純文字（0.42 起為 &str，直接取用不需 unescape）
             // - Event::GeneralRef 為 &amp; / &#xNN; 等實體參照，需自行解析
             // 兩者都要累加，才能還原含實體的值（如 AT&amp;T → AT&T）。
             Ok(Event::Text(t)) => {
-                let text = t.decode().unwrap_or_default().into_owned();
+                let text = t.as_ref().to_string();
                 if in_target && in_nameid {
                     nameid.push_str(&text);
                 }
@@ -2593,8 +2595,8 @@ fn parse_saml_assertion(xml: &str, only_element_id: &str) -> (String, String) {
 fn element_has_id(e: &quick_xml::events::BytesStart, id: &str) -> bool {
     e.attributes().flatten().any(|attr| {
         let key = attr.key.as_ref();
-        (key.ends_with(b"ID") || key.ends_with(b"Id") || key.ends_with(b"id"))
-            && attr.value.as_ref() == id.as_bytes()
+        (key.ends_with("ID") || key.ends_with("Id") || key.ends_with("id"))
+            && attr.value.as_ref() == id
     })
 }
 
@@ -2607,8 +2609,7 @@ fn resolve_general_ref(r: &quick_xml::events::BytesRef) -> String {
             .map(|c| c.to_string())
             .unwrap_or_default()
     } else {
-        let name = String::from_utf8_lossy(r.as_ref()).into_owned();
-        quick_xml::escape::resolve_predefined_entity(&name)
+        quick_xml::escape::resolve_predefined_entity(r.as_ref())
             .unwrap_or("")
             .to_string()
     }
@@ -2642,7 +2643,8 @@ fn verify_saml_signature(xml: &str, cert_pem: &str) -> anyhow::Result<String> {
     let hash = hasher.finalize().to_vec();
     rsa_pub
         .verify(
-            rsa::pkcs1v15::Pkcs1v15Sign::new::<sha2::Sha256>(),
+            // rsa 0.9 綁定 digest 0.10，故簽章用的 SHA-256 型別取自 rsa 重新匯出的 sha2。
+            rsa::pkcs1v15::Pkcs1v15Sign::new::<rsa::sha2::Sha256>(),
             &hash,
             &sig_bytes,
         )

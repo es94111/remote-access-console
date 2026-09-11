@@ -151,7 +151,7 @@ pub async fn list_users(
         }
     }
     sql.push_str(" ORDER BY u.id");
-    let mut q = sqlx::query_as::<_, UserListRow>(&sql);
+    let mut q = sqlx::query_as::<_, UserListRow>(sqlx::AssertSqlSafe(sql));
     if !scope.has_global {
         if scope.user_group_ids.is_empty() {
             q = q.bind(session.sub);

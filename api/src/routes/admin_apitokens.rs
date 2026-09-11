@@ -112,11 +112,11 @@ pub async fn create_token(
         Some(s) => Some(parse_expiry(s)?),
     };
     let guid = uuid::Uuid::new_v4().to_string();
-    // 產生隨機明文 token（48 bytes base64url），用 OsRng 避免版本相依
+    // 產生隨機明文 token（48 bytes base64url）
     let token = {
         let mut bytes = [0u8; 48];
-        use rand::RngCore;
-        rand::rngs::OsRng.fill_bytes(&mut bytes);
+        use rand::Rng;
+        rand::rng().fill_bytes(&mut bytes);
         use base64::Engine;
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
     };
