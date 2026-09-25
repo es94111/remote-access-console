@@ -63,7 +63,7 @@ spec:
       terminationGracePeriodSeconds: 30
       containers:
         - name: caddy
-          image: caddy:2.10.2-alpine
+          image: caddy:2.11.4-alpine
           imagePullPolicy: IfNotPresent
           args:
             - caddy

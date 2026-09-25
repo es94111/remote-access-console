@@ -29,7 +29,7 @@ API health is `GET /api/health`; Compose service ordering is based on health con
 
 ## Build and validation
 
-The API Dockerfile compiles release Rust in a `rust:1.96` builder then runs a copied binary in `debian:bookworm-slim`. The web Dockerfile runs `npm run build` in Node 22 then serves static output through nginx, whose `/api/` proxy targets `api:21114`.
+The API Dockerfile compiles release Rust in a `rust:1.98` builder then runs a copied binary in `debian:trixie-slim`. The web Dockerfile runs `npm run build` in Node 24 then serves static output through nginx, whose `/api/` proxy targets `api:21114`.
 
 For source changes:
 
