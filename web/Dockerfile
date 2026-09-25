@@ -1,5 +1,5 @@
 # TypeScript 管理後台 - 建置靜態資源
-FROM node:22 AS builder
+FROM node:24 AS builder
 WORKDIR /build
 COPY package.json package-lock.json* ./
 RUN npm install

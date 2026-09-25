@@ -1,6 +1,6 @@
 # Rust API 伺服器 - 多階段建置
 # 階段 1: 編譯
-FROM rust:1.96 AS builder
+FROM rust:1.98 AS builder
 WORKDIR /build
 # 先複製 Cargo 檔以利用快取
 COPY Cargo.toml Cargo.lock* ./
@@ -13,7 +13,7 @@ RUN touch src/main.rs src/lib.rs \
     && cargo build --release
 
 # 階段 2: 執行環境
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates wget \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /build/target/release/rustdesk-api /usr/local/bin/rustdesk-api

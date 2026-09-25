@@ -71,7 +71,7 @@ spec:
       terminationGracePeriodSeconds: 60
       containers:
         - name: mysql
-          image: mysql:8.0
+          image: mysql:8.0.46
           imagePullPolicy: IfNotPresent
           args:
             - --character-set-server=utf8mb4
