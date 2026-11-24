@@ -42,22 +42,17 @@ pub fn sign_token(
         ver,
         exp,
     };
-    encode(
-        &Header::default(),
-        &claims,
-        &EncodingKey::from_secret(secret.as_bytes()),
-    )
-    .map_err(|e| anyhow::anyhow!("jwt encode: {e}"))
+    let key = EncodingKey::from_secret(secret.as_bytes())
+        .map_err(|e| anyhow::anyhow!("jwt encode: {e}"))?;
+    encode(&Header::default(), &claims, &key).map_err(|e| anyhow::anyhow!("jwt encode: {e}"))
 }
 
 /// 驗證 JWT，回傳 claims。
 pub fn verify_token(secret: &str, token: &str) -> anyhow::Result<Claims> {
-    let data = decode::<Claims>(
-        token,
-        &DecodingKey::from_secret(secret.as_bytes()),
-        &Validation::default(),
-    )
-    .map_err(|e| anyhow::anyhow!("jwt decode: {e}"))?;
+    let key = DecodingKey::from_secret(secret.as_bytes())
+        .map_err(|e| anyhow::anyhow!("jwt decode: {e}"))?;
+    let data = decode::<Claims>(token, &key, &Validation::default())
+        .map_err(|e| anyhow::anyhow!("jwt decode: {e}"))?;
     Ok(data.claims)
 }
 

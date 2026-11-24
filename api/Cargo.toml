@@ -13,7 +13,7 @@ tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sqlx = { version = "0.9", features = ["runtime-tokio", "mysql", "macros", "migrate", "chrono"] }
-jsonwebtoken = { version = "11", features = ["rust_crypto"] }
+jsonwebtoken = { version = "12", features = ["rust_crypto"] }
 argon2 = "0.6"
 rand = "0.10"
 uuid = { version = "1", features = ["v4"] }
@@ -36,17 +36,17 @@ ldap3 = { version = "0.12", default-features = false, features = ["tls-rustls-ri
 base64 = "0.23"
 # SAML SSO：解析 Assertion XML（quick-xml）+ 驗證 XMLDSig RSA-SHA256 簽章（rsa + x509-parser，純 Rust 無系統依賴）
 quick-xml = "0.42"
-# rsa 0.9（最新）仍綁定 digest 0.10；啟用其 sha2 feature 以取得與 rsa 相容的 SHA-256 型別。
-rsa = { version = "0.9", features = ["sha2"] }
+# rsa 0.10 起直接使用 digest 0.11 / sha2 0.11 的型別，不再需要 sha2 feature。
+rsa = "0.10"
 sha2 = "0.11"
 x509-parser = "0.18"
 # 地理位置 relay 自動選擇：讀取 MaxMind/DB-IP mmdb 做國家查詢
-maxminddb = "0.32"
+maxminddb = "0.33"
 # GeoIP 庫下載/解壓（MaxMind tar.gz、DB-IP gz）
 flate2 = "1"
 tar = "0.4"
 # Windows 一鍵安裝包（ZIP，保留官方 MSI 原始位元）
-zip = { version = "8", default-features = false }
+zip = { version = "9", default-features = false }
 oxixml-c14n = "0.1.2"
 oxixml-dom = "0.1.2"
 

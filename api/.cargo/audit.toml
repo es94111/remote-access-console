@@ -2,10 +2,4 @@
 # 忽略清單的每筆都要有理由，避免「眼不見為淨」式遮蔽。
 
 [advisories]
-ignore = [
-  # RUSTSEC-2023-0071 (rsa 0.9.x, Marvin Attack)：攻擊目標是私鑰解密/簽章的
-  # 時間側信道，可重建私鑰。本專案僅用 rsa::RsaPublicKey::verify 做 SAML
-  # XMLDSig 簽章驗證（純公鑰操作，無任何私鑰運算），攻擊不適用。上游尚無
-  # 修補版（rsa 0.10 仍為 RC），故忽略並持續追蹤。
-  "RUSTSEC-2023-0071",
-]
+ignore = []

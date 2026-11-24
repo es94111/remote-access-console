@@ -2643,7 +2643,8 @@ fn verify_saml_signature(xml: &str, cert_pem: &str) -> anyhow::Result<String> {
     let hash = hasher.finalize().to_vec();
     rsa_pub
         .verify(
-            // rsa 0.9 綁定 digest 0.10，故簽章用的 SHA-256 型別取自 rsa 重新匯出的 sha2。
+            // SHA-256 型別取自 rsa 重新匯出的 sha2（rsa 0.10 起即 digest 0.11 / sha2 0.11，
+            // 與上方 hasher 用的 sha2 為同一 crate）。
             rsa::pkcs1v15::Pkcs1v15Sign::new::<rsa::sha2::Sha256>(),
             &hash,
             &sig_bytes,
@@ -2744,7 +2745,7 @@ fn extract_attr_from_tag(xml: &str, tag: &str, attr: &str) -> Option<String> {
 }
 
 /// 從 X.509 cert PEM 取 RSA 公鑰（純 Rust，無系統 openssl 依賴）。
-fn rsa_pubkey_from_pem(cert_pem: &str) -> anyhow::Result<rsa::RsaPublicKey> {
+fn rsa_pubkey_from_pem(cert_pem: &str) -> anyhow::Result<rsa::PublicKey> {
     use rsa::pkcs1::DecodeRsaPublicKey;
     use x509_parser::pem::Pem;
     let mut iter = Pem::iter_from_buffer(cert_pem.as_bytes());
@@ -2758,7 +2759,7 @@ fn rsa_pubkey_from_pem(cert_pem: &str) -> anyhow::Result<rsa::RsaPublicKey> {
     let spki = &x509.tbs_certificate.subject_pki;
     // x509-parser 的 subject_public_key 為 RSAPublicKey 的 DER 位元組
     let key_bytes = spki.subject_public_key.data.as_ref();
-    rsa::RsaPublicKey::from_pkcs1_der(key_bytes)
+    rsa::PublicKey::from_pkcs1_der(key_bytes)
         .map_err(|e| anyhow::anyhow!("從 cert 取 RSA 公鑰失敗: {e}"))
 }
 
@@ -2919,6 +2920,94 @@ mod saml_tests {
         xml
     }
 
+    /// 以 openssl 一次性產生的自簽測試憑證／私鑰（fixture）：非機密、僅供驗簽 round-trip 測試。
+    /// A 組為簽章方（私鑰 + 對應憑證）；B 組憑證供「用錯 IdP 憑證」情境使用。
+    const TEST_KEY_A: &str = r#"-----BEGIN RSA PRIVATE KEY-----
+MIIEpAIBAAKCAQEAq3A2mzuXMq9fiOWVPsYLOCuTLcdSqn5mgqsTsjfnQlOQO+S2
+R5m3fVwsnRjvDWjs9ge6WWdb5X2Ym402+WKHuAlHZoFWC2yF/FDEcEYaYXjKbLMt
+0o1W5+7cOLReEtSgB4sWu63F7B05C99IsBdyRz2WGrJFFnThjJZSjTWNxymZcOyu
+x2FNRp5VcVFnkRyWJBzujeOT9zVXFA0T/Pjwalnf0uhKAJPSYNRi34PqleP3vU0I
+x1slPZ4RqaZAH17cQyxhZMFDRkjAonNOshqOEhpSYHXpNMsZ1vI6jwGKmmajrBif
+dMytuWxecS3aoxaAfea2bcWcLizPwdVHXOafLwIDAQABAoIBAAk2PuDpe07gaIhB
+GdtlJd4vTTnE/5aksxprWeQWJ+mC9vmY6QiA5ICqbsVEPTghvrXbpXI/YQs8S/Jz
+zJPq7PMBIKKL6ZU0kCCGMH/97FX3eR0NJbWuHZDZ32B2pKVrYmv1V9Pe2wc8bL/M
+ECpSIDRexU2K7bZusl3tB+OJkKQ2a/B++AALrVmurVI4eS8/LZvTVZMUnf4VLsKx
+XJ1V6DovFdyIuRIxxKflU9nWJXQdavZmYW+4YvuQuDgOgC/wmldSQJbbOjN/xlX7
+dvLHYrSrql9PeCwUQTZRfWoUMdThQwL/vfNnAOOpPQPwYV8A0EdFXcAYEgbgXM5c
+oINSVcECgYEA4pUKEhLco7xpB/oRCNkFW8vOKsHeRYot27dz7ziE9bTe1K6V/wBn
+zLifYu4XPjj3r1xHwt9fOz53hHnXYuEH0tc1i26DJ+yQobX4zZBKTdLYPM/SBob7
+LWtVNjyz9qTXq0QpvkXwyZncP0X8hOemhmZyim5EQagZvmSB8Tqwze8CgYEAwbJY
+j+jYvjtwlg9+D0hLN104BKXzRbliSnuFh5VqvgmH+uwDFSzRtTTpc0zXHa1xh4dq
+Z8/J/khOAUM9BIpJWXdC/d0/l8pBPO26l1wE2Qz2L6orB3WyK2gJWpIWC2TQOR+C
+WQMr+zFBV61c7hyxDlTV1nlI3BvWPn4dzgN4gsECgYEAkKk7HsLwH5HBNRiRG6cD
+ZtI+NMpGEPvhv2/nEwpwyTbLNdqpZX9qxifxiwYbzNwuNsWiA2b9tCNzxx7LRxQJ
+HLHOO9E455p/1N8LlKLU7c75xAmjPAud/ieS5efntkcUcwI37IVW8D/NgJA8YtZL
+WW+7HWq9JXYfyZD97XfdPf0CgYEAm0fZvczibWcDdBmJasD/I6xEq11KsJvU03dA
+7hf30c+cRqmMMx6SI93+RSPV1IHmYMtLn1uySHs4pcR8lzYxZVq5xwDm6U4IjMrc
+alknvcWpWz7lbf6JzkiCLyysJYg1cYX0Hl3vlVnAU4S02mMAAkg6gc0LfwGF+OVs
+CWs44kECgYBpOBchdKdiDTdko0tbox7bPT7VriPstRI0/ZCwDvnRNhFXuOnUWJDy
+I5QlLHARHTnQKk+/VeoxfMrO+BLOUpmUu73R2/dqBddc3xpreGDHPCiRiAkjqLn3
+md9vdnci7r5TC9MTI4ShzO9muONzsaVXzwXbT6bIl7DSVdm8IKQAxA==
+-----END RSA PRIVATE KEY-----"#;
+    const TEST_CERT_A: &str = r#"-----BEGIN CERTIFICATE-----
+MIIC7jCCAdagAwIBAgIUTf/uEQ6DAHlcuDoCuIb+vTDe5LgwDQYJKoZIhvcNAQEL
+BQAwFjEUMBIGA1UEAwwLc2FtbC10ZXN0LWEwIBcNMjYxMTI0MDkwNjE4WhgPMjEy
+NjEwMzEwOTA2MThaMBYxFDASBgNVBAMMC3NhbWwtdGVzdC1hMIIBIjANBgkqhkiG
+9w0BAQEFAAOCAQ8AMIIBCgKCAQEAq3A2mzuXMq9fiOWVPsYLOCuTLcdSqn5mgqsT
+sjfnQlOQO+S2R5m3fVwsnRjvDWjs9ge6WWdb5X2Ym402+WKHuAlHZoFWC2yF/FDE
+cEYaYXjKbLMt0o1W5+7cOLReEtSgB4sWu63F7B05C99IsBdyRz2WGrJFFnThjJZS
+jTWNxymZcOyux2FNRp5VcVFnkRyWJBzujeOT9zVXFA0T/Pjwalnf0uhKAJPSYNRi
+34PqleP3vU0Ix1slPZ4RqaZAH17cQyxhZMFDRkjAonNOshqOEhpSYHXpNMsZ1vI6
+jwGKmmajrBifdMytuWxecS3aoxaAfea2bcWcLizPwdVHXOafLwIDAQABozIwMDAd
+BgNVHQ4EFgQU15OXioFOn/wJDhmn4KxU0iZLskQwDwYDVR0TAQH/BAUwAwEB/zAN
+BgkqhkiG9w0BAQsFAAOCAQEAF2S4iigPjjymxspyFBPYdlkvRA3OHFDY7RAeI//U
+3JH9Qt7K8rTzyzmUotsG0SLOzFvkCAldKDHvRKGRi3v9hwuT06xZpBc9AFvmqEL1
+0YflwldPKga9WfRaueCLZlupYErlN4/c7mgTMwVXHRlee6Sg6YT9wQW1nJNt1Kpb
+6J6A6KV0MIIr05tfbUCHmmSVd/6AHP7f1kcAaj7FMBeDzx88UCVW2297iKmJ68vN
+/RjwZ5wlqm+p5AplyHg2KWcvHxXzADztXMuKFL63hqhHEv2L82sPpVq7pkwwooNM
+AmHyWVU4MDXmeCaxKXUVrx720xB/SR6ZYDOO7mfSGtoYMA==
+-----END CERTIFICATE-----"#;
+    const TEST_CERT_B: &str = r#"-----BEGIN CERTIFICATE-----
+MIIC7jCCAdagAwIBAgIUC88tFos547niilwsmidE+jaXt/cwDQYJKoZIhvcNAQEL
+BQAwFjEUMBIGA1UEAwwLc2FtbC10ZXN0LWIwIBcNMjYxMTI0MDkwNjE4WhgPMjEy
+NjEwMzEwOTA2MThaMBYxFDASBgNVBAMMC3NhbWwtdGVzdC1iMIIBIjANBgkqhkiG
+9w0BAQEFAAOCAQ8AMIIBCgKCAQEA7xvVoWMdBvt1FxdeJ4xGpUmPo2GSc4WMek4P
+ssgfJyCEymWB1LVk6W932sq6L6XuCx9xy2zlKBSTmyWGWrtVdf4ge3ayScHg+CYO
+219ivFlGPjACEqhAeNCKae0lQKSZHfq4mr3WyBn2ALo7MeN+AKK3kOvHTjSto6Md
+Q/ynYHQh6bSr1xawrGmHhs/8tx37DSNEPTGA7AlzdwrJhK2ITnkoKyQxI4fihtPO
+SffiHkELbolVXnB5hpKJv3gPWvxEp8hfPx9yWIK5HzLKBK/fvSHonI1zwAJZS/QN
+2H5W2kCHq9yoDH9POaMSVjUwG4Nlon8ZP14MYkgNvtNONA3axQIDAQABozIwMDAd
+BgNVHQ4EFgQUuFEfW59iKOKmSdbMLRMc4EHHX2YwDwYDVR0TAQH/BAUwAwEB/zAN
+BgkqhkiG9w0BAQsFAAOCAQEAY12qSUisnFBuVXE8Gq24G749eAvlo7HJPLfp25+E
+iAg3M71Q+S+NI3P9S7/pV59ww8vRcz0Ns1+tvYzRqLj4fyXJJXp+nrwvrnmWzB3z
+NRqxqVRFJWHnsa9Ki2Zlkw733StjkLgwWxZv+ovzmDLu5IawD5fwyKfIbx3RaXL0
+A9BW1n/L+1YwkIzmLS4UTZJX9Tx08zmYqoXoF3k4bEkVZov4d34e/BP2XbtNpR9H
+Yf9q3vDbIR0p6cOSrqEkX4BmZWlntdlNmlz7EnIH1SmDvPLuv32LUa1tFPzRYsgF
+l+NfNPn+/QtqG8zH7EMYmpZXIs73VuJNMfiEetmybpfnAQ==
+-----END CERTIFICATE-----"#;
+
+    /// 以測試金鑰對 SignedInfo 簽章（RSA-SHA256、PKCS#1 v1.5），
+    /// 回傳已填入合法 SignatureValue 的 Response（與驗證端用同一套正規化計算簽章輸入）。
+    fn signed_response(email: &str, key_pem: &str) -> String {
+        let xml = response_with_digest(email);
+        let signed_info = extract_tag_block(&xml, "SignedInfo").expect("SignedInfo");
+        let canonical = canonicalize_signedinfo(&signed_info);
+        use rsa::pkcs1::DecodeRsaPrivateKey;
+        use sha2::Digest;
+        let hash = sha2::Sha256::digest(canonical.as_bytes());
+        let key = rsa::PrivateKey::from_pkcs1_pem(key_pem).expect("解析測試私鑰失敗");
+        let sig = key
+            .sign(
+                rsa::pkcs1v15::Pkcs1v15Sign::new::<rsa::sha2::Sha256>(),
+                hash.as_ref(),
+            )
+            .expect("測試簽章失敗");
+        xml.replace(
+            "__SIG__",
+            &base64::engine::general_purpose::STANDARD.encode(sig),
+        )
+    }
+
     #[test]
     fn saml_digest_accepts_unmodified() {
         let xml = response_with_digest("alice@example.com");
@@ -2989,6 +3078,43 @@ mod saml_tests {
         assert_eq!(
             email_w, "alice@example.com",
             "不得取到偽造 Assertion 的 email"
+        );
+    }
+
+    #[test]
+    fn saml_signature_accepts_valid() {
+        let xml = signed_response("alice@example.com", TEST_KEY_A);
+        let verified_id = verify_saml_signature(&xml, TEST_CERT_A).expect("有效簽章應通過驗簽");
+        assert_eq!(verified_id, "a1b2c3");
+    }
+
+    #[test]
+    fn saml_signature_rejects_tampered_signature() {
+        let xml = signed_response("alice@example.com", TEST_KEY_A);
+        let sig_b64 = extract_tag_text(&xml, "SignatureValue").expect("SignatureValue");
+        let mut sig = base64::engine::general_purpose::STANDARD
+            .decode(sig_b64.trim())
+            .expect("簽章 base64 解碼");
+        sig[0] ^= 0xff;
+        let tampered = xml.replace(
+            sig_b64.trim(),
+            &base64::engine::general_purpose::STANDARD.encode(sig),
+        );
+        let err =
+            verify_saml_signature(&tampered, TEST_CERT_A).expect_err("被竄改的簽章必須驗證失敗");
+        assert!(
+            err.to_string().contains("簽章驗證不符"),
+            "應由簽章驗證階段拒絕（而非 digest 階段）：{err}"
+        );
+    }
+
+    #[test]
+    fn saml_signature_rejects_wrong_cert() {
+        let xml = signed_response("alice@example.com", TEST_KEY_A);
+        let err = verify_saml_signature(&xml, TEST_CERT_B).expect_err("用錯 IdP 憑證必須驗簽失敗");
+        assert!(
+            err.to_string().contains("簽章驗證不符"),
+            "應由簽章驗證階段拒絕（而非憑證解析階段）：{err}"
         );
     }
 }

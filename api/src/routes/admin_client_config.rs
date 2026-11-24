@@ -970,7 +970,7 @@ mod tests {
             let mut entry = archive.by_index(index).unwrap();
             let mut data = Vec::new();
             entry.read_to_end(&mut data).unwrap();
-            files.insert(entry.name().to_string(), data);
+            files.insert(entry.name().unwrap().to_string(), data);
         }
 
         assert_eq!(
