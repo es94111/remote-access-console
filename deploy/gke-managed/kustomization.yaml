@@ -1,0 +1,15 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../gke
+  - build-artifacts.yaml
+patches:
+  - path: core.yaml
+  - path: api.yaml
+  - target:
+      kind: Deployment
+      name: web
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/image
+        value: registry.example.com/rustdesk/web:replace-me

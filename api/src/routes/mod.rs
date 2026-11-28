@@ -20,6 +20,9 @@ pub mod admin_strategies;
 pub mod admin_tfa;
 pub mod admin_users;
 pub mod client;
+pub mod client_builds;
+pub mod managed;
+mod oidc_login;
 
 use axum::extract::{FromRef, FromRequestParts};
 use axum::http::request::Parts;
@@ -31,7 +34,6 @@ use sqlx::MySqlPool;
 use crate::auth::{verify_token, Claims};
 use crate::config::Config;
 use crate::error::ApiError;
-use crate::models::User;
 
 /// 管理員登入（給 Web 後台用）。路徑 /api/admin/login。
 /// 2FA 續接：若使用者已啟用 TOTP，第一次登入回 type:"tfa_required"，
@@ -54,24 +56,10 @@ pub async fn admin_login(
     axum::extract::State(state): axum::extract::State<AppState>,
     axum::Json(body): axum::Json<AdminLoginReq>,
 ) -> Result<axum::Json<Value>, ApiError> {
-    let user: Option<User> = sqlx::query_as("SELECT * FROM users WHERE name = ?")
-        .bind(&body.username)
-        .fetch_optional(&state.pool)
-        .await?;
-    let user = match user {
-        Some(u) => u,
-        None => {
-            // 暴力破解偵測：記錄失敗登入（與 /api/login 一致）
-            client::detect_brute_force(&state, &body.username).await;
-            return Err(ApiError::bad_request("使用者名稱或密碼錯誤"));
-        }
-    };
-
-    if !crate::auth::verify_password(&body.password, &user.password_hash) {
-        // 暴力破解偵測：記錄失敗登入（與 /api/login 一致）
+    let Some(user) = admin_ldap::authenticate(&state, &body.username, &body.password).await? else {
         client::detect_brute_force(&state, &body.username).await;
         return Err(ApiError::bad_request("使用者名稱或密碼錯誤"));
-    }
+    };
     // 登入策略：失敗次數限制（與 /api/login 一致）
     if client::check_login_locked(&state, &body.username).await {
         return Err(ApiError::forbidden(
@@ -192,14 +180,26 @@ pub struct AppState {
     pub pool: MySqlPool,
     pub cfg: Config,
     pub geoip: crate::geoip::GeoIpResolver,
+    pub(crate) relay_health: admin_relay::RelayHealth,
+    pub(crate) core_token: Option<String>,
+    pub(crate) build_storage: Option<client_builds::BuildStorage>,
 }
 
 impl AppState {
     pub fn new(pool: MySqlPool, cfg: Config) -> Self {
+        let core_token = cfg
+            .core_token
+            .as_ref()
+            .filter(|token| token.trim() == *token && token.len() >= 32)
+            .cloned();
+        let build_storage = client_builds::BuildStorage::from_config(&cfg);
         Self {
             pool,
             cfg,
             geoip: crate::geoip::GeoIpResolver::new(),
+            relay_health: admin_relay::RelayHealth::default(),
+            core_token,
+            build_storage,
         }
     }
 }
@@ -212,12 +212,16 @@ pub fn build_router(state: AppState) -> axum::Router {
         // 管理員登入
         .route("/api/admin/login", post(admin_login))
         // 用戶端相容端點
-        .route("/api/login-options", get(client::login_options))
+        .route("/api/login-options", get(oidc_login::native_options))
+        .route("/api/admin/login-options", get(client::login_options))
         .route("/api/login", post(client::login))
         .route("/api/login/email-code", post(client::send_email_code))
         // OIDC 登入流程
-        .route("/api/oauth/redirect", get(client::oauth_redirect))
-        .route("/api/oauth/callback", get(client::oauth_callback))
+        .route("/api/oauth/redirect", get(oidc_login::browser_start))
+        .route("/api/oauth/callback", get(oidc_login::callback))
+        .route("/api/oauth/mfa", post(oidc_login::complete_mfa))
+        .route("/api/oidc/auth", post(oidc_login::native_start))
+        .route("/api/oidc/auth-query", get(oidc_login::native_query))
         .route("/api/logout", post(client::logout))
         .route("/api/currentUser", post(client::current_user))
         .route("/api/ab/get", post(client::ab_get))
@@ -234,8 +238,43 @@ pub fn build_router(state: AppState) -> axum::Router {
         .route("/api/record", post(client::record))
         .route("/api/plugin-sign", post(client::plugin_sign))
         .route("/api/client-config", get(client::client_config))
+        .route(
+            "/api/admin/client-builds",
+            get(client_builds::list).post(client_builds::create),
+        )
+        .route(
+            "/api/admin/client-builds/{id}/download",
+            get(client_builds::download),
+        )
+        .route(
+            "/api/internal/client-builds/claim",
+            post(client_builds::claim),
+        )
+        .route(
+            "/api/internal/client-builds/{id}/artifact",
+            get(client_builds::receipt).put(client_builds::upload),
+        )
+        .route(
+            "/api/internal/client-builds/{id}/failure",
+            post(client_builds::failure),
+        )
         .route("/api/devices/cli", post(client::devices_cli))
         .route("/api/devices/deploy", post(client::devices_deploy))
+        .route("/api/admin/device-enrollment", post(managed::issue_ticket))
+        .route("/api/managed/heartbeat", post(managed::heartbeat))
+        .route("/api/managed/event", post(managed::event))
+        .route("/api/admin/sessions", get(managed::list_sessions))
+        .route(
+            "/api/admin/sessions/{id}/disconnect",
+            post(managed::disconnect),
+        )
+        .route("/api/internal/core/register", post(managed::core_register))
+        .route(
+            "/api/internal/core/authorize",
+            post(managed::core_authorize),
+        )
+        .route("/api/internal/core/relay", post(managed::relay_admission))
+        .route("/api/internal/core/relay-link", post(managed::relay_link))
         .route("/api/audit/conn", post(client::audit_conn))
         .route("/api/audit/file", post(client::audit_file))
         .route("/api/audit/alarm", post(client::audit_alarm))
@@ -323,6 +362,15 @@ pub fn build_router(state: AppState) -> axum::Router {
             get(admin_ab::peers).post(admin_ab::client_peers),
         )
         .route("/api/admin/ab/all", get(admin_ab::all_profiles))
+        .route("/api/admin/ab", post(admin_ab::create_shared))
+        .route(
+            "/api/admin/ab/{guid}",
+            axum::routing::patch(admin_ab::update_shared).delete(admin_ab::delete_shared),
+        )
+        .route(
+            "/api/admin/ab/{guid}/peers/import",
+            post(admin_ab::import_devices),
+        )
         .route(
             "/api/admin/ab/{guid}/permissions",
             get(admin_ab::list_permissions),
@@ -371,6 +419,10 @@ pub fn build_router(state: AppState) -> axum::Router {
         .route(
             "/api/admin/invites/{token}",
             delete(admin_invites::revoke_invite),
+        )
+        .route(
+            "/api/admin/invites/{token}/send",
+            post(admin_invites::send_invite),
         )
         .route("/api/invite/register", post(admin_invites::register))
         // 管理角色
@@ -614,6 +666,12 @@ pub fn build_router(state: AppState) -> axum::Router {
             "/api/admin/me/timezone",
             get(admin_me::get_my_timezone).post(admin_me::set_my_timezone),
         )
+        .route(
+            "/api/admin/me/tfa",
+            get(admin_me::my_tfa).delete(admin_me::disable_my_tfa),
+        )
+        .route("/api/admin/me/tfa/prepare", post(admin_me::prepare_my_tfa))
+        .route("/api/admin/me/tfa/confirm", post(admin_me::confirm_my_tfa))
         // Health check（公開，探活用）
         .route("/api/health", get(admin_settings::health_check))
         .with_state(state)
@@ -804,11 +862,24 @@ impl Session {
                 if !tp.iter().any(|p| p == perm) {
                     return Err(ApiError::forbidden("Insufficient permission"));
                 }
+                require_perm(pool, self.sub, self.is_admin, perm).await?;
                 return Ok(tp.clone());
             }
             // 空權限 token：沿用建立者權限（向後相容）。
         }
         require_perm(pool, self.sub, self.is_admin, perm).await
+    }
+
+    /// 已有 JWT 依原有權限，API token 必須針對新增的操作明示授權。
+    pub async fn require_explicit_perm(
+        &self,
+        pool: &MySqlPool,
+        perm: &str,
+    ) -> Result<Vec<String>, ApiError> {
+        if self.token_perms.as_ref().is_some_and(Vec::is_empty) {
+            return Err(ApiError::forbidden("API Token 需具備此操作的明示權限"));
+        }
+        self.require_perm(pool, perm).await
     }
 
     /// 依角色範圍檢查資源（與 `require_user_in_scope` / `require_device_in_scope` 同語意，

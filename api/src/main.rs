@@ -16,6 +16,16 @@ async fn main() -> anyhow::Result<()> {
     let cfg = Config::from_env()?;
     let pool = db::init_pool(&cfg).await?;
     let state = AppState::new(pool.clone(), cfg.clone());
+    tokio::spawn(rustdesk_api::routes::admin_relay::probe_loop(state.clone()));
+    if cfg
+        .core_token
+        .as_ref()
+        .is_some_and(|token| !token.is_empty())
+    {
+        tokio::spawn(rustdesk_api::routes::managed::maintenance_loop(
+            state.pool.clone(),
+        ));
+    }
 
     // 啟動時嘗試載入現有 GeoIP 庫；不存在則背景下載。
     {
@@ -71,6 +81,8 @@ async fn main() -> anyhow::Result<()> {
                         .bind(days)
                         .execute(&pool)
                         .await;
+                let _ = sqlx::query("DELETE FROM managed_sessions WHERE last_seen < UTC_TIMESTAMP() - INTERVAL ? DAY")
+                    .bind(days).execute(&pool).await;
                 tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
             }
         });
@@ -103,8 +115,31 @@ async fn main() -> anyhow::Result<()> {
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
+    .with_graceful_shutdown(shutdown_signal())
     .await?;
     Ok(())
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "無法註冊 SIGTERM 處理器");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = terminate => {}
+    }
 }
 
 /// GeoIP 庫下載/更新迴圈：檔案不存在或超過 7 天則更新，之後每 24 小時檢查一次。

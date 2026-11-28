@@ -1,0 +1,50 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  namespace: rustdesk
+spec:
+  template:
+    spec:
+      containers:
+        - name: api
+          image: registry.example.com/rustdesk/api:replace-me
+          env:
+            - name: ID_SERVER
+              valueFrom:
+                configMapKeyRef: { name: rustdesk-config, key: ID_SERVER }
+            - name: API_SERVER
+              valueFrom:
+                configMapKeyRef: { name: rustdesk-config, key: API_SERVER }
+            - name: HBBS_PUBLIC_KEY
+              valueFrom:
+                configMapKeyRef: { name: rustdesk-config, key: HBBS_PUBLIC_KEY }
+            - name: RELAY_HOST
+              valueFrom:
+                configMapKeyRef: { name: rustdesk-config, key: RELAY_SERVER }
+            - name: RUSTDESK_CORE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: rustdesk-managed-secrets
+                  key: RUSTDESK_CORE_TOKEN
+            - name: RUSTDESK_BUILD_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: rustdesk-managed-secrets
+                  key: RUSTDESK_BUILD_TOKEN
+                  optional: true
+            - name: RUSTDESK_ARTIFACT_DIR
+              value: /data/managed-builds
+            - name: RUSTDESK_GEOIP_CITY_DB
+              valueFrom:
+                configMapKeyRef:
+                  name: rustdesk-config
+                  key: RUSTDESK_GEOIP_CITY_DB
+                  optional: true
+          volumeMounts:
+            - name: build-artifacts
+              mountPath: /data/managed-builds
+      volumes:
+        - name: build-artifacts
+          persistentVolumeClaim:
+            claimName: build-artifacts

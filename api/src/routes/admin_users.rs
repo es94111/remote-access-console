@@ -316,8 +316,9 @@ pub async fn disable_user(
     let _ = session
         .require_perm(&state.pool, "users:enable_disable")
         .await?;
-    session.require_user_in_scope(&state.pool, &guid).await?;
+    let user_id = session.require_user_in_scope(&state.pool, &guid).await?;
     set_user_status(&state, &guid, 0).await?;
+    super::managed::stop_for_user(&state, user_id).await?;
     super::log_console(
         &state.pool,
         session.sub,

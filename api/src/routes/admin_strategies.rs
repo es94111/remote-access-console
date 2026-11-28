@@ -366,6 +366,37 @@ pub async fn list_assignments(
 }
 
 /// 可用的用戶端設定鍵目錄（供前端勾選/填寫）。
+pub(crate) const ALLOWED_DEVICE_SETTINGS: &[&str] = &[
+    "enable-keyboard",
+    "enable-clipboard",
+    "enable-file-transfer",
+    "enable-audio",
+    "enable-camera",
+    "enable-terminal",
+    "enable-tunnel",
+    "enable-remote-restart",
+    "allow-remote-config-modification",
+    "allow-auto-disconnect",
+    "auto-disconnect-timeout",
+    "enable-remote-printer",
+    "enable-privacy-mode",
+    "enable-record-session",
+    "enable-block-input",
+    "allow-auto-record-incoming",
+    "id-whitelist",
+];
+
+pub(crate) const LEGACY_DEVICE_SETTINGS: &[(&str, &str)] = &[
+    ("allow-clipboard", "enable-clipboard"),
+    ("allow-file-transfer", "enable-file-transfer"),
+    ("allow-restart", "enable-remote-restart"),
+    ("allow-remote-restart", "enable-remote-restart"),
+    ("enable-record", "enable-record-session"),
+    ("block-input", "enable-block-input"),
+    ("allow-remote-printing", "enable-remote-printer"),
+    ("allow-auto-record", "allow-auto-record-incoming"),
+];
+
 pub async fn catalog(
     State(state): State<AppState>,
     session: Session,
@@ -374,17 +405,16 @@ pub async fn catalog(
     // 常見的用戶端設定鍵（對應 RustDesk 用戶端「安全/其他」設定）
     Ok(Json(json!({
         "options": [
-            { "key": "allow-clipboard", "label": "允許剪貼簿", "type": "bool" },
-            { "key": "allow-file-transfer", "label": "允許檔案傳輸", "type": "bool" },
+            { "key": "enable-clipboard", "label": "允許剪貼簿", "type": "bool" },
+            { "key": "enable-file-transfer", "label": "允許檔案傳輸", "type": "bool" },
             { "key": "enable-audio", "label": "啟用音訊", "type": "bool" },
             { "key": "enable-camera", "label": "啟用攝影機", "type": "bool" },
             { "key": "enable-terminal", "label": "啟用終端機", "type": "bool" },
             { "key": "enable-tunnel", "label": "啟用 TCP 通道", "type": "bool" },
-            { "key": "allow-restart", "label": "允許遠端重新啟動", "type": "bool" },
-            { "key": "enable-record", "label": "允許錄製工作階段", "type": "bool" },
-            { "key": "block-input", "label": "封鎖使用者輸入", "type": "bool" },
+            { "key": "enable-remote-restart", "label": "允許遠端重新啟動", "type": "bool" },
+            { "key": "enable-record-session", "label": "允許錄製工作階段", "type": "bool" },
+            { "key": "enable-block-input", "label": "封鎖使用者輸入", "type": "bool" },
             { "key": "allow-remote-config-modification", "label": "允許遠端配置修改", "type": "bool" },
-            { "key": "auto-login", "label": "自動登入（記住密碼）", "type": "bool" },
         ]
     })))
 }

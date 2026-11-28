@@ -28,6 +28,8 @@ pub struct DeviceOut {
     pub device_group_id: Option<i64>,
     pub device_group_name: Option<String>,
     pub device_username: String,
+    pub managed: bool,
+    pub managed_strategy_applied: bool,
 }
 
 #[derive(Serialize)]
@@ -47,9 +49,11 @@ pub async fn list_devices(
     let mut sql = String::from(
         "SELECT d.guid, d.name, d.owner_user_id, d.os, d.platform, d.last_online,
                 d.note, d.status, d.device_group_id, g.name AS device_group_name,
-                d.device_username
+                d.device_username, md.device_id IS NOT NULL,
+                COALESCE(md.strategy_expected = md.strategy_applied, FALSE)
          FROM devices d
-         LEFT JOIN device_groups g ON g.id = d.device_group_id",
+         LEFT JOIN device_groups g ON g.id = d.device_group_id
+         LEFT JOIN managed_devices md ON md.device_id = d.id",
     );
     // 範圍條件彼此是 OR（任一範圍命中即可見）；搜尋條件與範圍是 AND。
     let mut scope_conds: Vec<String> = Vec::new();
@@ -120,6 +124,8 @@ pub async fn list_devices(
             Option<i64>,
             Option<String>,
             String,
+            bool,
+            bool,
         ),
     >(sqlx::AssertSqlSafe(sql));
     for b in &binds {
@@ -145,6 +151,8 @@ pub async fn list_devices(
                 device_group_id,
                 device_group_name,
                 device_username,
+                managed,
+                managed_strategy_applied,
             )| {
                 // 與對外 /peers 一致：os 缺省時退回 platform。
                 // --assign / --deploy 註冊的設備只寫 platform（'cli'/'deploy'），os 為空。
@@ -161,6 +169,8 @@ pub async fn list_devices(
                     device_group_id,
                     device_group_name,
                     device_username,
+                    managed,
+                    managed_strategy_applied,
                 }
             },
         )
@@ -214,6 +224,7 @@ pub async fn disable_device(
         .await?;
     session.require_device_in_scope(&state.pool, &guid).await?;
     set_device_status(&state, &guid, 0).await?;
+    super::managed::stop_for_device(&state, &guid).await?;
     super::log_console(
         &state.pool,
         session.sub,

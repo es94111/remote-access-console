@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useState } from 'react';
-import { api, AbPeer, AbTag } from '../api';
+import { api, getIsAdmin, getPerms, type AbPeer, type AbTag, type Device } from '../api';
 import Icon from '../components/Icon';
 import {
   ContentDialog, ShareDialog, TrashDialog, type AbPermission, type AbProfile,
 } from '../components/AbDialogs';
 import { Alert, AsyncSection, EmptyState } from '../components/Feedback';
 import { Card, PageHeader, StatusBadge } from '../components/Page';
+import { Field } from '../components/Form';
+import Modal from '../components/Modal';
 
 export default function AddressBooks() {
   const [profiles, setProfiles] = useState<AbProfile[]>([]);
@@ -20,6 +22,16 @@ export default function AddressBooks() {
   const [peers, setPeers] = useState<AbPeer[]>([]);
   const [trashAb, setTrashAb] = useState<AbProfile | null>(null);
   const [trash, setTrash] = useState<AbPeer[]>([]);
+  const [editBook, setEditBook] = useState<{ guid?: string; name: string } | null>(null);
+  const [importBook, setImportBook] = useState<AbProfile | null>(null);
+  const [devices, setDevices] = useState<Device[]>([]);
+  const [selected, setSelected] = useState<string[]>([]);
+  const [saving, setSaving] = useState(false);
+  const [importResult, setImportResult] = useState('');
+  const isAdmin = getIsAdmin();
+  const permissions = getPerms();
+  const canEdit = isAdmin || permissions.includes('ab:edit');
+  const canImport = canEdit && (isAdmin || permissions.includes('devices:list'));
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -133,19 +145,72 @@ export default function AddressBooks() {
     }, '永久刪除聯絡人失敗');
   };
 
+  async function saveBook() {
+    if (!editBook || saving) return;
+    setSaving(true);
+    try {
+      await guard(async () => {
+        if (editBook.guid) await api.renameSharedBook(editBook.guid, editBook.name.trim());
+        else await api.createSharedBook(editBook.name.trim());
+        setEditBook(null);
+        await load();
+      }, '儲存通訊錄失敗');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function deleteBook(book: AbProfile) {
+    if (!confirm(`確定刪除共用通訊錄「${book.name}」及其內容？`)) return;
+    await guard(async () => {
+      await api.deleteSharedBook(book.guid);
+      await load();
+    }, '刪除通訊錄失敗');
+  }
+
+  async function openImport(book: AbProfile) {
+    await guard(async () => {
+      const { devices: available } = await api.listDevices();
+      setDevices(available);
+      setSelected([]);
+      setImportResult('');
+      setImportBook(book);
+    }, '載入設備清單失敗');
+  }
+
+  async function applyImport() {
+    if (!importBook || saving || selected.length === 0) return;
+    setSaving(true);
+    try {
+      await guard(async () => {
+        const result = await api.importSharedBookDevices(importBook.guid, selected);
+        setImportResult(`已匯入 ${result.imported} 台，略過 ${result.skipped} 台既有設備。`);
+        setImportBook(null);
+      }, '匯入設備失敗');
+    } finally {
+      setSaving(false);
+    }
+  }
+
   return (
     <>
       <PageHeader
         title="通訊錄"
         description="檢視伺服器上的通訊錄，管理其中的聯絡人、標籤與共享權限。"
         actions={
-          <button type="button" className="btn" onClick={load} disabled={loading}>
-            <Icon name="refresh" size={16} />重新整理
-          </button>
+          <span className="btn-group">
+            {canEdit && <button type="button" className="btn btn--primary" onClick={() => setEditBook({ name: '' })}>
+              <Icon name="plus" size={16} />新增共用通訊錄
+            </button>}
+            <button type="button" className="btn" onClick={load} disabled={loading}>
+              <Icon name="refresh" size={16} />重新整理
+            </button>
+          </span>
         }
       />
 
       {actionError && <Alert tone="error">{actionError}</Alert>}
+      {importResult && <p role="status">{importResult}</p>}
 
       <Card flush>
         <AsyncSection
@@ -195,6 +260,11 @@ export default function AddressBooks() {
                         <button type="button" className="btn btn--sm" onClick={() => openPerms(p)}>
                           <Icon name="users" size={14} />共享權限
                         </button>
+                        {canImport && p.is_named_shared && <button type="button" className="btn btn--sm" onClick={() => openImport(p)}>匯入設備</button>}
+                        {canEdit && p.is_named_shared && <>
+                          <button type="button" className="btn btn--sm" onClick={() => setEditBook({ guid: p.guid, name: p.name })}>重新命名</button>
+                          <button type="button" className="btn btn--sm" onClick={() => deleteBook(p)}>刪除</button>
+                        </>}
                       </span>
                     </td>
                   </tr>
@@ -204,6 +274,25 @@ export default function AddressBooks() {
           </div>
         </AsyncSection>
       </Card>
+
+      {editBook && <Modal title={editBook.guid ? '重新命名共用通訊錄' : '新增共用通訊錄'} onClose={() => !saving && setEditBook(null)}>
+        <form className="stack" onSubmit={(event) => { event.preventDefault(); void saveBook(); }}>
+          <Field label="名稱" maxLength={128} required value={editBook.name} onChange={(event) => setEditBook({ ...editBook, name: event.target.value })} />
+          <button className="btn btn--primary" type="submit" disabled={saving || !editBook.name.trim()}>儲存</button>
+        </form>
+      </Modal>}
+
+      {importBook && <Modal title={`匯入設備到 ${importBook.name}`} onClose={() => !saving && setImportBook(null)}>
+        <div className="stack" style={{ maxHeight: '50vh', overflowY: 'auto' }}>
+          {devices.length === 0 && <p>沒有可匯入的設備。</p>}
+          {devices.map((device) => <label className="row" key={device.guid}>
+            <input type="checkbox" checked={selected.includes(device.guid)} disabled={saving || (selected.length >= 200 && !selected.includes(device.guid))}
+              onChange={(event) => setSelected((ids) => event.target.checked ? [...ids, device.guid] : ids.filter((id) => id !== device.guid))} />
+            {device.name}（{device.guid}）
+          </label>)}
+        </div>
+        <button className="btn btn--primary" type="button" onClick={applyImport} disabled={saving || selected.length === 0}>匯入 {selected.length} 台設備</button>
+      </Modal>}
 
       {permAb && (
         <ShareDialog

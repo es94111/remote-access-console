@@ -310,7 +310,7 @@ export default function Users() {
                         onChange={(e) => run(() => api.assignUserControlRole(u.guid, e.target.value), '指派控制角色失敗')}
                       >
                         <option value="">Default</option>
-                        {controlRoles.map((r) => <option key={r.guid} value={r.guid}>{r.name}</option>)}
+                        {controlRoles.filter((r) => r.name !== 'Not Logged').map((r) => <option key={r.guid} value={r.guid}>{r.name}</option>)}
                       </SelectField>
                     </td>
                     <td>

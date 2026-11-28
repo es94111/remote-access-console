@@ -6,6 +6,7 @@ pub struct User {
     pub id: i64,
     pub guid: String,
     pub name: String,
+    pub ldap_user_name: String,
     pub password_hash: String,
     pub email: String,
     pub display_name: String,

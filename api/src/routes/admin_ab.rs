@@ -5,16 +5,19 @@ use axum::http::StatusCode;
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use sqlx::{MySql, Transaction};
+use std::collections::BTreeSet;
 
 use super::{AppState, AuthUser, Session};
 use crate::error::ApiError;
 
-#[derive(Serialize)]
+#[derive(Serialize, sqlx::FromRow)]
 pub struct AbProfileOut {
     pub guid: String,
     pub name: String,
     pub owner_user_id: Option<i64>,
     pub is_shared: bool,
+    pub is_named_shared: bool,
 }
 
 #[derive(Default, Deserialize)]
@@ -30,23 +33,14 @@ pub async fn personal(
     State(state): State<AppState>,
     auth: AuthUser,
 ) -> Result<Json<Vec<AbProfileOut>>, ApiError> {
-    let rows = sqlx::query_as::<_, (String, String, Option<i64>, bool)>(
-        "SELECT guid, name, owner_user_id, is_shared
-         FROM address_books WHERE owner_user_id = ? ORDER BY id",
+    let rows = sqlx::query_as::<_, AbProfileOut>(
+        "SELECT guid, name, owner_user_id, is_shared, is_named_shared
+         FROM address_books WHERE owner_user_id = ? AND NOT is_named_shared ORDER BY id",
     )
     .bind(auth.0.sub)
     .fetch_all(&state.pool)
     .await?;
-    Ok(Json(
-        rows.into_iter()
-            .map(|(guid, name, owner_user_id, is_shared)| AbProfileOut {
-                guid,
-                name,
-                owner_user_id,
-                is_shared,
-            })
-            .collect(),
-    ))
+    Ok(Json(rows))
 }
 
 /// 新版 RustDesk 用戶端使用 POST，且只接受 `{ "guid": ... }`。
@@ -76,6 +70,7 @@ pub async fn shared_profiles(
                 name: v["name"].as_str().unwrap_or_default().to_owned(),
                 owner_user_id: v["owner_user_id"].as_i64(),
                 is_shared: true,
+                is_named_shared: v["is_named_shared"].as_bool().unwrap_or(false),
             })
             .collect(),
     ))
@@ -104,53 +99,203 @@ pub async fn all_profiles(
     let _ = session.require_perm(&state.pool, "ab:list").await?;
 
     if !session.is_admin {
-        let mut rows: Vec<(String, String, Option<i64>, bool)> = Vec::new();
-        // 自己擁有的通訊錄
-        rows.extend(
-            sqlx::query_as::<_, (String, String, Option<i64>, bool)>(
-                "SELECT guid, name, owner_user_id, is_shared
+        let mut rows: Vec<AbProfileOut> = sqlx::query_as(
+            "SELECT guid, name, owner_user_id, is_shared, is_named_shared
                  FROM address_books WHERE owner_user_id = ? ORDER BY id",
-            )
-            .bind(session.sub)
-            .fetch_all(&state.pool)
-            .await?,
-        );
-        // 共享給自己的通訊錄（accessible_shared_profiles 已排除自己擁有的）
+        )
+        .bind(session.sub)
+        .fetch_all(&state.pool)
+        .await?;
         for v in accessible_shared_profiles(&state, session.sub).await? {
-            rows.push((
-                v["guid"].as_str().unwrap_or_default().to_owned(),
-                v["name"].as_str().unwrap_or_default().to_owned(),
-                v["owner_user_id"].as_i64(),
-                true,
-            ));
+            if v["owner_user_id"].as_i64() != Some(session.sub) {
+                rows.push(AbProfileOut {
+                    guid: v["guid"].as_str().unwrap_or_default().to_owned(),
+                    name: v["name"].as_str().unwrap_or_default().to_owned(),
+                    owner_user_id: v["owner_user_id"].as_i64(),
+                    is_shared: true,
+                    is_named_shared: v["is_named_shared"].as_bool().unwrap_or(false),
+                });
+            }
         }
-        return Ok(Json(
-            rows.into_iter()
-                .map(|(guid, name, owner_user_id, is_shared)| AbProfileOut {
-                    guid,
-                    name,
-                    owner_user_id,
-                    is_shared,
-                })
-                .collect(),
-        ));
+        return Ok(Json(rows));
     }
 
-    let rows = sqlx::query_as::<_, (String, String, Option<i64>, bool)>(
-        "SELECT guid, name, owner_user_id, is_shared FROM address_books ORDER BY id",
+    let rows = sqlx::query_as::<_, AbProfileOut>(
+        "SELECT guid, name, owner_user_id, is_shared, is_named_shared FROM address_books ORDER BY id",
     )
     .fetch_all(&state.pool)
     .await?;
-    Ok(Json(
-        rows.into_iter()
-            .map(|(guid, name, owner_user_id, is_shared)| AbProfileOut {
-                guid,
-                name,
-                owner_user_id,
-                is_shared,
-            })
-            .collect(),
+    Ok(Json(rows))
+}
+
+#[derive(Deserialize)]
+pub struct SharedBookReq {
+    name: String,
+    note: Option<String>,
+    password: Option<String>,
+}
+
+fn shared_book_name(name: &str) -> Result<&str, ApiError> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 128 {
+        return Err(ApiError::bad_request("通訊錄名稱須介於 1 至 128 字"));
+    }
+    Ok(name)
+}
+
+pub async fn create_shared(
+    State(state): State<AppState>,
+    session: Session,
+    Json(body): Json<SharedBookReq>,
+) -> Result<(StatusCode, Json<AbProfileOut>), ApiError> {
+    session
+        .require_explicit_perm(&state.pool, "ab:edit")
+        .await?;
+    let name = shared_book_name(&body.name)?;
+    let guid = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO address_books
+                  (guid, name, owner_user_id, note, password, is_shared, is_named_shared)
+                 VALUES (?, ?, ?, ?, ?, TRUE, TRUE)",
+    )
+    .bind(&guid)
+    .bind(name)
+    .bind(session.sub)
+    .bind(body.note)
+    .bind(body.password.unwrap_or_default())
+    .execute(&state.pool)
+    .await?;
+    super::log_console(&state.pool, session.sub, "ab_create", &guid).await;
+    Ok((
+        StatusCode::CREATED,
+        Json(AbProfileOut {
+            guid,
+            name: name.to_owned(),
+            owner_user_id: Some(session.sub),
+            is_shared: true,
+            is_named_shared: true,
+        }),
     ))
+}
+
+pub async fn update_shared(
+    State(state): State<AppState>,
+    session: Session,
+    Path(guid): Path<String>,
+    Json(body): Json<SharedBookReq>,
+) -> Result<StatusCode, ApiError> {
+    require_book_access(&state, &session, &guid, 3).await?;
+    let name = shared_book_name(&body.name)?;
+    let result = sqlx::query(
+        "UPDATE address_books SET name = ?, note = COALESCE(?, note),
+                  password = COALESCE(?, password) WHERE guid = ? AND is_named_shared",
+    )
+    .bind(name)
+    .bind(body.note)
+    .bind(body.password)
+    .bind(&guid)
+    .execute(&state.pool)
+    .await?;
+    if result.rows_affected() == 0 {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM address_books WHERE guid = ? AND is_named_shared)",
+        )
+        .bind(&guid)
+        .fetch_one(&state.pool)
+        .await?;
+        if !exists {
+            return Err(ApiError::not_found("共用通訊錄不存在"));
+        }
+    }
+    super::log_console(&state.pool, session.sub, "ab_update", &guid).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn delete_shared(
+    State(state): State<AppState>,
+    session: Session,
+    Path(guid): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    require_book_access(&state, &session, &guid, 3).await?;
+    let result = sqlx::query("DELETE FROM address_books WHERE guid = ? AND is_named_shared")
+        .bind(&guid)
+        .execute(&state.pool)
+        .await?;
+    if result.rows_affected() == 0 {
+        return Err(ApiError::not_found("共用通訊錄不存在"));
+    }
+    super::log_console(&state.pool, session.sub, "ab_delete", &guid).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+pub struct ImportDevicesReq {
+    device_ids: Vec<String>,
+}
+
+pub async fn import_devices(
+    State(state): State<AppState>,
+    session: Session,
+    Path(guid): Path<String>,
+    Json(body): Json<ImportDevicesReq>,
+) -> Result<Json<Value>, ApiError> {
+    session
+        .require_explicit_perm(&state.pool, "devices:list")
+        .await?;
+    require_book_access(&state, &session, &guid, 2).await?;
+    if body.device_ids.is_empty() || body.device_ids.len() > 200 {
+        return Err(ApiError::bad_request("一次可匯入 1 至 200 台設備"));
+    }
+    let ids: BTreeSet<_> = body.device_ids.iter().map(|value| value.trim()).collect();
+    let mut additions = Vec::with_capacity(ids.len());
+    for id in ids {
+        session.require_device_in_scope(&state.pool, id).await?;
+        let (name, platform): (String, String) =
+            sqlx::query_as("SELECT name, platform FROM devices WHERE guid = ?")
+                .bind(id)
+                .fetch_optional(&state.pool)
+                .await?
+                .ok_or_else(|| ApiError::not_found("設備不存在"))?;
+        additions.push((id, name, platform));
+    }
+    let (tx, ab_id, mut blob) = lock_ab_blob(&state, &guid).await?;
+    let items = blob["peers"].as_array_mut().expect("normalized peers");
+    let mut imported = 0;
+    let total = additions.len();
+    for (id, name, platform) in additions {
+        if !items.iter().any(|peer| peer["id"] == id) {
+            items.push(json!({ "id": id, "alias": name, "platform": platform, "tags": [] }));
+            imported += 1;
+        }
+    }
+    save_ab_blob(tx, ab_id, &blob).await?;
+    if imported > 0 {
+        super::log_console(
+            &state.pool,
+            session.sub,
+            "ab_import_devices",
+            &format!("{guid}: {imported}"),
+        )
+        .await;
+    }
+    Ok(Json(
+        json!({ "imported": imported, "skipped": total - imported }),
+    ))
+}
+
+async fn require_book_access(
+    state: &AppState,
+    session: &Session,
+    guid: &str,
+    minimum: i8,
+) -> Result<(), ApiError> {
+    session
+        .require_explicit_perm(&state.pool, "ab:edit")
+        .await?;
+    if ab_access_level(state, session.sub, session.is_admin, guid).await? < minimum {
+        return Err(ApiError::forbidden("通訊錄權限不足"));
+    }
+    Ok(())
 }
 
 /// 舊 GET 端點：回傳可讀通訊錄的 blob，保留既有整合相容性。
@@ -205,22 +350,25 @@ async fn accessible_shared_profiles(
             Option<i64>,
             String,
             Option<String>,
-            String,
-            String,
+            bool,
+            Option<String>,
+            Option<String>,
         ),
     >(
         "SELECT ab.guid, ab.name, ab.owner_user_id, owner.name, ab.note,
-                abp.share_type, abp.perm
+                ab.is_named_shared, abp.share_type, abp.perm
          FROM address_books ab
          JOIN users owner ON owner.id = ab.owner_user_id
-         JOIN address_book_permissions abp ON abp.ab_id = ab.id
-         WHERE ab.owner_user_id <> ?
-           AND (abp.share_type = 'everyone'
-                OR (abp.share_type = 'user' AND abp.target_id = ?)
-                OR (abp.share_type = 'group' AND abp.target_id =
-                    (SELECT group_id FROM users WHERE id = ?)))
+         LEFT JOIN address_book_permissions abp ON abp.ab_id = ab.id
+         WHERE (ab.owner_user_id = ? AND ab.is_named_shared)
+            OR (ab.owner_user_id <> ?
+                AND (abp.share_type = 'everyone'
+                     OR (abp.share_type = 'user' AND abp.target_id = ?)
+                     OR (abp.share_type = 'group' AND abp.target_id =
+                         (SELECT group_id FROM users WHERE id = ?))))
          ORDER BY ab.id",
     )
+    .bind(user_id)
     .bind(user_id)
     .bind(user_id)
     .bind(user_id)
@@ -238,21 +386,27 @@ async fn accessible_shared_profiles(
     };
     // 依 ab.guid 分組，計算每本通訊錄的有效權限。
     // 值為 (name, owner_user_id, owner, note, share*10+level)。
-    type AbAgg = (String, Option<i64>, String, Option<String>, i64);
+    type AbAgg = (String, Option<i64>, String, Option<String>, i64, bool);
     let mut map: std::collections::BTreeMap<String, AbAgg> = std::collections::BTreeMap::new();
-    for (guid, name, owner_user_id, owner, note, share_type, perm) in rows {
+    for (guid, name, owner_user_id, owner, note, named, share_type, perm) in rows {
         let entry = map
             .entry(guid.clone())
-            .or_insert_with(|| (name, owner_user_id, owner, note, 0));
-        let share = rank(&share_type);
-        let level = level_of(&perm);
+            .or_insert_with(|| (name, owner_user_id, owner, note, 0, named));
+        let (share, level) = if owner_user_id == Some(user_id) {
+            (3, 3)
+        } else {
+            (
+                rank(share_type.as_deref().unwrap_or_default()),
+                level_of(perm.as_deref().unwrap_or_default()),
+            )
+        };
         if share > entry.4 / 10 || (share == entry.4 / 10 && level > entry.4 % 10) {
             entry.4 = share * 10 + level;
         }
     }
     // 補上每本通訊錄的通訊錄級密碼（供用戶端連線時自動套用）。
     let mut out = Vec::new();
-    for (guid, (name, owner_user_id, owner, note, rule)) in map {
+    for (guid, (name, owner_user_id, owner, note, rule, named)) in map {
         let password: Option<(String,)> =
             sqlx::query_as("SELECT password FROM address_books WHERE guid = ?")
                 .bind(&guid)
@@ -263,6 +417,7 @@ async fn accessible_shared_profiles(
             "name": name,
             "owner": owner,
             "owner_user_id": owner_user_id,
+            "is_named_shared": named,
             "note": note,
             "rule": rule / 10,
             "password": password.map(|(p,)| p).unwrap_or_default(),
@@ -475,7 +630,7 @@ pub async fn unshare(
     }
     sqlx::query(
         "UPDATE address_books
-         SET is_shared = EXISTS(SELECT 1 FROM address_book_permissions WHERE ab_id = ?)
+         SET is_shared = is_named_shared OR EXISTS(SELECT 1 FROM address_book_permissions WHERE ab_id = ?)
          WHERE id = ?",
     )
     .bind(ab_id)
@@ -593,7 +748,7 @@ fn normalize_color(color: &Value) -> Value {
 
 async fn ensure_personal_ab(state: &AppState, user_id: i64) -> Result<(i64, String), ApiError> {
     if let Some(row) = sqlx::query_as::<_, (i64, String)>(
-        "SELECT id, guid FROM address_books WHERE owner_user_id = ? ORDER BY id LIMIT 1",
+        "SELECT id, guid FROM address_books WHERE owner_user_id = ? AND NOT is_named_shared ORDER BY id LIMIT 1",
     )
     .bind(user_id)
     .fetch_optional(&state.pool)
@@ -624,6 +779,25 @@ async fn load_ab_blob(state: &AppState, guid: &str) -> Result<(i64, Value), ApiE
     .await?;
     row.map(|(id, data)| (id, parse_ab_data(data.as_deref().unwrap_or(""))))
         .ok_or_else(|| ApiError::not_found("通訊錄不存在"))
+}
+
+async fn verify_content_access(
+    state: &AppState,
+    session: &Session,
+    guid: &str,
+    write: bool,
+) -> Result<(), ApiError> {
+    if session.token_perms.is_some() {
+        let permission = if write { "ab:edit" } else { "ab:list" };
+        session
+            .require_explicit_perm(&state.pool, permission)
+            .await?;
+    }
+    let level = ab_access_level(state, session.sub, session.is_admin, guid).await?;
+    if level < if write { 2 } else { 1 } {
+        return Err(ApiError::forbidden("通訊錄權限不足"));
+    }
+    Ok(())
 }
 
 async fn load_authorized_blob(
@@ -697,15 +871,39 @@ async fn ab_access_level(
     Ok(best_level)
 }
 
-async fn save_ab_blob(state: &AppState, ab_id: i64, blob: &Value) -> Result<(), ApiError> {
+async fn lock_ab_blob(
+    state: &AppState,
+    guid: &str,
+) -> Result<(Transaction<'static, MySql>, i64, Value), ApiError> {
+    let mut tx = state.pool.begin().await?;
+    let id: i64 = sqlx::query_scalar("SELECT id FROM address_books WHERE guid = ? FOR UPDATE")
+        .bind(guid)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| ApiError::not_found("通訊錄不存在"))?;
+    let data: Option<String> =
+        sqlx::query_scalar("SELECT data FROM peers WHERE ab_id = ? FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let blob = parse_ab_data(data.as_deref().unwrap_or("{}"));
+    Ok((tx, id, blob))
+}
+
+async fn save_ab_blob(
+    mut tx: Transaction<'_, MySql>,
+    ab_id: i64,
+    blob: &Value,
+) -> Result<(), ApiError> {
     sqlx::query(
         "INSERT INTO peers (ab_id, data) VALUES (?, ?)
          ON DUPLICATE KEY UPDATE data = VALUES(data)",
     )
     .bind(ab_id)
     .bind(blob.to_string())
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -728,10 +926,11 @@ fn tag_values(blob: &Value) -> Vec<Value> {
 /// Web GET 格式 `{tags:[...]}`。
 pub async fn list_tags(
     State(state): State<AppState>,
-    auth: AuthUser,
+    session: Session,
     Path(guid): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let (_, blob) = load_authorized_blob(&state, &guid, &auth, false).await?;
+    verify_content_access(&state, &session, &guid, false).await?;
+    let (_, blob) = load_ab_blob(&state, &guid).await?;
     Ok(Json(json!({ "tags": tag_values(&blob) })))
 }
 
@@ -754,7 +953,7 @@ pub struct TagReq {
 
 pub async fn add_tag(
     State(state): State<AppState>,
-    auth: AuthUser,
+    session: Session,
     Path(guid): Path<String>,
     Json(body): Json<TagReq>,
 ) -> Result<StatusCode, ApiError> {
@@ -762,20 +961,21 @@ pub async fn add_tag(
     if name.is_empty() {
         return Err(ApiError::bad_request("標籤名稱不能為空"));
     }
-    let (ab_id, mut blob) = load_authorized_blob(&state, &guid, &auth, true).await?;
+    verify_content_access(&state, &session, &guid, true).await?;
+    let (tx, ab_id, mut blob) = lock_ab_blob(&state, &guid).await?;
     let tags = blob["tags"].as_array_mut().expect("normalized tags");
     if tags.iter().any(|tag| tag.as_str() == Some(name)) {
         return Err(ApiError::bad_request("標籤已存在"));
     }
     tags.push(json!(name));
     blob["tag_colors"][name] = body.color.as_ref().map(normalize_color).unwrap_or(json!(0));
-    save_ab_blob(&state, ab_id, &blob).await?;
+    save_ab_blob(tx, ab_id, &blob).await?;
     Ok(StatusCode::OK)
 }
 
 pub async fn update_tag(
     State(state): State<AppState>,
-    auth: AuthUser,
+    session: Session,
     Path(guid): Path<String>,
     Json(body): Json<TagReq>,
 ) -> Result<StatusCode, ApiError> {
@@ -783,7 +983,8 @@ pub async fn update_tag(
     if name.is_empty() {
         return Err(ApiError::bad_request("標籤名稱不能為空"));
     }
-    let (ab_id, mut blob) = load_authorized_blob(&state, &guid, &auth, true).await?;
+    verify_content_access(&state, &session, &guid, true).await?;
+    let (tx, ab_id, mut blob) = lock_ab_blob(&state, &guid).await?;
     let found = blob["tags"]
         .as_array()
         .is_some_and(|tags| tags.iter().any(|tag| tag.as_str() == Some(name)));
@@ -793,7 +994,7 @@ pub async fn update_tag(
     if let Some(color) = body.color.as_ref() {
         blob["tag_colors"][name] = normalize_color(color);
     }
-    save_ab_blob(&state, ab_id, &blob).await?;
+    save_ab_blob(tx, ab_id, &blob).await?;
     Ok(StatusCode::OK)
 }
 
@@ -807,7 +1008,7 @@ pub struct RenameTagReq {
 
 pub async fn rename_tag(
     State(state): State<AppState>,
-    auth: AuthUser,
+    session: Session,
     Path(guid): Path<String>,
     Json(body): Json<RenameTagReq>,
 ) -> Result<StatusCode, ApiError> {
@@ -816,7 +1017,8 @@ pub async fn rename_tag(
     if old.is_empty() || new.is_empty() {
         return Err(ApiError::bad_request("標籤名稱不能為空"));
     }
-    let (ab_id, mut blob) = load_authorized_blob(&state, &guid, &auth, true).await?;
+    verify_content_access(&state, &session, &guid, true).await?;
+    let (tx, ab_id, mut blob) = lock_ab_blob(&state, &guid).await?;
     let tags = blob["tags"].as_array_mut().expect("normalized tags");
     if tags.iter().any(|tag| tag.as_str() == Some(new)) {
         return Err(ApiError::bad_request("標籤已存在"));
@@ -841,13 +1043,13 @@ pub async fn rename_tag(
             }
         }
     }
-    save_ab_blob(&state, ab_id, &blob).await?;
+    save_ab_blob(tx, ab_id, &blob).await?;
     Ok(StatusCode::OK)
 }
 
 pub async fn delete_tag(
     State(state): State<AppState>,
-    auth: AuthUser,
+    session: Session,
     Path(guid): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<StatusCode, ApiError> {
@@ -855,7 +1057,8 @@ pub async fn delete_tag(
     if names.is_empty() {
         return Err(ApiError::bad_request("標籤名稱不能為空"));
     }
-    let (ab_id, mut blob) = load_authorized_blob(&state, &guid, &auth, true).await?;
+    verify_content_access(&state, &session, &guid, true).await?;
+    let (tx, ab_id, mut blob) = lock_ab_blob(&state, &guid).await?;
     if let Some(tags) = blob["tags"].as_array_mut() {
         tags.retain(|tag| {
             !tag.as_str()
@@ -877,7 +1080,7 @@ pub async fn delete_tag(
             }
         }
     }
-    save_ab_blob(&state, ab_id, &blob).await?;
+    save_ab_blob(tx, ab_id, &blob).await?;
     Ok(StatusCode::OK)
 }
 
@@ -898,10 +1101,11 @@ pub struct PeerReq {
 /// Web GET 端點，補上 web 既有的 `peer_id` 別名。
 pub async fn list_peers(
     State(state): State<AppState>,
-    auth: AuthUser,
+    session: Session,
     Path(guid): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let (_, blob) = load_authorized_blob(&state, &guid, &auth, false).await?;
+    verify_content_access(&state, &session, &guid, false).await?;
+    let (_, blob) = load_ab_blob(&state, &guid).await?;
     let peers: Vec<Value> = blob["peers"]
         .as_array()
         .cloned()
@@ -917,7 +1121,7 @@ pub async fn list_peers(
 
 pub async fn add_peer(
     State(state): State<AppState>,
-    auth: AuthUser,
+    session: Session,
     Path(guid): Path<String>,
     Json(body): Json<PeerReq>,
 ) -> Result<StatusCode, ApiError> {
@@ -925,7 +1129,8 @@ pub async fn add_peer(
     if id.is_empty() {
         return Err(ApiError::bad_request("id 不能為空"));
     }
-    let (ab_id, mut blob) = load_authorized_blob(&state, &guid, &auth, true).await?;
+    verify_content_access(&state, &session, &guid, true).await?;
+    let (tx, ab_id, mut blob) = lock_ab_blob(&state, &guid).await?;
     let peers = blob["peers"].as_array_mut().expect("normalized peers");
     if peers.iter().any(|peer| peer["id"] == id) {
         return Err(ApiError::bad_request("聯絡人已存在"));
@@ -948,13 +1153,13 @@ pub async fn add_peer(
         peer["hash"] = json!(hash);
     }
     peers.push(peer);
-    save_ab_blob(&state, ab_id, &blob).await?;
+    save_ab_blob(tx, ab_id, &blob).await?;
     Ok(StatusCode::OK)
 }
 
 pub async fn update_peer(
     State(state): State<AppState>,
-    auth: AuthUser,
+    session: Session,
     Path(guid): Path<String>,
     Json(body): Json<PeerReq>,
 ) -> Result<StatusCode, ApiError> {
@@ -962,7 +1167,8 @@ pub async fn update_peer(
     if id.is_empty() {
         return Err(ApiError::bad_request("id 不能為空"));
     }
-    let (ab_id, mut blob) = load_authorized_blob(&state, &guid, &auth, true).await?;
+    verify_content_access(&state, &session, &guid, true).await?;
+    let (tx, ab_id, mut blob) = lock_ab_blob(&state, &guid).await?;
     let peer = blob["peers"]
         .as_array_mut()
         .and_then(|peers| peers.iter_mut().find(|peer| peer["id"] == id))
@@ -977,13 +1183,13 @@ pub async fn update_peer(
     if let Some(tags) = body.tags {
         peer["tags"] = json!(tags);
     }
-    save_ab_blob(&state, ab_id, &blob).await?;
+    save_ab_blob(tx, ab_id, &blob).await?;
     Ok(StatusCode::OK)
 }
 
 pub async fn delete_peer(
     State(state): State<AppState>,
-    auth: AuthUser,
+    session: Session,
     Path(guid): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<StatusCode, ApiError> {
@@ -991,7 +1197,8 @@ pub async fn delete_peer(
     if ids.is_empty() {
         return Err(ApiError::bad_request("id 不能為空"));
     }
-    let (ab_id, mut blob) = load_authorized_blob(&state, &guid, &auth, true).await?;
+    verify_content_access(&state, &session, &guid, true).await?;
+    let (tx, ab_id, mut blob) = lock_ab_blob(&state, &guid).await?;
     let mut deleted = Vec::new();
     if let Some(peers) = blob["peers"].as_array_mut() {
         let mut kept = Vec::with_capacity(peers.len());
@@ -1014,7 +1221,7 @@ pub async fn delete_peer(
         .as_array_mut()
         .expect("normalized trash")
         .extend(deleted);
-    save_ab_blob(&state, ab_id, &blob).await?;
+    save_ab_blob(tx, ab_id, &blob).await?;
     Ok(StatusCode::OK)
 }
 
@@ -1046,7 +1253,7 @@ pub async fn list_trash(
 /// 將回收站中的聯絡人還原至通訊錄。
 pub async fn restore_peer(
     State(state): State<AppState>,
-    auth: AuthUser,
+    session: Session,
     Path(guid): Path<String>,
     Json(body): Json<RestorePeerReq>,
 ) -> Result<StatusCode, ApiError> {
@@ -1054,7 +1261,8 @@ pub async fn restore_peer(
     if peer_id.is_empty() {
         return Err(ApiError::bad_request("id 不能為空"));
     }
-    let (ab_id, mut blob) = load_authorized_blob(&state, &guid, &auth, true).await?;
+    verify_content_access(&state, &session, &guid, true).await?;
+    let (tx, ab_id, mut blob) = lock_ab_blob(&state, &guid).await?;
     if blob["peers"]
         .as_array()
         .is_some_and(|peers| peers.iter().any(|peer| peer["id"] == peer_id))
@@ -1071,24 +1279,25 @@ pub async fn restore_peer(
         .as_array_mut()
         .expect("normalized peers")
         .push(peer);
-    save_ab_blob(&state, ab_id, &blob).await?;
+    save_ab_blob(tx, ab_id, &blob).await?;
     Ok(StatusCode::OK)
 }
 
 /// 永久刪除回收站中的聯絡人。
 pub async fn purge_peer(
     State(state): State<AppState>,
-    auth: AuthUser,
+    session: Session,
     Path((guid, peer_id)): Path<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
-    let (ab_id, mut blob) = load_authorized_blob(&state, &guid, &auth, true).await?;
+    verify_content_access(&state, &session, &guid, true).await?;
+    let (tx, ab_id, mut blob) = lock_ab_blob(&state, &guid).await?;
     let trash = blob["trash"].as_array_mut().expect("normalized trash");
     let before = trash.len();
     trash.retain(|peer| peer["id"] != peer_id);
     if trash.len() == before {
         return Err(ApiError::not_found("回收站聯絡人不存在"));
     }
-    save_ab_blob(&state, ab_id, &blob).await?;
+    save_ab_blob(tx, ab_id, &blob).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

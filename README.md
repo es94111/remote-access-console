@@ -4,6 +4,8 @@
 
 採用**官方 hbbs/hbbr + 自製 Rust API 伺服器 + TypeScript 管理後台 + MySQL** 的架構。
 
+[受管模式部署與原生安裝檔](docs/managed-deployment.md)涵蓋連線 ACL、策略、控制角色、活動工作階段和 Windows／macOS 安裝檔。
+
 ## 架構
 
 ```

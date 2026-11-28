@@ -8,22 +8,19 @@
 
 import argparse
 import sys
+from urllib.parse import urlencode
 
-from lib import CliError, add_common_args, request, require_token
+from lib import CliError, add_common_args, out_json, request, require_token
 
 
 def cmd_view(args):
     require_token(args)
-    params = []
-    if args.kind:
-        params.append(f"kind={args.kind}")
-    if args.limit:
-        params.append(f"limit={args.limit}")
-    if args.offset:
-        params.append(f"offset={args.offset}")
-    path = "/api/audits/query" + (("?" + "&".join(params)) if params else "")
+    path = "/api/audits/query?" + build_query(args, include_kind=True)
     # 舊 token（無權限）與新 token 皆走 X-API-Token（與網頁/SIEM 整合同一入口）
     data = request(args.url, args.token, path, x_api_token=True)
+    if args.raw_json:
+        out_json(data, args)
+        return
     logs = data.get("logs", []) if isinstance(data, dict) else data
     for l in logs if isinstance(logs, list) else []:
         print(f"{l.get('created_at')}\t{l.get('kind')}\t{l.get('action')}\t"
@@ -36,7 +33,7 @@ def cmd_export(args):
         raise CliError("export 的 kind 必須是 conn/file/alarm/console")
     import urllib.error
     import urllib.request
-    path = f"/api/audits/export/{args.kind}"
+    path = f"/api/audits/export/{args.kind}?" + build_query(args)
     url = args.url.rstrip("/") + path
     req = urllib.request.Request(url)
     req.add_header("Authorization", f"Bearer {args.token}")
@@ -53,6 +50,23 @@ def cmd_export(args):
         sys.stdout.write(text)
 
 
+def build_query(args, include_kind=False):
+    keys = ["limit", "offset", "device", "operator", "source_ip", "primary_auth", "connection_state"]
+    if include_kind:
+        keys.append("kind")
+    return urlencode({key: value for key in keys if (value := getattr(args, key)) is not None})
+
+
+def add_filters(parser):
+    parser.add_argument("--limit", type=int)
+    parser.add_argument("--offset", type=int)
+    parser.add_argument("--device")
+    parser.add_argument("--operator")
+    parser.add_argument("--source-ip")
+    parser.add_argument("--primary-auth", type=int)
+    parser.add_argument("--connection-state")
+
+
 def main():
     p = argparse.ArgumentParser(description="RustDesk Server 審計日誌 CLI")
     add_common_args(p)
@@ -60,11 +74,11 @@ def main():
 
     sp = sub.add_parser("view", help="查詢審計日誌")
     sp.add_argument("--kind", choices=["conn", "file", "alarm", "console"])
-    sp.add_argument("--limit", type=int)
-    sp.add_argument("--offset", type=int)
+    add_filters(sp)
     sp.set_defaults(fn=cmd_view)
     sp = sub.add_parser("export", help="匯出 CSV（需 audits:export 權限）")
     sp.add_argument("--kind", choices=["conn", "file", "alarm", "console"], required=True)
+    add_filters(sp)
     sp.add_argument("--output", "-o", default="-")
     sp.set_defaults(fn=cmd_export)
 

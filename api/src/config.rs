@@ -31,6 +31,9 @@ pub struct Config {
     pub geoip_source: String,
     /// SAML ACS 回呼 URI（環境變數 SAML_REDIRECT_URI fallback，缺省相對路徑）
     pub saml_redirect_uri: String,
+    pub core_token: Option<String>,
+    pub build_token: Option<String>,
+    pub artifact_dir: Option<std::path::PathBuf>,
 }
 
 impl Config {
@@ -69,6 +72,9 @@ impl Config {
             geoip_source: env::var("GEOIP_SOURCE").unwrap_or_else(|_| "auto".into()),
             saml_redirect_uri: env::var("SAML_REDIRECT_URI")
                 .unwrap_or_else(|_| "/api/saml/acs".into()),
+            core_token: env::var("RUSTDESK_CORE_TOKEN").ok(),
+            build_token: env::var("RUSTDESK_BUILD_TOKEN").ok(),
+            artifact_dir: env::var_os("RUSTDESK_ARTIFACT_DIR").map(Into::into),
         })
     }
 }

@@ -1,0 +1,816 @@
+//! Authorization and telemetry for managed RustDesk endpoints and the paired connection servers.
+
+use axum::extract::{Path, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::Json;
+use base64::{engine::general_purpose::STANDARD, Engine};
+use ed25519_dalek::{Signature, VerifyingKey};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use sqlx::MySqlPool;
+use subtle::ConstantTimeEq;
+
+use super::{AppState, Session};
+use crate::error::ApiError;
+
+pub(crate) async fn migrate(pool: &MySqlPool) -> anyhow::Result<()> {
+    sqlx::query("CREATE TABLE IF NOT EXISTS managed_devices (
+        device_id INT PRIMARY KEY, public_key BINARY(32) NOT NULL, device_uuid VARCHAR(128) NOT NULL,
+        allow_guest BOOLEAN NOT NULL DEFAULT FALSE, last_ip VARCHAR(45), last_seen DATETIME,
+        FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4").execute(pool).await?;
+    sqlx::query("CREATE TABLE IF NOT EXISTS managed_enrollments (
+        device_id INT PRIMARY KEY, token_hash CHAR(64) NOT NULL UNIQUE, allow_guest BOOLEAN NOT NULL,
+        expires_at DATETIME NOT NULL, FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4").execute(pool).await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS managed_nonces (
+        device_id INT NOT NULL, nonce CHAR(36) NOT NULL, expires_at DATETIME NOT NULL,
+        PRIMARY KEY (device_id, nonce), INDEX idx_managed_nonce_expiry (expires_at),
+        FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query("CREATE TABLE IF NOT EXISTS managed_sessions (
+        id CHAR(36) PRIMARY KEY, target_device VARCHAR(64) NOT NULL, target_id INT NOT NULL,
+        target_owner_id INT, target_name VARCHAR(128) NOT NULL,
+        controller_id INT, controller_name VARCHAR(128), token_version INT, source_device VARCHAR(64),
+        source_ip VARCHAR(45) NOT NULL, target_ip VARCHAR(45), state VARCHAR(16) NOT NULL DEFAULT 'pending',
+        relay_uuid CHAR(36) UNIQUE, relay_host VARCHAR(256), relay_claims TINYINT NOT NULL DEFAULT 0,
+        local_id INT, transport VARCHAR(8), created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        last_seen DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, disconnect_at DATETIME,
+        INDEX idx_managed_session_target (target_id, state), INDEX idx_managed_session_controller (controller_id, state)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4").execute(pool).await?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+pub struct TicketRequest {
+    device_id: String,
+    #[serde(default)]
+    allow_guest: bool,
+}
+
+pub async fn issue_ticket(
+    State(state): State<AppState>,
+    session: Session,
+    Json(body): Json<TicketRequest>,
+) -> Result<Json<Value>, ApiError> {
+    session
+        .require_explicit_perm(&state.pool, "devices:enroll")
+        .await?;
+    ensure_configured(&state)?;
+    let id = body.device_id.trim();
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+    {
+        return Err(ApiError::bad_request("設備 ID 格式無效"));
+    }
+    let known: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM devices WHERE guid = ?)")
+        .bind(id)
+        .fetch_one(&state.pool)
+        .await?;
+    if !known {
+        if !session.is_admin {
+            return Err(ApiError::forbidden("只有管理員可核准全新的設備"));
+        }
+        sqlx::query(
+            "INSERT INTO devices (guid, name, owner_user_id) VALUES (?, ?, ?)
+                     ON DUPLICATE KEY UPDATE guid = guid",
+        )
+        .bind(id)
+        .bind(id)
+        .bind(session.sub)
+        .execute(&state.pool)
+        .await?;
+    }
+    let target = session.require_device_in_scope(&state.pool, id).await?;
+    let token = format!("rdm-{}", super::oidc_login::secret());
+    sqlx::query("INSERT INTO managed_enrollments (device_id, token_hash, allow_guest, expires_at)
+        VALUES (?, ?, ?, TIMESTAMPADD(MINUTE, 10, UTC_TIMESTAMP()))
+        ON DUPLICATE KEY UPDATE token_hash = VALUES(token_hash), allow_guest = VALUES(allow_guest), expires_at = VALUES(expires_at)")
+        .bind(target).bind(hash(token.as_bytes())).bind(body.allow_guest).execute(&state.pool).await?;
+    super::log_console(&state.pool, session.sub, "device_enrollment_issue", id).await;
+    Ok(Json(
+        json!({ "token": token, "device_id": id, "expires_in": 600 }),
+    ))
+}
+
+pub(crate) async fn enroll(
+    state: &AppState,
+    token: &str,
+    body: &Value,
+) -> Result<Json<Value>, ApiError> {
+    ensure_configured(state)?;
+    let id = body["id"].as_str().unwrap_or_default();
+    let uuid = body["uuid"]
+        .as_str()
+        .filter(|value| !value.is_empty() && value.len() <= 128);
+    let key = body["pk"]
+        .as_str()
+        .and_then(|value| STANDARD.decode(value).ok())
+        .and_then(|value| <[u8; 32]>::try_from(value).ok())
+        .and_then(|value| VerifyingKey::from_bytes(&value).ok())
+        .filter(|key| !key.is_weak());
+    let (Some(uuid), Some(key)) = (uuid, key) else {
+        return Ok(Json(json!({"result": "INVALID_INPUT"})));
+    };
+    let mut tx = state.pool.begin().await?;
+    let (target, allow_guest): (i64, bool) = sqlx::query_as(
+        "SELECT d.id, e.allow_guest FROM managed_enrollments e JOIN devices d ON d.id = e.device_id
+         WHERE e.token_hash = ? AND BINARY d.guid = BINARY ? AND d.status <> 0
+             AND e.expires_at > UTC_TIMESTAMP() FOR UPDATE",
+    )
+    .bind(hash(token.as_bytes()))
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| ApiError::unauthorized("部署票證無效或已使用"))?;
+    let existing: Option<(Vec<u8>, String)> = sqlx::query_as(
+        "SELECT public_key, device_uuid FROM managed_devices WHERE device_id = ? FOR UPDATE",
+    )
+    .bind(target)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if existing
+        .is_some_and(|(public_key, saved_uuid)| public_key != key.as_bytes() || saved_uuid != uuid)
+    {
+        return Ok(Json(json!({"result": "ID_TAKEN"})));
+    }
+    sqlx::query("INSERT INTO managed_devices (device_id, public_key, device_uuid, allow_guest) VALUES (?, ?, ?, ?)
+        ON DUPLICATE KEY UPDATE allow_guest = VALUES(allow_guest)")
+        .bind(target).bind(key.as_bytes().as_slice()).bind(uuid).bind(allow_guest).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM managed_enrollments WHERE device_id = ?")
+        .bind(target)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(Json(json!({ "result": "OK" })))
+}
+
+#[derive(Deserialize)]
+pub struct Envelope {
+    id: String,
+    timestamp: i64,
+    nonce: String,
+    payload: String,
+    signature: String,
+}
+
+#[derive(sqlx::FromRow)]
+struct Device {
+    id: i64,
+    guid: String,
+    name: String,
+    owner_user_id: Option<i64>,
+    device_group_id: Option<i64>,
+    status: i8,
+    public_key: Vec<u8>,
+    device_uuid: String,
+    allow_guest: bool,
+    last_ip: Option<String>,
+}
+
+const DEVICE_SELECT: &str =
+    "SELECT d.id, d.guid, d.name, d.owner_user_id, d.device_group_id, d.status,
+    md.public_key, md.device_uuid, md.allow_guest, md.last_ip
+    FROM devices d JOIN managed_devices md ON md.device_id = d.id WHERE d.guid = ? AND BINARY d.guid = BINARY ?";
+
+async fn find_device(state: &AppState, id: &str) -> Result<Option<Device>, ApiError> {
+    Ok(
+        sqlx::query_as::<_, Device>(sqlx::AssertSqlSafe(DEVICE_SELECT))
+            .bind(id)
+            .bind(id)
+            .fetch_optional(&state.pool)
+            .await?,
+    )
+}
+
+async fn verify_device<T: serde::de::DeserializeOwned>(
+    state: &AppState,
+    envelope: Envelope,
+    purpose: &str,
+) -> Result<(Device, T), ApiError> {
+    ensure_configured(state)?;
+    let deny = || ApiError::unauthorized("設備驗證失敗");
+    if envelope.id.len() > 64
+        || uuid::Uuid::parse_str(&envelope.nonce).is_err()
+        || envelope.nonce.len() != 36
+        || envelope.payload.len() > 16_384
+        || envelope.timestamp.abs_diff(chrono::Utc::now().timestamp()) > 45
+    {
+        return Err(deny());
+    }
+    let device = find_device(state, &envelope.id).await?.ok_or_else(deny)?;
+    let key = VerifyingKey::from_bytes(
+        &device
+            .public_key
+            .as_slice()
+            .try_into()
+            .map_err(|_| deny())?,
+    )
+    .map_err(|_| deny())?;
+    let signature =
+        Signature::from_slice(&STANDARD.decode(&envelope.signature).map_err(|_| deny())?)
+            .map_err(|_| deny())?;
+    let signed = format!(
+        "rustdesk-managed-v1\n{purpose}\n{}\n{}\n{}\n{}",
+        envelope.id, envelope.timestamp, envelope.nonce, envelope.payload
+    );
+    key.verify_strict(signed.as_bytes(), &signature)
+        .map_err(|_| deny())?;
+    let data: T = serde_json::from_slice(&STANDARD.decode(envelope.payload).map_err(|_| deny())?)
+        .map_err(|_| deny())?;
+    if sqlx::query(
+        "INSERT IGNORE INTO managed_nonces (device_id, nonce, expires_at)
+          VALUES (?, ?, TIMESTAMPADD(SECOND, 100, UTC_TIMESTAMP()))",
+    )
+    .bind(device.id)
+    .bind(envelope.nonce)
+    .execute(&state.pool)
+    .await?
+    .rows_affected()
+        != 1
+    {
+        return Err(deny());
+    }
+    Ok((device, data))
+}
+
+fn hash(bytes: &[u8]) -> String {
+    data_encoding::HEXLOWER.encode(&Sha256::digest(bytes))
+}
+
+fn ensure_configured(state: &AppState) -> Result<&str, ApiError> {
+    state
+        .core_token
+        .as_deref()
+        .ok_or_else(|| ApiError::forbidden("受控連線核心尚未設定"))
+}
+
+fn require_core(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
+    let required = ensure_configured(state)?;
+    let supplied = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .ok_or_else(|| ApiError::unauthorized("連線核心驗證失敗"))?;
+    if !bool::from(
+        Sha256::digest(required)
+            .as_slice()
+            .ct_eq(Sha256::digest(supplied).as_slice()),
+    ) {
+        return Err(ApiError::unauthorized("連線核心驗證失敗"));
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+pub struct RegisterEnvelope {
+    id: String,
+    uuid: String,
+    public_key: String,
+    source_ip: std::net::IpAddr,
+    proof: Option<Envelope>,
+}
+
+pub async fn core_register(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<RegisterEnvelope>,
+) -> Result<Json<Value>, ApiError> {
+    require_core(&state, &headers)?;
+    let pending = find_device(&state, &body.id).await?;
+    let public_key = STANDARD.decode(&body.public_key).unwrap_or_default();
+    if let Some(device) = pending {
+        let proof = body
+            .proof
+            .ok_or_else(|| ApiError::forbidden("註冊需要受控端簽章"))?;
+        let (verified, payload): (Device, Value) = verify_device(&state, proof, "register").await?;
+        if verified.id != device.id
+            || verified.status == 0
+            || verified.device_uuid != body.uuid
+            || verified.public_key != public_key
+            || payload["uuid"] != body.uuid
+        {
+            return Err(ApiError::forbidden("設備未核准註冊"));
+        }
+        sqlx::query("UPDATE managed_devices SET last_ip = ? WHERE device_id = ?")
+            .bind(body.source_ip.to_string())
+            .bind(device.id)
+            .execute(&state.pool)
+            .await?;
+        return Ok(Json(json!({ "managed": true })));
+    }
+    if body.proof.is_some() {
+        return Err(ApiError::forbidden("設備尚未部署"));
+    }
+    Ok(Json(json!({ "managed": false })))
+}
+
+#[derive(Deserialize)]
+pub struct Authorize {
+    target: String,
+    #[serde(default)]
+    token: String,
+    source_ip: std::net::IpAddr,
+    relay_uuid: Option<uuid::Uuid>,
+    relay_host: Option<String>,
+    #[serde(default)]
+    relay_required: bool,
+}
+
+#[derive(sqlx::FromRow)]
+struct Operator {
+    id: i64,
+    name: String,
+    status: i8,
+    token_version: i32,
+    ip_whitelist: Option<String>,
+}
+
+async fn lookup_operator(
+    state: &AppState,
+    token: &str,
+    ip: std::net::IpAddr,
+) -> Result<Option<Operator>, ApiError> {
+    if token.is_empty() {
+        return Ok(None);
+    }
+    let unauthorized = || ApiError::unauthorized("使用者需重新登入");
+    let claims =
+        crate::auth::verify_token(&state.cfg.jwt_secret, token).map_err(|_| unauthorized())?;
+    let operator: Operator = sqlx::query_as(
+        "SELECT id, name, status, token_version, ip_whitelist FROM users WHERE id = ?",
+    )
+    .bind(claims.sub)
+    .fetch_optional(&state.pool)
+    .await?
+    .ok_or_else(unauthorized)?;
+    if operator.status != 1
+        || operator.token_version != claims.ver
+        || operator.ip_whitelist.as_deref().is_some_and(|list| {
+            !list.trim().is_empty() && !super::client::ip_allowed(&ip.to_string(), list)
+        })
+    {
+        return Err(unauthorized());
+    }
+    Ok(Some(operator))
+}
+
+async fn eligible(
+    state: &AppState,
+    operator: Option<&Operator>,
+    device: &Device,
+) -> Result<bool, ApiError> {
+    if device.status == 0 {
+        return Ok(false);
+    }
+    if let Some(owner) = device.owner_user_id {
+        let disabled: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id = ? AND status = 0)")
+                .bind(owner)
+                .fetch_one(&state.pool)
+                .await?;
+        if disabled {
+            return Ok(false);
+        }
+    }
+    let Some(operator) = operator else {
+        return Ok(device.allow_guest);
+    };
+    if device.owner_user_id == Some(operator.id) {
+        return Ok(true);
+    }
+    let allowed: bool = sqlx::query_scalar("SELECT EXISTS(
+        SELECT 1 FROM users u LEFT JOIN users owner ON owner.id = ?
+        WHERE u.id = ? AND (
+            u.group_id IS NOT NULL AND u.group_id = owner.group_id
+            OR EXISTS(SELECT 1 FROM group_access WHERE from_group_id = u.group_id AND to_group_id = owner.group_id)
+            OR EXISTS(SELECT 1 FROM device_group_access WHERE device_group_id = ?
+               AND ((target_type = 'user' AND target_id = u.id) OR (target_type = 'group' AND target_id = u.group_id)))
+        ))")
+        .bind(device.owner_user_id).bind(operator.id).bind(device.device_group_id).fetch_one(&state.pool).await?;
+    Ok(allowed)
+}
+
+async fn control_permissions(
+    state: &AppState,
+    operator: Option<&Operator>,
+) -> Result<Value, ApiError> {
+    let role: Option<String> = match operator {
+        Some(user) => sqlx::query_scalar("SELECT COALESCE(
+                (SELECT IF(cr.enabled, cr.perms, '{}') FROM user_control_roles ucr
+                 JOIN control_roles cr ON cr.id = ucr.control_role_id WHERE ucr.user_id = ? AND cr.name <> 'Not Logged'),
+                (SELECT perms FROM control_roles WHERE name = 'Default' AND enabled))")
+            .bind(user.id).fetch_one(&state.pool).await?,
+        None => sqlx::query_scalar::<_, String>("SELECT perms FROM control_roles WHERE name = 'Not Logged' AND enabled").fetch_optional(&state.pool).await?,
+    };
+    Ok(role
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or(json!({})))
+}
+
+pub async fn core_authorize(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Authorize>,
+) -> Result<Json<Value>, ApiError> {
+    require_core(&state, &headers)?;
+    let device = find_device(&state, &body.target)
+        .await?
+        .ok_or_else(|| ApiError::forbidden("受控設備尚未部署"))?;
+    let operator = lookup_operator(&state, &body.token, body.source_ip).await?;
+    if !eligible(&state, operator.as_ref(), &device).await? {
+        return Err(ApiError::forbidden("此使用者無法連線到指定設備"));
+    }
+    let permissions = control_permissions(&state, operator.as_ref()).await?;
+    let relay_host = if let Some(requested) = &body.relay_host {
+        super::admin_relay::is_live(&state, requested)
+            .await
+            .then(|| requested.clone())
+    } else {
+        super::admin_relay::pick_live(&state, &device.guid, body.source_ip).await
+    };
+    if body.relay_required && relay_host.is_none() {
+        return Err(ApiError::bad_gateway("中繼不可用"));
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO managed_sessions (id, target_device, target_id, target_owner_id, target_name,
+            controller_id, controller_name, token_version, source_ip, target_ip, relay_uuid, relay_host)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        .bind(&id).bind(&device.guid).bind(device.id).bind(device.owner_user_id).bind(&device.name)
+        .bind(operator.as_ref().map(|user| user.id)).bind(operator.as_ref().map(|user| &user.name))
+        .bind(operator.as_ref().map(|user| user.token_version)).bind(body.source_ip.to_string())
+        .bind(device.last_ip).bind(body.relay_uuid.map(|id| id.to_string())).bind(&relay_host)
+        .execute(&state.pool).await?;
+    Ok(Json(
+        json!({ "session_id": id, "target": device.guid, "permissions": permissions, "relay_host": relay_host,
+                    "relay_uuid": body.relay_uuid,
+                    "expires_at": chrono::Utc::now().timestamp() + 45 }),
+    ))
+}
+
+#[derive(Deserialize)]
+pub struct RelayAdmission {
+    uuid: uuid::Uuid,
+    relay_host: String,
+    source_ip: std::net::IpAddr,
+}
+
+#[derive(Deserialize)]
+pub struct RelayLink {
+    session_id: uuid::Uuid,
+    uuid: uuid::Uuid,
+    relay_host: String,
+    target_ip: std::net::IpAddr,
+    proof: Envelope,
+}
+
+#[derive(Deserialize)]
+struct RelayLinkPayload {
+    session_id: uuid::Uuid,
+    uuid: uuid::Uuid,
+    relay_host: String,
+}
+
+pub async fn relay_link(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<RelayLink>,
+) -> Result<StatusCode, ApiError> {
+    require_core(&state, &headers)?;
+    let (device, proof): (Device, RelayLinkPayload) =
+        verify_device(&state, body.proof, "relay-link").await?;
+    if device.status == 0
+        || proof.session_id != body.session_id
+        || proof.uuid != body.uuid
+        || proof.relay_host != body.relay_host
+    {
+        return Err(ApiError::forbidden("中繼工作階段未核准"));
+    }
+    let session = body.session_id.to_string();
+    let uuid = body.uuid.to_string();
+    let changed = sqlx::query("UPDATE managed_sessions SET relay_uuid = ?, last_seen = UTC_TIMESTAMP()
+        WHERE id = ? AND target_id = ? AND target_ip = ? AND relay_host = ? AND (relay_uuid IS NULL OR relay_uuid = ?)
+        AND state = 'pending' AND disconnect_at IS NULL AND created_at >= TIMESTAMPADD(SECOND, -45, UTC_TIMESTAMP())")
+        .bind(&uuid).bind(&session).bind(device.id).bind(body.target_ip.to_string()).bind(&body.relay_host).bind(&uuid)
+        .execute(&state.pool).await?.rows_affected();
+    if changed != 1 {
+        return Err(ApiError::forbidden("中繼工作階段未核准"));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn relay_admission(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<RelayAdmission>,
+) -> Result<Json<Value>, ApiError> {
+    require_core(&state, &headers)?;
+    let affected = sqlx::query("UPDATE managed_sessions SET relay_claims = relay_claims + 1
+        WHERE relay_uuid = ? AND relay_host = ? AND relay_claims < 2 AND state = 'pending'
+        AND disconnect_at IS NULL
+        AND created_at >= TIMESTAMPADD(SECOND, -45, UTC_TIMESTAMP()) AND (source_ip = ? OR target_ip = ?)")
+        .bind(body.uuid.to_string()).bind(body.relay_host).bind(body.source_ip.to_string()).bind(body.source_ip.to_string())
+        .execute(&state.pool).await?.rows_affected();
+    if affected != 1 {
+        return Err(ApiError::forbidden("中繼配對未核准"));
+    }
+    Ok(Json(json!({ "allowed": true })))
+}
+
+#[derive(Deserialize)]
+struct DeviceHeartbeat {
+    #[serde(default)]
+    modified_at: Option<String>,
+    #[serde(default)]
+    sessions: Vec<LiveConnection>,
+}
+
+#[derive(Deserialize)]
+struct LiveConnection {
+    id: uuid::Uuid,
+    local_id: i32,
+}
+
+pub async fn heartbeat(
+    State(state): State<AppState>,
+    Json(envelope): Json<Envelope>,
+) -> Result<Json<Value>, ApiError> {
+    let (device, input): (Device, DeviceHeartbeat) =
+        verify_device(&state, envelope, "heartbeat").await?;
+    if input.sessions.len() > 100 {
+        return Err(ApiError::bad_request("工作階段數超過上限"));
+    }
+    let mut disconnect = Vec::new();
+    for connection in input.sessions {
+        let id = connection.id.to_string();
+        let row: Option<(String, Option<i32>, bool, bool)> = sqlx::query_as(
+            "SELECT s.state, s.local_id,
+            (s.disconnect_at IS NOT NULL OR (s.controller_id IS NOT NULL AND
+                  (u.id IS NULL OR u.status <> 1 OR u.token_version <> s.token_version))),
+            s.created_at >= TIMESTAMPADD(SECOND, -45, UTC_TIMESTAMP())
+             FROM managed_sessions s LEFT JOIN users u ON u.id = s.controller_id
+             WHERE s.id = ? AND s.target_id = ?",
+        )
+        .bind(&id)
+        .bind(device.id)
+        .fetch_optional(&state.pool)
+        .await?;
+        match row {
+            Some((status, Some(local_id), false, _))
+                if device.status != 0 && status == "active" && local_id == connection.local_id =>
+            {
+                sqlx::query("UPDATE managed_sessions SET last_seen = UTC_TIMESTAMP() WHERE id = ? AND state = 'active'")
+                    .bind(&id).execute(&state.pool).await?;
+            }
+            Some((status, None, false, true)) if device.status != 0 && status == "pending" => {}
+            _ => disconnect.push(connection.local_id),
+        }
+    }
+    let options = if device.status == 0 {
+        json!({})
+    } else {
+        effective_strategy(&state, &device).await?
+    };
+    let modified_at = hash(options.to_string().as_bytes());
+    let strategy = (input.modified_at.as_deref() != Some(modified_at.as_str())).then_some(options);
+    if device.status != 0 {
+        sqlx::query(
+            "UPDATE devices SET last_online = UTC_TIMESTAMP() WHERE id = ? AND status <> 0",
+        )
+        .bind(device.id)
+        .execute(&state.pool)
+        .await?;
+        sqlx::query(
+            "UPDATE managed_devices SET last_seen = UTC_TIMESTAMP(),
+            strategy_expected = ?, strategy_applied = ? WHERE device_id = ?",
+        )
+        .bind(&modified_at)
+        .bind(input.modified_at.filter(|revision| {
+            revision.len() == 64 && revision.bytes().all(|byte| byte.is_ascii_hexdigit())
+        }))
+        .bind(device.id)
+        .execute(&state.pool)
+        .await?;
+    }
+    Ok(Json(
+        json!({ "modified_at": modified_at, "strategy": strategy, "disconnect": disconnect }),
+    ))
+}
+
+async fn effective_strategy(state: &AppState, device: &Device) -> Result<Value, ApiError> {
+    let row: Option<(bool, String)> = sqlx::query_as(
+        "SELECT s.enabled, s.settings FROM strategies s WHERE s.id = COALESCE(
+            (SELECT strategy_id FROM device_strategies WHERE device_guid = ?),
+            (SELECT strategy_id FROM user_strategies WHERE user_id = ?),
+            (SELECT strategy_id FROM device_group_strategies WHERE device_group_id = ?))",
+    )
+    .bind(&device.guid)
+    .bind(device.owner_user_id)
+    .bind(device.device_group_id)
+    .fetch_optional(&state.pool)
+    .await?;
+    let raw: Value = row
+        .filter(|(enabled, _)| *enabled)
+        .and_then(|(_, settings)| serde_json::from_str(&settings).ok())
+        .unwrap_or(json!({}));
+    let mut allowed = serde_json::Map::new();
+    if let Some(object) = raw.as_object() {
+        for key in super::admin_strategies::ALLOWED_DEVICE_SETTINGS {
+            let value = object.get(*key).or_else(|| {
+                super::admin_strategies::LEGACY_DEVICE_SETTINGS
+                    .iter()
+                    .find_map(|(old, new)| if new == key { object.get(*old) } else { None })
+            });
+            if let Some(value) = value {
+                if let Some(value) = value.as_str() {
+                    allowed.insert((*key).to_owned(), json!(value));
+                } else if let Some(value) = value.as_bool() {
+                    allowed.insert((*key).to_owned(), json!(if value { "Y" } else { "N" }));
+                } else if value.is_number() {
+                    allowed.insert((*key).to_owned(), json!(value.to_string()));
+                }
+            }
+        }
+    }
+    Ok(Value::Object(allowed))
+}
+
+#[derive(Deserialize)]
+struct DeviceEvent {
+    id: uuid::Uuid,
+    local_id: i32,
+    state: String,
+    source_device: Option<String>,
+    transport: Option<String>,
+    primary_auth: Option<i16>,
+    two_factor: Option<i16>,
+}
+
+pub async fn event(
+    State(state): State<AppState>,
+    Json(envelope): Json<Envelope>,
+) -> Result<StatusCode, ApiError> {
+    let (device, event): (Device, DeviceEvent) = verify_device(&state, envelope, "event").await?;
+    let id = event.id.to_string();
+    let mut tx = state.pool.begin().await?;
+    let (previous, existing_local_id, requested, fresh): (String, Option<i32>, bool, bool) = sqlx::query_as(
+        "SELECT state, local_id, disconnect_at IS NOT NULL, created_at >= TIMESTAMPADD(SECOND, -45, UTC_TIMESTAMP())
+         FROM managed_sessions WHERE id = ? AND target_id = ? FOR UPDATE",
+    ).bind(&id).bind(device.id).fetch_optional(&mut *tx).await?.ok_or_else(|| ApiError::not_found("工作階段不存在"))?;
+    let next = match event.state.as_str() {
+        "authorized" if previous == "pending" && device.status != 0 && !requested && fresh => {
+            "active"
+        }
+        "ended" if previous == "pending" || previous == "active" => {
+            if requested {
+                "disconnected"
+            } else {
+                "ended"
+            }
+        }
+        "authorized" if previous == "active" && existing_local_id == Some(event.local_id) => {
+            return Ok(StatusCode::NO_CONTENT)
+        }
+        "ended" if previous == "ended" || previous == "disconnected" => {
+            return Ok(StatusCode::NO_CONTENT)
+        }
+        _ => return Err(ApiError::forbidden("工作階段狀態已變更")),
+    };
+    if existing_local_id.is_some_and(|id| id != event.local_id) {
+        return Err(ApiError::forbidden("工作階段識別不符"));
+    }
+    let peer = event
+        .source_device
+        .filter(|value| !value.is_empty() && value.chars().count() <= 64);
+    let transport = event
+        .transport
+        .filter(|value| matches!(value.as_str(), "relay" | "p2p"));
+    sqlx::query("UPDATE managed_sessions SET state = ?, local_id = ?, transport = COALESCE(?, transport),
+                    source_device = COALESCE(?, source_device), last_seen = UTC_TIMESTAMP() WHERE id = ?")
+        .bind(next).bind(event.local_id).bind(transport).bind(peer).bind(&id).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO audit_logs (user_id, device_id, kind, action, controller_name, source_device, target_device,
+                   device_name_snapshot, target_owner_id, source_ip, primary_auth, two_factor, connection_state, connection_ref)
+        SELECT controller_id, target_id, 'conn', ?, controller_name, source_device, target_device,
+               target_name, target_owner_id, source_ip, ?, ?, ?, id FROM managed_sessions WHERE id = ?")
+        .bind(format!("session_{next}")).bind(event.primary_auth.filter(|v| (1..=4).contains(v)))
+        .bind(event.two_factor.filter(|v| (1..=2).contains(v))).bind(if next == "active" { "authorized" } else { next })
+        .bind(&id).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+pub struct ActiveSession {
+    id: String,
+    target_device: String,
+    target_name: String,
+    controller_name: Option<String>,
+    source_ip: String,
+    transport: Option<String>,
+    state: String,
+    created_at: String,
+}
+
+pub async fn list_sessions(
+    State(state): State<AppState>,
+    session: Session,
+) -> Result<Json<Vec<ActiveSession>>, ApiError> {
+    session
+        .require_explicit_perm(&state.pool, "logs:view")
+        .await?;
+    super::admin_audits::check_logs_access(&state, &session).await?;
+    let scope = super::load_scope(&state.pool, session.sub, session.is_admin).await;
+    let global = session.is_admin || scope.has_global;
+    let rows = sqlx::query_as("SELECT s.id, s.target_device, s.target_name, s.controller_name, s.source_ip, s.transport,
+        CASE WHEN s.disconnect_at IS NOT NULL AND s.state IN ('pending','active') THEN
+            IF(s.disconnect_at < TIMESTAMPADD(SECOND, -15, UTC_TIMESTAMP()), 'timeout', 'disconnecting')
+            WHEN s.state = 'active' AND s.last_seen < TIMESTAMPADD(SECOND, -35, UTC_TIMESTAMP()) THEN 'offline'
+            ELSE s.state END AS state,
+        DATE_FORMAT(s.created_at, '%Y-%m-%dT%H:%i:%s') AS created_at
+        FROM managed_sessions s LEFT JOIN devices d ON d.id = s.target_id
+        LEFT JOIN users owner ON owner.id = d.owner_user_id
+        WHERE s.state <> 'pending' AND (? OR s.controller_id = ? OR (? AND d.owner_user_id = ?)
+            OR (d.id IS NOT NULL AND d.owner_user_id IS NULL AND ?)
+            OR JSON_CONTAINS(?, JSON_ARRAY(d.device_group_id))
+            OR JSON_CONTAINS(?, JSON_ARRAY(owner.group_id)))
+        ORDER BY s.created_at DESC LIMIT 200")
+        .bind(global).bind(session.sub)
+        .bind(scope.has_individual || (scope.user_group_ids.is_empty() && scope.device_group_ids.is_empty() && !scope.include_unassigned))
+        .bind(session.sub).bind(scope.include_unassigned)
+        .bind(json!(scope.device_group_ids)).bind(json!(scope.user_group_ids))
+        .fetch_all(&state.pool).await?;
+    Ok(Json(rows))
+}
+
+pub async fn disconnect(
+    State(state): State<AppState>,
+    session: Session,
+    Path(id): Path<uuid::Uuid>,
+) -> Result<Json<Value>, ApiError> {
+    session
+        .require_explicit_perm(&state.pool, "sessions:disconnect")
+        .await?;
+    let id = id.to_string();
+    let target: String = sqlx::query_scalar(
+        "SELECT target_device FROM managed_sessions WHERE id = ? AND state = 'active'",
+    )
+    .bind(&id)
+    .fetch_optional(&state.pool)
+    .await?
+    .ok_or_else(|| ApiError::not_found("工作階段已結束或不存在"))?;
+    session
+        .require_device_in_scope(&state.pool, &target)
+        .await?;
+    sqlx::query("UPDATE managed_sessions SET disconnect_at = COALESCE(disconnect_at, UTC_TIMESTAMP()) WHERE id = ? AND state = 'active'")
+        .bind(&id).execute(&state.pool).await?;
+    super::log_console(&state.pool, session.sub, "session_disconnect", &id).await;
+    Ok(Json(json!({ "state": "disconnecting" })))
+}
+
+pub(crate) async fn stop_for_user(state: &AppState, user_id: i64) -> Result<(), ApiError> {
+    sqlx::query(
+        "UPDATE managed_sessions SET disconnect_at = COALESCE(disconnect_at, UTC_TIMESTAMP())
+         WHERE state IN ('pending','active') AND (controller_id = ? OR target_owner_id = ?)",
+    )
+    .bind(user_id)
+    .bind(user_id)
+    .execute(&state.pool)
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn stop_for_device(state: &AppState, device_id: &str) -> Result<(), ApiError> {
+    sqlx::query(
+        "UPDATE managed_sessions SET disconnect_at = COALESCE(disconnect_at, UTC_TIMESTAMP())
+         WHERE state IN ('pending','active') AND target_device = ?",
+    )
+    .bind(device_id)
+    .execute(&state.pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn maintenance_loop(pool: MySqlPool) {
+    let mut timer = tokio::time::interval(std::time::Duration::from_secs(60));
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        timer.tick().await;
+        for statement in [
+            "DELETE FROM managed_nonces WHERE expires_at < UTC_TIMESTAMP() LIMIT 20000",
+            "DELETE FROM managed_enrollments WHERE expires_at < UTC_TIMESTAMP() LIMIT 1000",
+            "DELETE FROM managed_sessions WHERE state = 'pending' AND created_at < TIMESTAMPADD(DAY, -1, UTC_TIMESTAMP()) LIMIT 1000",
+        ] {
+            if let Err(error) = sqlx::query(sqlx::AssertSqlSafe(statement)).execute(&pool).await {
+                tracing::warn!(%error, "清理受管連線過期資料失敗");
+            }
+        }
+    }
+}

@@ -6,17 +6,24 @@ use axum::response::IntoResponse;
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sqlx::{MySql, QueryBuilder};
 
 use super::admin_settings::get_setting;
 use super::{AppState, Session};
 use crate::error::ApiError;
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 pub struct QueryParams {
     #[serde(default)]
     pub limit: Option<i64>,
     #[serde(default)]
     pub offset: Option<i64>,
+    pub kind: Option<String>,
+    pub device: Option<String>,
+    pub operator: Option<String>,
+    pub source_ip: Option<String>,
+    pub primary_auth: Option<i16>,
+    pub connection_state: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -36,10 +43,18 @@ pub struct AuditLogOut {
     pub note: Option<String>,
     pub user_name: Option<String>,
     pub device_name: Option<String>,
+    pub controller_name: Option<String>,
+    pub source_device: Option<String>,
+    pub target_device: Option<String>,
+    pub source_ip: Option<String>,
+    pub primary_auth: Option<i16>,
+    pub two_factor: Option<i16>,
+    pub connection_state: Option<String>,
+    pub connection_ref: Option<String>,
 }
 
 /// 若 `only_admin_can_view_logs` 開關啟用，非管理員即使有 logs:view 權限也不能查。
-async fn check_logs_access(state: &AppState, session: &Session) -> Result<(), ApiError> {
+pub(crate) async fn check_logs_access(state: &AppState, session: &Session) -> Result<(), ApiError> {
     session.require_perm(&state.pool, "logs:view").await?;
     let only_admin = get_setting(&state.pool, "only_admin_can_view_logs")
         .await
@@ -51,62 +66,106 @@ async fn check_logs_access(state: &AppState, session: &Session) -> Result<(), Ap
     Ok(())
 }
 
+pub(crate) async fn load_audits(
+    state: &AppState,
+    session: &Session,
+    kind: &str,
+    q: &QueryParams,
+    default_limit: i64,
+    limit_max: i64,
+) -> Result<Vec<AuditLogOut>, ApiError> {
+    check_logs_access(state, session).await?;
+    if !["conn", "file", "alarm", "console"].contains(&kind) {
+        return Err(ApiError::bad_request("未知的日誌類型"));
+    }
+    let scope = super::load_scope(&state.pool, session.sub, session.is_admin).await;
+    let mut sql = QueryBuilder::<MySql>::new(
+        "SELECT a.id, DATE_FORMAT(a.created_at, '%Y-%m-%dT%H:%i:%s') AS created_at,
+                a.user_id, a.device_id, a.kind, a.action, a.detail, a.note,
+                COALESCE(NULLIF(u.display_name, ''), u.name) AS user_name,
+                COALESCE(a.device_name_snapshot, NULLIF(d.name, '')) AS device_name,
+                a.controller_name, a.source_device, COALESCE(a.target_device, d.guid) AS target_device,
+                a.source_ip, a.primary_auth, a.two_factor, a.connection_state, a.connection_ref
+         FROM audit_logs a LEFT JOIN users u ON u.id = a.user_id
+         LEFT JOIN devices d ON d.id = a.device_id WHERE a.kind = ",
+    );
+    sql.push_bind(kind);
+    if !session.is_admin && !scope.has_global {
+        sql.push(" AND (a.user_id = ")
+            .push_bind(session.sub)
+            .push(" OR d.owner_user_id = ")
+            .push_bind(session.sub)
+            .push(" OR (d.id IS NULL AND a.target_owner_id = ")
+            .push_bind(session.sub)
+            .push("))");
+    }
+    if let Some(device) = q
+        .device
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        sql.push(" AND (COALESCE(a.target_device, d.guid) = ")
+            .push_bind(device)
+            .push(" OR a.source_device = ")
+            .push_bind(device)
+            .push(")");
+    }
+    // 操作者來自伺服器驗證的連線資料。主控台操作沿用事件現有的帳號關聯。
+    if let Some(operator) = q
+        .operator
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        sql.push(" AND (a.controller_name = ")
+            .push_bind(operator)
+            .push(" OR (a.kind = 'console' AND (u.name = ")
+            .push_bind(operator)
+            .push(" OR u.display_name = ")
+            .push_bind(operator)
+            .push(")))");
+    }
+    if let Some(ip) = q
+        .source_ip
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let ip: std::net::IpAddr = ip
+            .parse()
+            .map_err(|_| ApiError::bad_request("來源 IP 格式無效"))?;
+        sql.push(" AND a.source_ip = ").push_bind(ip.to_string());
+    }
+    if let Some(auth) = q.primary_auth {
+        sql.push(" AND a.primary_auth = ").push_bind(auth);
+    }
+    if let Some(status) = q
+        .connection_state
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    {
+        sql.push(" AND a.connection_state = ").push_bind(status);
+    }
+    sql.push(" ORDER BY a.id DESC LIMIT ")
+        .push_bind(q.limit.unwrap_or(default_limit).clamp(1, limit_max))
+        .push(" OFFSET ")
+        .push_bind(q.offset.unwrap_or(0).max(0));
+    Ok(sql
+        .build_query_as::<AuditLogOut>()
+        .fetch_all(&state.pool)
+        .await?)
+}
+
 async fn list_audits(
     state: &AppState,
     session: &Session,
     kind: &str,
     q: QueryParams,
 ) -> Result<Json<AuditList>, ApiError> {
-    check_logs_access(state, session).await?;
-    let limit = q.limit.unwrap_or(50).clamp(1, 500);
-    let offset = q.offset.unwrap_or(0).max(0);
-    // 個人日誌範圍：非管理員只能看與自己相關的日誌。
-    // - conn/file：自己擁有的設備當被控或主控（device_id 屬於自己），或自己是主控（user_id = 自己）
-    // - alarm：自己擁有的設備或自己登入帳號的警報
-    // - console：自己執行的操作（user_id = 自己）
-    // Global Admin Role（logs:view）→ 可看全部日誌（與管理員同）。
-    let scope = super::load_scope(&state.pool, session.sub, session.is_admin).await;
-    let logs: Vec<AuditLogOut> = if session.is_admin || scope.has_global {
-        sqlx::query_as(
-            "SELECT a.id, DATE_FORMAT(a.created_at, '%Y-%m-%dT%H:%i:%s') AS created_at,
-                    a.user_id, a.device_id, a.kind, a.action, a.detail, a.note,
-                    COALESCE(NULLIF(u.display_name, ''), u.name) AS user_name,
-                    NULLIF(d.name, '') AS device_name
-             FROM audit_logs a
-             LEFT JOIN users u ON u.id = a.user_id
-             LEFT JOIN devices d ON d.id = a.device_id
-             WHERE a.kind = ? ORDER BY a.id DESC LIMIT ? OFFSET ?",
-        )
-        .bind(kind)
-        .bind(limit)
-        .bind(offset)
-        .fetch_all(&state.pool)
-        .await?
-    } else {
-        sqlx::query_as(
-            "SELECT a.id, DATE_FORMAT(a.created_at, '%Y-%m-%dT%H:%i:%s') AS created_at,
-                    a.user_id, a.device_id, a.kind, a.action, a.detail, a.note,
-                    COALESCE(NULLIF(u.display_name, ''), u.name) AS user_name,
-                    NULLIF(d.name, '') AS device_name
-             FROM audit_logs a
-             LEFT JOIN users u ON u.id = a.user_id
-             LEFT JOIN devices d ON d.id = a.device_id
-             WHERE a.kind = ?
-               AND (
-                    a.user_id = ?
-                    OR a.device_id IN (SELECT id FROM devices WHERE owner_user_id = ?)
-               )
-             ORDER BY a.id DESC LIMIT ? OFFSET ?",
-        )
-        .bind(kind)
-        .bind(session.sub)
-        .bind(session.sub)
-        .bind(limit)
-        .bind(offset)
-        .fetch_all(&state.pool)
-        .await?
-    };
-    Ok(Json(AuditList { logs }))
+    Ok(Json(AuditList {
+        logs: load_audits(state, session, kind, &q, 50, 500).await?,
+    }))
 }
 
 pub async fn list_conn(
@@ -145,72 +204,40 @@ pub async fn export_csv(
     Path(kind): Path<String>,
     q: Query<QueryParams>,
 ) -> Result<axum::response::Response, ApiError> {
-    check_logs_access(&state, &session).await?;
-    if !["conn", "file", "alarm", "console"].contains(&kind.as_str()) {
-        return Err(ApiError::bad_request("未知的日誌類型"));
-    }
-    let _ = session.require_perm(&state.pool, "audits:export").await?;
-    let limit = q.limit.unwrap_or(1000).clamp(1, 1000);
-    let offset = q.offset.unwrap_or(0).max(0);
-    // 個人日誌範圍：與 list_audits 相同，非管理員只匯出與自己相關的日誌。
-    let logs: Vec<AuditLogOut> = if session.is_admin {
-        sqlx::query_as(
-            "SELECT a.id, DATE_FORMAT(a.created_at, '%Y-%m-%dT%H:%i:%s') AS created_at,
-                    a.user_id, a.device_id, a.kind, a.action, a.detail, a.note,
-                    COALESCE(NULLIF(u.display_name, ''), u.name) AS user_name,
-                    NULLIF(d.name, '') AS device_name
-             FROM audit_logs a
-             LEFT JOIN users u ON u.id = a.user_id
-             LEFT JOIN devices d ON d.id = a.device_id
-             WHERE a.kind = ? ORDER BY a.id DESC LIMIT ? OFFSET ?",
-        )
-        .bind(&kind)
-        .bind(limit)
-        .bind(offset)
-        .fetch_all(&state.pool)
-        .await?
-    } else {
-        sqlx::query_as(
-            "SELECT a.id, DATE_FORMAT(a.created_at, '%Y-%m-%dT%H:%i:%s') AS created_at,
-                    a.user_id, a.device_id, a.kind, a.action, a.detail, a.note,
-                    COALESCE(NULLIF(u.display_name, ''), u.name) AS user_name,
-                    NULLIF(d.name, '') AS device_name
-             FROM audit_logs a
-             LEFT JOIN users u ON u.id = a.user_id
-             LEFT JOIN devices d ON d.id = a.device_id
-             WHERE a.kind = ?
-               AND (
-                    a.user_id = ?
-                    OR a.device_id IN (SELECT id FROM devices WHERE owner_user_id = ?)
-               )
-             ORDER BY a.id DESC LIMIT ? OFFSET ?",
-        )
-        .bind(&kind)
-        .bind(session.sub)
-        .bind(session.sub)
-        .bind(limit)
-        .bind(offset)
-        .fetch_all(&state.pool)
-        .await?
-    };
-
+    session.require_perm(&state.pool, "audits:export").await?;
+    let logs = load_audits(&state, &session, &kind, &q.0, 1000, 1000).await?;
     let mut csv = String::from(
-        "id,created_at,user_id,user_name,device_id,device_name,kind,action,detail,note\n",
+        "id,created_at,user_id,user_name,device_id,device_name,kind,action,detail,note,controller_name,source_device,target_device,source_ip,primary_auth,two_factor,connection_state,connection_ref\n",
     );
-    for l in logs {
-        csv.push_str(&format!(
-            "{},{},{},{},{},{},{},{},{},{}\n",
-            l.id,
-            csv_escape(&l.created_at),
-            l.user_id.map(|v| v.to_string()).unwrap_or_default(),
-            csv_escape(&l.user_name.unwrap_or_default()),
-            l.device_id.map(|v| v.to_string()).unwrap_or_default(),
-            csv_escape(&l.device_name.unwrap_or_default()),
-            csv_escape(&l.kind),
-            csv_escape(&l.action),
-            csv_escape(&l.detail.unwrap_or_default()),
-            csv_escape(&l.note.unwrap_or_default()),
-        ));
+    for log in logs {
+        let fields = [
+            log.id.to_string(),
+            log.created_at,
+            log.user_id.map(|v| v.to_string()).unwrap_or_default(),
+            log.user_name.unwrap_or_default(),
+            log.device_id.map(|v| v.to_string()).unwrap_or_default(),
+            log.device_name.unwrap_or_default(),
+            log.kind,
+            log.action,
+            log.detail.unwrap_or_default(),
+            log.note.unwrap_or_default(),
+            log.controller_name.unwrap_or_default(),
+            log.source_device.unwrap_or_default(),
+            log.target_device.unwrap_or_default(),
+            log.source_ip.unwrap_or_default(),
+            log.primary_auth.map(|v| v.to_string()).unwrap_or_default(),
+            log.two_factor.map(|v| v.to_string()).unwrap_or_default(),
+            log.connection_state.unwrap_or_default(),
+            log.connection_ref.unwrap_or_default(),
+        ];
+        csv.push_str(
+            &fields
+                .iter()
+                .map(|field| csv_escape(field))
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+        csv.push('\n');
     }
     let filename = format!("audits_{kind}.csv");
     Ok((

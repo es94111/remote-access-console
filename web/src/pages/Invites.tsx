@@ -18,6 +18,7 @@ export default function Invites() {
   const [email, setEmail] = useState('');
   const [isAdmin, setIsAdmin] = useState(false);
   const [lastLink, setLastLink] = useState('');
+  const [sending, setSending] = useState('');
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -73,6 +74,21 @@ export default function Invites() {
     }
   }
 
+  async function send(invite: Invite) {
+    setActionError('');
+    setOk('');
+    setSending(invite.token);
+    try {
+      await api.sendInvite(invite.token);
+      setOk(`邀請已寄到 ${invite.email}`);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : '寄送邀請失敗');
+    } finally {
+      setSending('');
+      await load();
+    }
+  }
+
   return (
     <>
       <PageHeader
@@ -102,7 +118,7 @@ export default function Invites() {
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               placeholder="name@example.com"
-              hint="選填。已設定 SMTP 時可用於寄送登入驗證碼。"
+              hint="選填。設定寄信服務後可寄送邀請連結。"
             />
             <CheckField
               label="授予管理員權限"
@@ -117,7 +133,7 @@ export default function Invites() {
         </Card>
 
         {lastLink && (
-          <Card title="邀請連結" description="此連結僅顯示一次，離開頁面後無法再次取得，請立即保存。">
+          <Card title="邀請連結" description="請將一次性的註冊連結交給受邀者。">
             <div className="secret-block">{lastLink}</div>
             <div className="form-actions">
               <button
@@ -173,12 +189,17 @@ export default function Invites() {
                         <StatusBadge tone={inv.used ? 'neutral' : 'success'}>
                           {inv.used ? '已使用' : '待使用'}
                         </StatusBadge>
+                        {inv.mail_state === 'sent' && <span className="text-muted text-sm">已寄出</span>}
+                        {inv.mail_state === 'failed' && <span className="text-muted text-sm">寄送失敗</span>}
                       </td>
                       <td className="table__actions">
                         {inv.used ? (
                           <span className="text-muted text-sm">—</span>
                         ) : (
                           <span className="btn-group">
+                            {inv.email && <button type="button" className="btn btn--sm" disabled={!!sending} onClick={() => send(inv)}>
+                              <Icon name="mail" size={14} />{sending === inv.token ? '寄送中…' : inv.mail_state === 'unsent' ? '寄出邀請' : '重新寄送'}
+                            </button>}
                             <button type="button" className="btn btn--sm" onClick={() => copyLink(inv.token)}>
                               <Icon name="link" size={14} />複製連結
                             </button>

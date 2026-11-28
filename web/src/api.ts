@@ -136,6 +136,17 @@ export interface User {
   email_2fa_enabled: boolean;
 }
 
+export interface ManagedSession {
+  id: string;
+  target_device: string;
+  target_name: string;
+  controller_name: string | null;
+  source_ip: string;
+  transport: string | null;
+  state: string;
+  created_at: string;
+}
+
 export interface Device {
   guid: string;
   name: string;
@@ -148,6 +159,8 @@ export interface Device {
   device_group_id: number | null;
   device_group_name: string | null;
   device_username: string;
+  managed?: boolean;
+  managed_strategy_applied?: boolean;
 }
 
 export interface UserGroup {
@@ -193,6 +206,20 @@ export interface AuditLog {
   note: string | null;
   user_name: string | null;
   device_name: string | null;
+  controller_name: string | null;
+  source_device: string | null;
+  target_device: string | null;
+  source_ip: string | null;
+  primary_auth: number | null;
+  two_factor: number | null;
+  connection_state: string | null;
+  connection_ref: string | null;
+}
+
+export type AuditFilters = Partial<Record<'device' | 'operator' | 'source_ip' | 'primary_auth' | 'connection_state', string>>;
+
+function auditFilterParams(filters: AuditFilters) {
+  return new URLSearchParams(Object.entries(filters).filter((entry) => entry[1].trim()));
 }
 
 /** 登入回應：成功為 type:"access_token"，2FA 續接為 type:"tfa_required"（無 token）。 */
@@ -206,13 +233,25 @@ export interface AdminLoginResp {
 
 export const api = {
   loginOptions() {
-    return request<{ login: string[]; oauth: boolean; email_code: boolean; saml: boolean }>('/login-options');
+    return request<{ login: string[]; oauth: boolean; email_code: boolean; saml: boolean }>('/admin/login-options');
   },
   adminLogin(username: string, password: string, tfaCode?: string, verificationCode?: string) {
     return request<AdminLoginResp>('/admin/login', {
       method: 'POST',
       body: JSON.stringify({ username, password, tfaCode, verificationCode }),
     });
+  },
+  myTfa() {
+    return request<{ enabled: boolean; sso_reauthenticated: boolean }>('/admin/me/tfa');
+  },
+  prepareMyTfa(proof: string) {
+    return request<{ secret: string; otpauth_uri: string }>('/admin/me/tfa/prepare', { method: 'POST', body: JSON.stringify({ proof }) });
+  },
+  confirmMyTfa(code: string) {
+    return request<{ codes: string[] }>('/admin/me/tfa/confirm', { method: 'POST', body: JSON.stringify({ code }) });
+  },
+  disableMyTfa(proof: string) {
+    return request<void>('/admin/me/tfa', { method: 'DELETE', body: JSON.stringify({ proof }) });
   },
 
   listUsers() {
@@ -255,6 +294,15 @@ export const api = {
   listDevices(q?: string) {
     return request<{ devices: Device[] }>(`/devices${q ? `?q=${encodeURIComponent(q)}` : ''}`);
   },
+  issueEnrollment(device_id: string, allow_guest: boolean) {
+    return request<{ token: string; device_id: string; expires_in: number }>('/admin/device-enrollment', { method: 'POST', body: JSON.stringify({ device_id, allow_guest }) });
+  },
+  listManagedSessions() {
+    return request<ManagedSession[]>('/admin/sessions');
+  },
+  disconnectManagedSession(id: string) {
+    return request<{ state: string }>('/admin/sessions/' + encodeURIComponent(id) + '/disconnect', { method: 'POST' });
+  },
   deleteDevice(guid: string) {
     return request<unknown>(`/devices/${guid}`, { method: 'DELETE' });
   },
@@ -265,16 +313,20 @@ export const api = {
     return request<unknown>(`/devices/${guid}/group`, { method: 'POST', body: JSON.stringify({ group_guid }) });
   },
 
-  listAudits(kind: 'conn' | 'file' | 'alarm' | 'console') {
-    return request<{ logs: AuditLog[] }>(`/audits/${kind}`);
+  listAudits(kind: 'conn' | 'file' | 'alarm' | 'console', filters: AuditFilters = {}) {
+    const query = auditFilterParams(filters);
+    return request<{ logs: AuditLog[] }>(`/audits/${kind}?${query}`);
   },
   setAuditNote(id: number, note: string) {
     return request<{ id: number; note: string }>(`/audits/${id}/note`, { method: 'POST', body: JSON.stringify({ note }) });
   },
   /** 下載稽核 CSV（blob）。 */
-  async exportAuditsCsv(kind: 'conn' | 'file' | 'alarm' | 'console', limit = 1000, offset = 0) {
+  async exportAuditsCsv(kind: 'conn' | 'file' | 'alarm' | 'console', limit = 1000, offset = 0, filters: AuditFilters = {}) {
     const token = getToken();
-    const res = await fetch(`/api/audits/export/${kind}?limit=${limit}&offset=${offset}`, {
+    const query = auditFilterParams(filters);
+    query.set('limit', String(limit));
+    query.set('offset', String(offset));
+    const res = await fetch(`/api/audits/export/${kind}?${query}`, {
       headers: token ? { Authorization: `Bearer ${token}` } : {},
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -304,7 +356,19 @@ export const api = {
   },
 
   listAbProfiles() {
-    return request<Array<{ guid: string; name: string; owner_user_id: number | null; is_shared: boolean }>>('/admin/ab/all');
+    return request<Array<{ guid: string; name: string; owner_user_id: number | null; is_shared: boolean; is_named_shared: boolean }>>('/admin/ab/all');
+  },
+  createSharedBook(name: string) {
+    return request<unknown>('/admin/ab', { method: 'POST', body: JSON.stringify({ name }) });
+  },
+  renameSharedBook(guid: string, name: string) {
+    return request<void>(`/admin/ab/${guid}`, { method: 'PATCH', body: JSON.stringify({ name }) });
+  },
+  deleteSharedBook(guid: string) {
+    return request<void>(`/admin/ab/${guid}`, { method: 'DELETE' });
+  },
+  importSharedBookDevices(guid: string, device_ids: string[]) {
+    return request<{ imported: number; skipped: number }>(`/admin/ab/${guid}/peers/import`, { method: 'POST', body: JSON.stringify({ device_ids }) });
   },
 
   // 儀表板
@@ -470,6 +534,9 @@ export const api = {
   createInvite(body: { name: string; email?: string; is_admin?: boolean }) {
     return request<{ token: string; link: string; name: string; expires_at: string }>('/admin/invites', { method: 'POST', body: JSON.stringify(body) });
   },
+  sendInvite(token: string) {
+    return request<{ mail_state: string }>(`/admin/invites/${encodeURIComponent(token)}/send`, { method: 'POST' });
+  },
   revokeInvite(token: string) {
     return request<unknown>(`/admin/invites/${token}`, { method: 'DELETE' });
   },
@@ -509,10 +576,10 @@ export const api = {
   listControlRoles() {
     return request<ControlRole[]>('/admin/control-roles');
   },
-  createControlRole(body: { name: string; perms?: string }) {
+  createControlRole(body: { name: string; perms?: string; enabled?: boolean }) {
     return request<{ guid: string }>('/admin/control-roles', { method: 'POST', body: JSON.stringify(body) });
   },
-  updateControlRole(guid: string, body: { name: string; perms: string }) {
+  updateControlRole(guid: string, body: { name: string; perms: string; enabled?: boolean }) {
     return request<unknown>(`/admin/control-roles/${guid}`, { method: 'PUT', body: JSON.stringify(body) });
   },
   deleteControlRole(guid: string) {
@@ -593,6 +660,23 @@ export const api = {
   },
 
   // 自訂用戶端設定下載
+  listClientBuilds() {
+    return request<{ configured: boolean; builds: ClientBuild[] }>('/admin/client-builds');
+  },
+  createClientBuild(platform: ClientBuildPlatform) {
+    return request<{ id: string }>('/admin/client-builds', { method: 'POST', body: JSON.stringify({ platform }) });
+  },
+  async downloadClientBuild(id: string) {
+    const token = getToken();
+    const res = await fetch(`/api/admin/client-builds/${encodeURIComponent(id)}/download`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!res.ok) {
+      const data = await res.json().catch(() => null);
+      throw new Error(data?.error || `HTTP ${res.status}`);
+    }
+    return res.blob();
+  },
   async downloadClientConfig() {
     const token = getToken();
     const res = await fetch('/api/client-config', {
@@ -763,6 +847,9 @@ export interface SmtpConfig {
   smtp_from: string;
   zeabur_from: string;
   has_zeabur_key: boolean;
+  smtp_oauth_tenant: string;
+  smtp_oauth_client: string;
+  has_smtp_oauth_secret: boolean;
   configured: boolean;
 }
 export interface SmtpConfigSet {
@@ -774,6 +861,9 @@ export interface SmtpConfigSet {
   smtp_from: string;
   zeabur_api_key: string;
   zeabur_from: string;
+  smtp_oauth_tenant?: string;
+  smtp_oauth_client?: string;
+  smtp_oauth_secret?: string;
 }
 
 export interface EmailLog {
@@ -805,6 +895,20 @@ export interface RelayServer {
 export interface RelayConfig {
   servers: RelayServer[];
   hbbs_command: string;
+  health: RelayHealth[];
+}
+export interface RelayHealth { address: string; online: boolean; latency_ms: number | null }
+export type ClientBuildPlatform = 'windows-x64' | 'macos-arm64' | 'macos-x64';
+export interface ClientBuild {
+  id: string;
+  platform: ClientBuildPlatform;
+  status: 'queued' | 'building' | 'ready' | 'failed';
+  app_name: string;
+  created_at: string;
+  finished_at: string | null;
+  sha256: string | null;
+  size_bytes: number | null;
+  failure: string | null;
 }
 export interface RelayGeoipStatus {
   available: boolean;
@@ -859,6 +963,8 @@ export interface LdapConfig {
   ldap_user_filter: string;
   ldap_display_name_attr: string;
   has_password: boolean;
+  ldap_starttls: boolean;
+  ldap_search_scope: string;
 }
 export interface LdapConfigSet {
   ldap_enabled: boolean;
@@ -868,6 +974,8 @@ export interface LdapConfigSet {
   ldap_user_base: string;
   ldap_user_filter: string;
   ldap_display_name_attr: string;
+  ldap_starttls: boolean;
+  ldap_search_scope: string;
 }
 
 export interface Invite {
@@ -877,6 +985,7 @@ export interface Invite {
   is_admin: boolean;
   expires_at: string;
   used: boolean;
+  mail_state: string;
 }
 
 export interface AbTag {
@@ -892,6 +1001,7 @@ export interface Strategy {
 }
 
 export interface ControlRole {
+  enabled: boolean;
   guid: string;
   name: string;
   perms: string;

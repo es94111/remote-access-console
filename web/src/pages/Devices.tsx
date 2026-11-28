@@ -206,6 +206,9 @@ export default function Devices() {
                       <StatusBadge tone={d.status === 0 ? 'danger' : 'success'}>
                         {d.status === 0 ? '已停用' : '啟用中'}
                       </StatusBadge>
+                      {d.managed && <div className="text-muted text-sm">
+                        {d.managed_strategy_applied ? '策略已確認' : '等待受控端確認策略'}
+                      </div>}
                     </td>
                     <td className="table__actions">
                       <span className="btn-group">

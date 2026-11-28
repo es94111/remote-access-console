@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
-import { api, AuditLog } from '../api';
+import { api, type AuditFilters, type AuditLog } from '../api';
 import { auditText } from '../auditText';
 import Icon from '../components/Icon';
 import { Alert, AsyncSection, EmptyState } from '../components/Feedback';
 import { Card, PageHeader } from '../components/Page';
+import { Field, SelectField } from '../components/Form';
 import { formatDateTime, useTimezone } from '../timezone';
 
 type Kind = 'conn' | 'file' | 'alarm' | 'console';
@@ -14,6 +15,8 @@ const KINDS: Array<{ key: Kind; label: string; empty: string }> = [
   { key: 'alarm', label: '警示', empty: '目前沒有觸發任何警示，這是正常狀態。' },
   { key: 'console', label: '主控台操作', empty: '尚無主控台操作紀錄。' },
 ];
+const PRIMARY_AUTH = ['', '受控端確認', '一次性密碼', '永久密碼', '交換控制端'];
+const SESSION_STATUS: Record<string, string> = { pending: '等待驗證', authorized: '已驗證', ended: '已結束', disconnected: '已中斷' };
 
 export default function Audits() {
   const [kind, setKind] = useState<Kind>('conn');
@@ -25,20 +28,22 @@ export default function Audits() {
   const [editingId, setEditingId] = useState<number | null>(null);
   const [note, setNote] = useState('');
   const [savingNote, setSavingNote] = useState(false);
+  const [draft, setDraft] = useState<AuditFilters>({});
+  const [filters, setFilters] = useState<AuditFilters>({});
   const timezone = useTimezone();
 
   const load = useCallback(async (k: Kind) => {
     setLoading(true);
     setError('');
     try {
-      const resp = await api.listAudits(k);
+      const resp = await api.listAudits(k, k === 'conn' ? filters : {});
       setLogs(resp.logs);
     } catch (err) {
       setError(err instanceof Error ? err.message : '無法取得審計日誌');
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [filters]);
 
   useEffect(() => { load(kind); }, [kind, load]);
 
@@ -46,7 +51,7 @@ export default function Audits() {
     setActionError('');
     setExporting(true);
     try {
-      const blob = await api.exportAuditsCsv(kind);
+      const blob = await api.exportAuditsCsv(kind, 1000, 0, kind === 'conn' ? filters : {});
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement('a');
       anchor.href = url;
@@ -108,6 +113,27 @@ export default function Audits() {
         ))}
       </div>
 
+      {kind === 'conn' && <Card>
+        <form className="stack" onSubmit={(event) => { event.preventDefault(); setFilters({ ...draft }); }}>
+          <div className="row">
+            <Field label="設備 ID" value={draft.device ?? ''} onChange={(event) => setDraft({ ...draft, device: event.target.value })} />
+            <Field label="操作者" value={draft.operator ?? ''} onChange={(event) => setDraft({ ...draft, operator: event.target.value })} />
+            <Field label="來源 IP" value={draft.source_ip ?? ''} onChange={(event) => setDraft({ ...draft, source_ip: event.target.value })} />
+            <SelectField label="驗證方式" value={draft.primary_auth ?? ''} onChange={(event) => setDraft({ ...draft, primary_auth: event.target.value })}>
+              {PRIMARY_AUTH.map((label, index) => <option key={label} value={index || ''}>{label || '全部'}</option>)}
+            </SelectField>
+            <SelectField label="連線狀態" value={draft.connection_state ?? ''} onChange={(event) => setDraft({ ...draft, connection_state: event.target.value })}>
+              <option value="">全部</option>
+              {Object.entries(SESSION_STATUS).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+            </SelectField>
+          </div>
+          <div className="btn-group">
+            <button type="submit" className="btn">套用篩選</button>
+            <button type="button" className="btn" onClick={() => { setDraft({}); setFilters({}); }}>清除篩選</button>
+          </div>
+        </form>
+      </Card>}
+
       <Card flush>
         <AsyncSection
           loading={loading}
@@ -122,6 +148,7 @@ export default function Audits() {
               <thead>
                 <tr>
                   <th scope="col">時間</th><th scope="col">使用者</th><th scope="col">設備</th><th scope="col">動作</th><th scope="col">內容</th>
+                  {kind === 'conn' && <th scope="col">連線資訊</th>}
                   {kind === 'conn' && <th scope="col">備註</th>}
                 </tr>
               </thead>
@@ -131,10 +158,13 @@ export default function Audits() {
                   return (
                   <tr key={log.id}>
                     <td className="table__time">{formatDateTime(log.created_at, timezone)}</td>
-                    <td>{log.user_name ?? '—'}</td>
-                    <td>{log.device_name ?? '—'}</td>
+                    <td>{(kind === 'conn' ? log.controller_name : log.user_name) ?? '—'}</td>
+                    <td>{log.device_name ?? log.target_device ?? '—'}</td>
                     <td>{text.action}</td>
                     <td className="table__truncate text-muted" title={text.detail}>{text.detail}</td>
+                    {kind === 'conn' && <td>
+                      {[log.source_device, log.source_ip, PRIMARY_AUTH[log.primary_auth ?? 0], log.two_factor === 1 ? 'TOTP' : log.two_factor === 2 ? '信任設備' : '', SESSION_STATUS[log.connection_state ?? '']].filter(Boolean).join(' · ') || '—'}
+                    </td>}
                     {kind === 'conn' && (
                       <td>
                         {editingId === log.id ? (

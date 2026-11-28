@@ -1,0 +1,34 @@
+# Use with docker-compose.yml and docker-compose.build.yml.
+services:
+  hbbs:
+    image: rustdesk-managed-core:local
+    pull_policy: build
+    build:
+      context: ./upstream
+    environment:
+      RUSTDESK_MANAGED_MODE: "1"
+      RUSTDESK_CORE_API: http://api:21114
+      RUSTDESK_CORE_TOKEN: ${RUSTDESK_CORE_TOKEN:?請設定受管連線核心的私密權杖}
+  hbbr:
+    image: rustdesk-managed-core:local
+    pull_policy: never
+    command: ["hbbr", "-k", "${HBBS_PUBLIC_KEY:?請使用既有 hbbs 的公開金鑰}"]
+    volumes: !reset []
+    environment:
+      RUSTDESK_MANAGED_MODE: "1"
+      RUSTDESK_CORE_API: http://api:21114
+      RUSTDESK_CORE_TOKEN: ${RUSTDESK_CORE_TOKEN:?請設定受管連線核心的私密權杖}
+      RUSTDESK_RELAY_PUBLIC_HOST: ${RUSTDESK_RELAY_PUBLIC_HOST:?請設定用戶端可連線的中繼位址}
+    depends_on:
+      hbbs:
+        condition: service_started
+  api:
+    ports: !override
+      - "127.0.0.1:${RUSTDESK_INTERNAL_API_PORT:-21114}:21114"
+    environment:
+      RUSTDESK_CORE_TOKEN: ${RUSTDESK_CORE_TOKEN:?請設定受管連線核心的私密權杖}
+      RUSTDESK_GEOIP_CITY_DB: ${RUSTDESK_GEOIP_CITY_DB:-}
+      RUSTDESK_BUILD_TOKEN: ${RUSTDESK_BUILD_TOKEN:-}
+      RUSTDESK_ARTIFACT_DIR: /data/managed-builds
+    volumes:
+      - ./data/managed-builds:/data/managed-builds
