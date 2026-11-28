@@ -154,9 +154,10 @@ def only_apple_artifact(directory, pattern):
     return matches[0]
 
 
-def export_testflight(flutter, staging, config, env):
+def export_testflight(flutter, staging, config, env, *, allow_provisioning_updates=False):
+    provisioning = ("-allowProvisioningUpdates",) if allow_provisioning_updates else ()
     archive = staging / "testflight.xcarchive"
-    tool("xcodebuild", "-workspace", "ios/Runner.xcworkspace", "-scheme", "Runner",
+    tool("xcodebuild", *provisioning, "-workspace", "ios/Runner.xcworkspace", "-scheme", "Runner",
          "-configuration", "Release", "-destination", "generic/platform=iOS",
          "-archivePath", archive, "CODE_SIGN_STYLE=Automatic", "archive", cwd=flutter, env=env)
     options = staging / "ExportOptions.plist"
@@ -169,7 +170,7 @@ def export_testflight(flutter, staging, config, env):
         "manageAppVersionAndBuildNumber": False,
     }))
     exported = staging / "export"
-    tool("xcodebuild", "-exportArchive", "-archivePath", archive, "-exportPath", exported,
+    tool("xcodebuild", "-exportArchive", *provisioning, "-archivePath", archive, "-exportPath", exported,
          "-exportOptionsPlist", options, cwd=flutter, env=env)
     ipa = only_apple_artifact(exported, "*.ipa")
     payload = staging / "verified"
@@ -184,7 +185,7 @@ def export_testflight(flutter, staging, config, env):
     return ipa
 
 
-def build_ios(config, mode, output):
+def build_ios(config, mode, output, *, allow_provisioning_updates=False):
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         raise RuntimeError("Use a native Apple Silicon Mac with Xcode")
     env = os.environ.copy()
@@ -235,7 +236,8 @@ def build_ios(config, mode, output):
             artifact = delivery / "RustDesk-iPhone-unsigned.xcarchive"
             tool("ditto", archive, artifact, cwd=staging, env=env)
         else:
-            ipa = export_testflight(flutter, staging, config, env)
+            ipa = export_testflight(flutter, staging, config, env,
+                                    allow_provisioning_updates=allow_provisioning_updates)
             artifact = delivery / "RustDesk-iPhone-TestFlight.ipa"
             receipt["ipa_sha256"] = file_hash(ipa)
             tool("ditto", ipa, artifact, cwd=staging, env=env)
@@ -251,10 +253,15 @@ def main():
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True, help="New directory for the build result.")
     parser.add_argument("--mode", choices=("unsigned", "testflight"), default="unsigned")
+    parser.add_argument("--allow-provisioning-updates", action="store_true",
+                        help="Allow Xcode to create or update Apple signing assets in TestFlight mode.")
     args = parser.parse_args()
+    if args.allow_provisioning_updates and args.mode != "testflight":
+        parser.error("--allow-provisioning-updates requires --mode testflight")
     try:
         config = load_config(args.config.resolve(strict=True), args.mode)
-        artifact = build_ios(config, args.mode, args.output.resolve())
+        artifact = build_ios(config, args.mode, args.output.resolve(),
+                             allow_provisioning_updates=args.allow_provisioning_updates)
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"iPhone build failed: {error}\n")
     print(artifact)

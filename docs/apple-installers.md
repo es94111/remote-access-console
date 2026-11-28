@@ -16,7 +16,14 @@ cargo install --locked flutter_rust_bridge_codegen --version 1.80.1 --features u
 
 1. 依[受管模式部署指南](managed-deployment.md#原生簽署工作站)設定測試站、私有工作站 HTTPS 入口和建置 token。從同一測試站取得 iPhone 用的三項公開連線設定。
 2. 在工作站安裝 **Developer ID Application** 憑證及私鑰，並在鑰匙圈配置 `notarytool` 憑證設定檔。以 `RUSTDESK_MACOS_SIGN_IDENTITY` 指定完整簽署身分，將設定檔名稱填入 `RUSTDESK_MACOS_NOTARY_PROFILE`。[Apple Developer ID](https://developer.apple.com/developer-id/)
-3. 在測試站管理後台的「原生安裝檔」排定 Apple Silicon 建置。工作站執行 `python3 upstream/build_worker.py --once`，會用 vcpkg 安裝以 macOS 27.2 為目標的 Apple Silicon 相依套件。從同一頁下載 ZIP，可取得 DMG、`SHA256SUMS`、建置紀錄與對應原始碼。
+   用個人 Apple 開發者會員設定公證時，在 Apple 帳號產生 App 專用密碼，再於終端機提示中輸入。確認下列查詢成功後，將 `RUSTDESK_MACOS_NOTARY_PROFILE` 設為 `rustdesk-notary`。[Apple 公證設定指南](https://developer.apple.com/documentation/technotes/tn3147-migrating-to-the-latest-notarization-tool)
+
+   ```sh
+   xcrun notarytool store-credentials rustdesk-notary --apple-id '你的 Apple 帳號' --team-id '你的 Team ID'
+   xcrun notarytool history --keychain-profile rustdesk-notary
+   ```
+
+3. 在測試站管理後台的「原生安裝檔」排定 Apple Silicon 建置。確認可送公證後，工作站執行 `python3 upstream/build_worker.py --once`，會用 vcpkg 安裝以 macOS 27.2 為目標的 Apple Silicon 相依套件並將 DMG 送公證。從同一頁下載 ZIP，可取得 DMG、`SHA256SUMS`、建置紀錄與對應原始碼。
 
 ## iPhone 控制端
 
@@ -30,14 +37,16 @@ iPhone 沿用上游 iOS 15.0 的最低版本與 CocoaPods 連結設定。
      --mode unsigned --output "$HOME/rustdesk-apple/iphone-unsigned"
    ```
 
-3. 在 Xcode 配置 Apple 開發團隊的簽署身分和 provisioning profile，並在 App Store Connect 確認 App 的 Bundle ID。將 Apple Team ID 填入設定檔，再執行簽署與匯出。輸出資料夾內含供內部 TestFlight 使用的 `RustDesk-iPhone-TestFlight.ipa`、`SHA256SUMS` 與建置紀錄。[Flutter iOS 建置與簽署](https://docs.flutter.dev/deployment/ios) · [Apple Xcode 發布流程](https://developer.apple.com/documentation/xcode/distributing-your-app-for-beta-testing-and-releases)
+3. 在 **Xcode → Settings → Accounts** 加入付費開發者帳號，於 **Manage Certificates** 檢查 **Apple Development** 和 **Apple Distribution**。在 Apple Developer 註冊明確的 iOS App ID，並在 App Store Connect 建立使用同一個 Bundle ID 的 App 紀錄。將 Apple Team ID 和 Bundle ID 填入設定檔，再執行簽署與匯出。輸出資料夾內含供內部 TestFlight 使用的 `RustDesk-iPhone-TestFlight.ipa`、`SHA256SUMS` 與建置紀錄。[Apple Xcode 憑證管理](https://developer.apple.com/documentation/xcode/sharing-your-teams-signing-certificates) · [Apple Xcode 發布流程](https://developer.apple.com/documentation/xcode/distributing-your-app-for-beta-testing-and-releases)
 
    ```sh
    python3 upstream/build_ios.py --config "$HOME/rustdesk-apple/ios-build.json" \
      --mode testflight --output "$HOME/rustdesk-apple/iphone-testflight"
    ```
 
-4. 取得上傳授權後，使用 Transporter 或 Xcode 上傳，於 App Store Connect 完成加密申報。處理完成後，把該版本加入 TestFlight 內部測試群組，邀請一位已加入 App Store Connect 的團隊成員從實體 iPhone 安裝。[Apple 加密申報](https://developer.apple.com/documentation/security/complying-with-encryption-export-regulations) · [Apple 內部 TestFlight 測試](https://developer.apple.com/help/app-store-connect/test-a-beta-version/add-internal-testers/)
+   首次簽署時，若需授權 Xcode 聯絡 Apple Developer 建立或更新簽署資產，在上方指令加上 `--allow-provisioning-updates`。此選項需要主動啟用，IPA 匯出到本機。
+
+4. 取得上傳授權後，使用 Transporter 上傳，於 App Store Connect 完成加密申報。處理完成後，把版本手動加入只含自己帳號的 TestFlight 內部測試群組，用自己的 iPhone 安裝。App Store 頁面維持草稿。每個 TestFlight 版本可用 90 天，到期前遞增建置編號再上傳。[Apple 加密申報](https://developer.apple.com/help/app-store-connect/test-a-beta-version/provide-export-compliance-information-for-beta-builds/) · [Apple 內部 TestFlight 測試](https://developer.apple.com/help/app-store-connect/test-a-beta-version/add-internal-testers/)
 
 ## 首版實機驗收
 
