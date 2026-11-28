@@ -898,10 +898,10 @@ export interface RelayConfig {
   health: RelayHealth[];
 }
 export interface RelayHealth { address: string; online: boolean; latency_ms: number | null }
-export type ClientBuildPlatform = 'windows-x64' | 'macos-arm64' | 'macos-x64';
+export type ClientBuildPlatform = 'windows-x64' | 'macos-arm64';
 export interface ClientBuild {
   id: string;
-  platform: ClientBuildPlatform;
+  platform: ClientBuildPlatform | 'macos-x64';
   status: 'queued' | 'building' | 'ready' | 'failed';
   app_name: string;
   created_at: string;

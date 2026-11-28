@@ -1,0 +1,10 @@
+{
+  "app_name": "Example Remote",
+  "bundle_id": "com.example.remote.iphone",
+  "team_id": "",
+  "build_number": 1,
+  "icon_png": "brand-icon.png",
+  "id_server": "id.staging.example.invalid:21116",
+  "api_server": "https://desk.staging.example.invalid",
+  "public_key": "0l2fZB+klRItG4fnnXtguXcjfk5d1pf6wkTyHGqz9hk="
+}

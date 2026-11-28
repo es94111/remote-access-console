@@ -6,10 +6,9 @@ import Icon from '../components/Icon';
 import { Card, PageHeader, StatusBadge } from '../components/Page';
 import { formatDateTime, useTimezone } from '../timezone';
 
-const PLATFORM_NAMES = {
+const PLATFORM_NAMES: Record<ClientBuildPlatform, string> = {
   'windows-x64': 'Windows x64 MSI',
   'macos-arm64': 'macOS Apple Silicon DMG',
-  'macos-x64': 'macOS Intel DMG',
 };
 
 const STATUS = {
@@ -18,6 +17,12 @@ const STATUS = {
   ready: { label: '可下載', tone: 'success' },
   failed: { label: '失敗', tone: 'danger' },
 } as const;
+
+const FAILURES: Record<string, string> = {
+  expired: '工作逾時',
+  minimum_macos_changed: '請重新建置 macOS 27.2 安裝檔',
+  platform_retired: '平台已停用',
+};
 
 export default function ClientBuilds() {
   const [platform, setPlatform] = useState<ClientBuildPlatform>('windows-x64');
@@ -93,6 +98,7 @@ export default function ClientBuilds() {
           <SelectField label="作業系統與架構" value={platform} onChange={(event) => setPlatform(event.target.value as ClientBuildPlatform)}>
             {Object.entries(PLATFORM_NAMES).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
           </SelectField>
+          {platform === 'macos-arm64' && <p className="text-muted">需要 macOS 27.2 或更新版本。</p>}
           <div className="form-actions"><SubmitButton loading={busy === 'create'}>排定建置</SubmitButton></div>
         </form>
       </Card>}
@@ -105,10 +111,10 @@ export default function ClientBuilds() {
               <caption className="sr-only">原生安裝檔建置紀錄</caption>
               <thead><tr><th scope="col">品牌</th><th scope="col">平台</th><th scope="col">申請時間</th><th scope="col">狀態</th><th scope="col" className="table__actions">操作</th></tr></thead>
               <tbody>{builds.map((build) => <tr key={build.id}>
-                <td>{build.app_name}</td><td>{PLATFORM_NAMES[build.platform]}</td>
+                <td>{build.app_name}</td><td>{build.platform === 'macos-x64' ? 'macOS Intel DMG（歷史）' : PLATFORM_NAMES[build.platform]}</td>
                 <td>{formatDateTime(build.created_at, timezone)}</td>
                 <td><StatusBadge tone={STATUS[build.status].tone}>{STATUS[build.status].label}</StatusBadge>
-                  {build.status === 'failed' && <span> {build.failure === 'expired' ? '工作逾時' : '請查看工作站紀錄'}</span>}
+                  {build.status === 'failed' && <span> {FAILURES[build.failure ?? ''] ?? '請查看工作站紀錄'}</span>}
                 </td>
                 <td className="table__actions">{build.status === 'ready' && <button type="button" className="btn btn--sm" disabled={!!busy} onClick={() => void download(build)}>
                   <Icon name="download" size={14} />{busy === build.id ? '下載中…' : '下載 ZIP'}

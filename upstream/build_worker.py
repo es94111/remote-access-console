@@ -27,8 +27,9 @@ TARGETS = {
     ("Windows", "amd64"): "windows-x64",
     ("Windows", "x86_64"): "windows-x64",
     ("Darwin", "arm64"): "macos-arm64",
-    ("Darwin", "x86_64"): "macos-x64",
 }
+MACOS_MINIMUM_VERSION = "27.2"
+APPLE_FLUTTER_VERSION = "3.44.9"
 
 WINDOWS_ASSETS = {
     "usbmmidd_v2.zip": (
@@ -73,6 +74,43 @@ def tool(*args, cwd, env, capture=False):
                           text=True, stdout=subprocess.PIPE if capture else None).stdout
 
 
+def require_flutter(source, env, expected):
+    flutter = json.loads(tool("flutter", "--version", "--machine", cwd=source, env=env, capture=True))
+    if flutter["frameworkVersion"] != expected:
+        raise RuntimeError(f"Flutter {expected} is required, found {flutter['frameworkVersion']}")
+
+
+def generate_bridge(source, env, header):
+    tool("flutter", "pub", "get", cwd=source / "flutter", env=env)
+    tool("flutter_rust_bridge_codegen", "--rust-input", "src/flutter_ffi.rs",
+         "--dart-output", "flutter/lib/generated_bridge.dart", "--c-output", header,
+         cwd=source, env=dict(env, RUST_LOG="info"))
+    tool("dart", "run", "build_runner", "build", "--delete-conflicting-outputs", cwd=source / "flutter", env=env)
+
+
+def install_apple_dependencies(source, env, triplet, minimum_version):
+    vcpkg = Path(env.get("VCPKG_ROOT", "")).expanduser().resolve()
+    if not env.get("VCPKG_ROOT") or not (vcpkg / "vcpkg").is_file():
+        raise RuntimeError("VCPKG_ROOT must point to a bootstrapped vcpkg checkout")
+    installed = Path(env.get("VCPKG_INSTALLED_ROOT", vcpkg / f"installed-{triplet}")).expanduser().resolve()
+    env.update(VCPKG_ROOT=str(vcpkg), VCPKG_INSTALLED_ROOT=str(installed))
+
+    overlay = source / "res/vcpkg-triplets"
+    native_triplet = vcpkg / ("triplets/community" if triplet == "arm64-ios" else "triplets") / f"{triplet}.cmake"
+    (overlay / native_triplet.name).write_text(
+        native_triplet.read_text(encoding="utf-8") + f'\nset(VCPKG_OSX_DEPLOYMENT_TARGET "{minimum_version}")\n',
+        encoding="utf-8",
+    )
+    tool(vcpkg / "vcpkg", "install", "--triplet", triplet, f"--x-install-root={installed}",
+         "--x-wait-for-lock", f"--overlay-triplets={overlay}", cwd=source, env=env)
+
+    # The pinned hwcodec crate always looks for libraries under VCPKG_ROOT/installed.
+    native = source / ".native-dependencies"
+    native.mkdir()
+    (native / "installed").symlink_to(installed, target_is_directory=True)
+    env["VCPKG_ROOT"] = str(native)
+
+
 def prepare_client(source, config, target, env):
     logo = config["logo_png"]
     if logo:
@@ -94,26 +132,44 @@ def prepare_client(source, config, target, env):
                 shutil.copyfile(source / "flutter/windows/runner/resources/app_icon.ico", source / "res/icon.ico")
             else:
                 square.save(source / "flutter/macos/Runner/AppIcon.icns")
-    flutter = json.loads(tool("flutter", "--version", "--machine", cwd=source, env=env, capture=True))
-    expected = "3.44.9" if target == "macos-arm64" else "3.24.5"
-    if flutter["frameworkVersion"] != expected:
-        raise RuntimeError(f"{target} requires Flutter {expected}")
+    expected = APPLE_FLUTTER_VERSION if target == "macos-arm64" else "3.24.5"
+    require_flutter(source, env, expected)
     if target == "macos-arm64":
         tool("bash", ".github/patches/apply_flutter_3.44_source_patches.sh", cwd=source, env=env)
-        targets = [
-            ("build.py", r"MACOSX_DEPLOYMENT_TARGET=[0-9.]+", "MACOSX_DEPLOYMENT_TARGET=12.3"),
-            ("Cargo.toml", r'osx_minimum_system_version = "[0-9.]+"', 'osx_minimum_system_version = "12.3"'),
-            ("flutter/macos/Podfile", r"platform :osx, '[0-9.]+'", "platform :osx, '12.3'"),
-            ("flutter/macos/Runner.xcodeproj/project.pbxproj", r"MACOSX_DEPLOYMENT_TARGET = [0-9.]+;", "MACOSX_DEPLOYMENT_TARGET = 12.3;"),
-        ]
-        for relative, pattern, replacement in targets:
-            path = source / relative
-            path.write_text(re.sub(pattern, replacement, path.read_text(encoding="utf-8")), encoding="utf-8")
-    tool("flutter", "pub", "get", cwd=source / "flutter", env=env)
-    tool("flutter_rust_bridge_codegen", "--rust-input", "src/flutter_ffi.rs",
-         "--dart-output", "flutter/lib/generated_bridge.dart",
-         "--c-output", "flutter/macos/Runner/bridge_generated.h", cwd=source, env=env)
-    tool("dart", "run", "build_runner", "build", "--delete-conflicting-outputs", cwd=source / "flutter", env=env)
+        set_macos_minimum(source)
+        install_apple_dependencies(source, env, "arm64-osx", MACOS_MINIMUM_VERSION)
+    generate_bridge(source, env, "flutter/macos/Runner/bridge_generated.h")
+
+
+def set_macos_minimum(source):
+    version = MACOS_MINIMUM_VERSION
+    targets = {
+        "build.py": [(r"MACOSX_DEPLOYMENT_TARGET=[0-9.]+", f"MACOSX_DEPLOYMENT_TARGET={version}")],
+        "Cargo.toml": [(r'osx_minimum_system_version = "[0-9.]+"', f'osx_minimum_system_version = "{version}"')],
+        "flutter/macos/Podfile": [
+            (r"platform :osx, '[0-9.]+'", f"platform :osx, '{version}'"),
+            (
+                r"(?m)^    flutter_additional_macos_build_settings\(target\)$"
+                r"(?:\n    target.build_configurations.each do \|config\|\n"
+                r"      config.build_settings\['MACOSX_DEPLOYMENT_TARGET'\] = '[0-9.]+'\n    end)?",
+                "    flutter_additional_macos_build_settings(target)\n"
+                "    target.build_configurations.each do |config|\n"
+                f"      config.build_settings['MACOSX_DEPLOYMENT_TARGET'] = '{version}'\n"
+                "    end",
+            ),
+        ],
+        "flutter/macos/Runner.xcodeproj/project.pbxproj": [
+            (r"MACOSX_DEPLOYMENT_TARGET = [0-9.]+;", f"MACOSX_DEPLOYMENT_TARGET = {version};"),
+        ],
+    }
+    for relative, substitutions in targets.items():
+        path = source / relative
+        contents = path.read_text(encoding="utf-8")
+        for pattern, replacement in substitutions:
+            contents, changed = re.subn(pattern, replacement, contents)
+            if not changed:
+                raise RuntimeError(f"No macOS deployment target found in {relative}")
+        path.write_text(contents, encoding="utf-8")
 
 
 def build_windows(source, app_name, env):
@@ -177,33 +233,61 @@ def stage_windows_assets(release, directory):
         (release / "printer_driver_adapter.dll").write_bytes(archive.read("printer_driver_adapter.dll"))
 
 
-def build_macos(source, app_name, target, env):
-    identity = os.environ["RUSTDESK_MACOS_SIGN_IDENTITY"]
-    notary_profile = os.environ["RUSTDESK_MACOS_NOTARY_PROFILE"]
-    if not identity.startswith("Developer ID Application:") or not notary_profile:
-        raise ValueError("macOS requires a Developer ID Application certificate and notarization profile")
-    tool(sys.executable, "build.py", "--flutter", "--hwcodec", "--unix-file-copy-paste", cwd=source, env=env)
-    app = source / "flutter/build/macos/Build/Products/Release/RustDesk.app"
+def build_macos_app(source, env):
+    sdk = tool("xcrun", "--sdk", "macosx", "--show-sdk-version", cwd=source, env=env, capture=True).strip()
+    if tuple(map(int, sdk.split("."))) < tuple(map(int, MACOS_MINIMUM_VERSION.split("."))):
+        raise RuntimeError(f"macOS SDK {MACOS_MINIMUM_VERSION} or newer is required")
+    build_env = dict(env, MACOSX_DEPLOYMENT_TARGET=MACOS_MINIMUM_VERSION, CARGO_TARGET_DIR=str(source / "target"))
+    tool(sys.executable, "build.py", "--flutter", "--hwcodec", "--unix-file-copy-paste", cwd=source, env=build_env)
+    return source / "flutter/build/macos/Build/Products/Release/RustDesk.app"
+
+
+def verify_macos_app(app, env):
     plist = app / "Contents/Info.plist"
     metadata = plistlib.loads(plist.read_bytes())
     executable = app / "Contents/MacOS" / metadata["CFBundleExecutable"]
-    architecture = "arm64" if target == "macos-arm64" else "x86_64"
-    tool("lipo", "-verify_arch", architecture, executable, cwd=source, env=env)
+    minimum = MACOS_MINIMUM_VERSION
+    if metadata.get("LSMinimumSystemVersion") != minimum:
+        raise RuntimeError(f"The Mac app must declare macOS {minimum} in Info.plist")
+    engine = app / "Contents/Frameworks/liblibrustdesk.dylib"
+    for binary in (executable, executable.with_name("service"), engine):
+        arches = tool("lipo", "-archs", binary, cwd=app.parent, env=env, capture=True).split()
+        if arches != ["arm64"]:
+            raise RuntimeError(f"{binary.name} must contain only the arm64 architecture")
+        build = tool("xcrun", "vtool", "-show-build", binary, cwd=app.parent, env=env, capture=True)
+        versions = re.findall(r"(?m)^\s*minos\s+(\S+)\s*$", build)
+        if (not re.search(r"(?m)^\s*platform\s+MACOS\s*$", build)
+                or len(versions) != 1 or versions[0] not in (minimum, f"{minimum}.0")):
+            raise RuntimeError(f"{binary.name} must declare macOS {minimum} in its Mach-O build version")
+    return metadata
+
+
+def build_macos(source, app_name, env):
+    identity = env.get("RUSTDESK_MACOS_SIGN_IDENTITY", "")
+    notary_profile = env.get("RUSTDESK_MACOS_NOTARY_PROFILE", "")
+    if not identity.startswith("Developer ID Application:") or not notary_profile:
+        raise ValueError("macOS requires a Developer ID Application certificate and notarization profile")
+    app = build_macos_app(source, env)
+    metadata = verify_macos_app(app, env)
     metadata["CFBundleDisplayName"] = app_name
-    plist.write_bytes(plistlib.dumps(metadata, fmt=plistlib.FMT_XML, sort_keys=False))
+    (app / "Contents/Info.plist").write_bytes(plistlib.dumps(metadata, fmt=plistlib.FMT_XML, sort_keys=False))
     tool("bash", ".github/scripts/sign-macos-app.sh", app, identity, "flutter/macos/Runner/Release.entitlements", cwd=source, env=env)
     tool("codesign", "--verify", "--deep", "--strict", app, cwd=source, env=env)
     output = source.parent / "RustDesk.dmg"
-    tool("create-dmg", "--volname", app_name, "--icon", "RustDesk.app", "200", "190",
-         "--hide-extension", "RustDesk.app", "--app-drop-link", "600", "185", output, app, cwd=source, env=env)
+    contents = source.parent / "dmg-contents"
+    contents.mkdir()
+    tool("ditto", app, contents / app.name, cwd=source, env=env)
+    tool("create-dmg", "--skip-jenkins", "--volname", app_name, "--app-drop-link", "600", "185",
+         output, contents, cwd=source, env=env)
     tool("codesign", "--force", "--timestamp", "--sign", identity, output, cwd=source, env=env)
     result = json.loads(tool("xcrun", "notarytool", "submit", output, "--wait", "--output-format", "json",
                              "--keychain-profile", notary_profile, cwd=source, env=env, capture=True))
     if result.get("status") != "Accepted":
-        raise RuntimeError("Apple notarization rejected the disk image")
+        raise RuntimeError(f"Apple notarization status: {result.get('status')}, submission: {result.get('id')}")
     tool("xcrun", "stapler", "staple", output, cwd=source, env=env)
     tool("xcrun", "stapler", "validate", output, cwd=source, env=env)
     tool("codesign", "--verify", "--strict", output, cwd=source, env=env)
+    tool("spctl", "--assess", "--type", "open", "--context", "context:primary-signature", output, cwd=source, env=env)
     return output
 
 
@@ -227,9 +311,13 @@ def package(source, installer, target, job, output):
         receipt["windows_assets"] = {
             name: {"url": url, "sha256": checksum} for name, (url, checksum) in WINDOWS_ASSETS.items()
         }
+    if target == "macos-arm64":
+        receipt["minimum_macos"] = MACOS_MINIMUM_VERSION
     paths = git(source, "ls-files", "--recurse-submodules", "-z").decode("utf-8").split("\0")
     paths.extend(["src/managed.rs", "src/bridge_generated.rs", "src/bridge_generated.io.rs",
                   "flutter/pubspec.lock", "flutter/macos/Runner/bridge_generated.h"])
+    if target == "macos-arm64":
+        paths.append("res/vcpkg-triplets/arm64-osx.cmake")
     paths.extend(str(path.relative_to(source)) for path in (source / "flutter/lib").rglob("*.freezed.dart"))
     paths.extend(str(path.relative_to(source)) for path in (source / "flutter/lib").glob("generated_bridge*.dart"))
     with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
@@ -251,6 +339,8 @@ def package(source, installer, target, job, output):
 
 def build(job, target, directory):
     config = job["config"]
+    if target == "macos-arm64" and config.get("minimum_macos") != MACOS_MINIMUM_VERSION:
+        raise RuntimeError(f"Mac jobs must request minimum macOS {MACOS_MINIMUM_VERSION}")
     env = os.environ.copy()
     for key in ("RUSTDESK_BUILD_TOKEN", "RUSTDESK_WORKER_URL"):
         env.pop(key, None)
@@ -266,7 +356,7 @@ def build(job, target, directory):
     if target == "windows-x64":
         installer = build_windows(source, config["app_name"], env)
     else:
-        installer = build_macos(source, config["app_name"], target, env)
+        installer = build_macos(source, config["app_name"], env)
     output = directory / "managed.zip"
     package(source, installer, target, job, output)
     return output
@@ -311,15 +401,18 @@ def main():
     args = parser.parse_args()
     target = TARGETS.get((platform.system(), platform.machine().lower()))
     if target is None:
-        parser.error("run natively on Windows x64, macOS Intel or macOS Apple Silicon")
+        parser.error("run natively on Windows x64 or macOS Apple Silicon")
     origin = os.environ.get("RUSTDESK_WORKER_URL", "").rstrip("/")
     url = urllib.parse.urlsplit(origin)
     token = os.environ.get("RUSTDESK_BUILD_TOKEN", "")
     if url.scheme != "https" or not url.hostname or url.username or url.path or url.query or url.fragment or len(token) < 32:
         parser.error("configure a private HTTPS RUSTDESK_WORKER_URL and RUSTDESK_BUILD_TOKEN")
+    claim = {"platform": target}
+    if target == "macos-arm64":
+        claim["minimum_macos"] = MACOS_MINIMUM_VERSION
     while True:
         try:
-            job = request(origin, token, "claim", data={"platform": target})
+            job = request(origin, token, "claim", data=claim)
         except OSError as error:
             print(f"Unable to claim build: {error}", file=sys.stderr, flush=True)
             if args.once:

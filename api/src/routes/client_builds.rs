@@ -23,6 +23,9 @@ use crate::error::ApiError;
 
 const PERMISSION: &str = "client-builds:manage";
 const MAX_ARTIFACT_SIZE: u64 = 600 * 1024 * 1024;
+const MINIMUM_MACOS: &str = "27.2";
+// Older API processes only claim jobs from the unversioned macOS queue.
+const MACOS_QUEUE: &str = "macos-arm64-27.2";
 
 #[derive(Clone)]
 pub(crate) struct BuildStorage {
@@ -74,6 +77,29 @@ pub(crate) async fn migrate(pool: &MySqlPool) -> anyhow::Result<()> {
     )
     .execute(pool)
     .await?;
+    sqlx::query("UPDATE managed_client_builds
+        SET status = 'failed', failure = 'platform_retired', finished_at = COALESCE(finished_at, UTC_TIMESTAMP()),
+            lease = NULL, lease_until = NULL
+        WHERE platform = 'macos-x64' AND status IN ('queued', 'building', 'ready')")
+        .execute(pool)
+        .await?;
+    sqlx::query(
+        "UPDATE managed_client_builds
+        SET status = 'failed', failure = 'minimum_macos_changed', lease = NULL, lease_until = NULL
+        WHERE platform = 'macos-arm64' AND status = 'ready'",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "UPDATE managed_client_builds
+        SET platform = ?, status = 'queued', lease = NULL, lease_until = NULL, attempts = 0,
+            config = JSON_SET(config, '$.minimum_macos', ?)
+        WHERE platform = 'macos-arm64' AND status IN ('queued', 'building')",
+    )
+    .bind(MACOS_QUEUE)
+    .bind(MINIMUM_MACOS)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
@@ -89,7 +115,6 @@ fn storage(state: &AppState) -> Result<&BuildStorage, ApiError> {
 pub enum Platform {
     WindowsX64,
     MacosArm64,
-    MacosX64,
 }
 
 impl Platform {
@@ -97,7 +122,13 @@ impl Platform {
         match self {
             Self::WindowsX64 => "windows-x64",
             Self::MacosArm64 => "macos-arm64",
-            Self::MacosX64 => "macos-x64",
+        }
+    }
+
+    fn queue(self) -> &'static str {
+        match self {
+            Self::WindowsX64 => self.as_str(),
+            Self::MacosArm64 => MACOS_QUEUE,
         }
     }
 }
@@ -107,6 +138,12 @@ pub struct BuildRequest {
     platform: Platform,
 }
 
+#[derive(Deserialize)]
+pub struct ClaimRequest {
+    platform: Platform,
+    minimum_macos: Option<String>,
+}
+
 #[derive(Serialize, Deserialize)]
 struct BuildConfig {
     id_server: String,
@@ -114,6 +151,8 @@ struct BuildConfig {
     public_key: String,
     app_name: String,
     logo_png: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    minimum_macos: Option<String>,
 }
 
 pub async fn create(
@@ -198,10 +237,12 @@ pub async fn create(
         public_key,
         app_name,
         logo_png,
+        minimum_macos: matches!(body.platform, Platform::MacosArm64)
+            .then(|| MINIMUM_MACOS.to_owned()),
     };
     let id = Uuid::new_v4().to_string();
     sqlx::query("INSERT INTO managed_client_builds (id, requested_by, platform, config) VALUES (?, ?, ?, ?)")
-        .bind(&id).bind(session.sub).bind(body.platform.as_str()).bind(serde_json::to_string(&config)?)
+        .bind(&id).bind(session.sub).bind(body.platform.queue()).bind(serde_json::to_string(&config)?)
         .execute(&state.pool).await?;
     super::log_console(
         &state.pool,
@@ -253,15 +294,19 @@ pub async fn list(
         .require_explicit_perm(&state.pool, PERMISSION)
         .await?;
     let rows = sqlx::query_as::<_, BuildSummary>(
-        "SELECT id, platform, CASE WHEN status = 'building' AND lease_until < UTC_TIMESTAMP()
+        "SELECT id, IF(platform = ?, 'macos-arm64', platform) AS platform,
+         CASE WHEN platform IN ('macos-arm64', 'macos-x64') THEN 'failed'
+              WHEN status = 'building' AND lease_until < UTC_TIMESTAMP()
              THEN IF(attempts >= 3, 'failed', 'queued') ELSE status END AS status,
          JSON_UNQUOTE(JSON_EXTRACT(config, '$.app_name')) AS app_name,
          DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%sZ') AS created_at,
          DATE_FORMAT(finished_at, '%Y-%m-%dT%H:%i:%sZ') AS finished_at, sha256, size_bytes,
-         CASE WHEN status = 'building' AND lease_until < UTC_TIMESTAMP() AND attempts >= 3
-              THEN 'expired' ELSE failure END AS failure
+         CASE WHEN status != 'failed' AND platform = 'macos-arm64' THEN 'minimum_macos_changed'
+              WHEN status != 'failed' AND platform = 'macos-x64' THEN 'platform_retired'
+              WHEN status = 'building' AND lease_until < UTC_TIMESTAMP() AND attempts >= 3 THEN 'expired'
+              ELSE failure END AS failure
          FROM managed_client_builds WHERE (? OR requested_by = ?) ORDER BY created_at DESC, id DESC LIMIT 100",
-    ).bind(session.is_admin).bind(session.sub).fetch_all(&state.pool).await?;
+    ).bind(MACOS_QUEUE).bind(session.is_admin).bind(session.sub).fetch_all(&state.pool).await?;
     Ok(Json(
         json!({"configured": state.build_storage.is_some(), "builds": rows}),
     ))
@@ -270,16 +315,21 @@ pub async fn list(
 pub async fn claim(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(body): Json<BuildRequest>,
+    Json(body): Json<ClaimRequest>,
 ) -> Result<Response, ApiError> {
     storage(&state)?.worker(&headers)?;
+    if matches!(body.platform, Platform::MacosArm64)
+        && body.minimum_macos.as_deref() != Some(MINIMUM_MACOS)
+    {
+        return Err(ApiError::bad_request("請更新工作站以支援 macOS 27.2 建置"));
+    }
     let mut tx = state.pool.begin().await?;
     let row: Option<(String, String)> = sqlx::query_as(
         "SELECT id, config FROM managed_client_builds WHERE platform = ? AND attempts < 3
            AND (status = 'queued' OR (status = 'building' AND lease_until < UTC_TIMESTAMP()))
          ORDER BY created_at, id LIMIT 1 FOR UPDATE SKIP LOCKED",
     )
-    .bind(body.platform.as_str())
+    .bind(body.platform.queue())
     .fetch_optional(&mut *tx)
     .await?;
     let Some((id, config)) = row else {
@@ -357,10 +407,12 @@ pub async fn upload(
     let lease_text = lease.to_string();
     const LEASE: &str =
         "SELECT status, sha256 FROM managed_client_builds WHERE id = ? AND lease = ?
+        AND platform IN ('windows-x64', ?)
         AND (status = 'ready' OR (status = 'building' AND lease_until > UTC_TIMESTAMP()))";
     let (status, existing): (String, Option<String>) = sqlx::query_as(sqlx::AssertSqlSafe(LEASE))
         .bind(&id_text)
         .bind(&lease_text)
+        .bind(MACOS_QUEUE)
         .fetch_optional(&state.pool)
         .await?
         .ok_or_else(|| ApiError::forbidden("建置工作憑證已失效"))?;
@@ -379,6 +431,7 @@ pub async fn upload(
         sqlx::query_as(sqlx::AssertSqlSafe(format!("{LEASE} FOR UPDATE")))
             .bind(&id_text)
             .bind(&lease_text)
+            .bind(MACOS_QUEUE)
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(|| ApiError::forbidden("建置工作憑證已失效"))?;
@@ -415,10 +468,11 @@ pub async fn receipt(
     storage(&state)?.worker(&headers)?;
     let sha256: String = sqlx::query_scalar(
         "SELECT sha256 FROM managed_client_builds
-        WHERE id = ? AND lease = ? AND status = 'ready'",
+        WHERE id = ? AND lease = ? AND status = 'ready' AND platform IN ('windows-x64', ?)",
     )
     .bind(id.to_string())
     .bind(lease(&headers)?.to_string())
+    .bind(MACOS_QUEUE)
     .fetch_optional(&state.pool)
     .await?
     .ok_or_else(|| ApiError::not_found("安裝包尚未上傳"))?;
@@ -431,9 +485,17 @@ pub async fn failure(
     headers: HeaderMap,
 ) -> Result<StatusCode, ApiError> {
     storage(&state)?.worker(&headers)?;
-    let changed = sqlx::query("UPDATE managed_client_builds SET status = 'failed', failure = 'worker_failed',
-          finished_at = UTC_TIMESTAMP() WHERE id = ? AND lease = ? AND status = 'building' AND lease_until > UTC_TIMESTAMP()")
-        .bind(id.to_string()).bind(lease(&headers)?.to_string()).execute(&state.pool).await?.rows_affected();
+    let changed = sqlx::query(
+        "UPDATE managed_client_builds SET status = 'failed', failure = 'worker_failed',
+          finished_at = UTC_TIMESTAMP() WHERE id = ? AND lease = ? AND status = 'building'
+          AND lease_until > UTC_TIMESTAMP() AND platform IN ('windows-x64', ?)",
+    )
+    .bind(id.to_string())
+    .bind(lease(&headers)?.to_string())
+    .bind(MACOS_QUEUE)
+    .execute(&state.pool)
+    .await?
+    .rows_affected();
     if changed != 1 {
         return Err(ApiError::forbidden("建置工作憑證已失效"));
     }
@@ -450,9 +512,15 @@ pub async fn download(
         .await?;
     let store = storage(&state)?;
     let (platform, lease, size): (String, String, i64) = sqlx::query_as(
-        "SELECT platform, lease, size_bytes FROM managed_client_builds WHERE id = ? AND status = 'ready' AND (? OR requested_by = ?)",
-    ).bind(id.to_string()).bind(session.is_admin).bind(session.sub).fetch_optional(&state.pool).await?
+        "SELECT platform, lease, size_bytes FROM managed_client_builds WHERE id = ? AND status = 'ready'
+         AND platform IN ('windows-x64', ?) AND (? OR requested_by = ?)",
+    ).bind(id.to_string()).bind(MACOS_QUEUE).bind(session.is_admin).bind(session.sub).fetch_optional(&state.pool).await?
         .ok_or_else(|| ApiError::not_found("安裝檔尚未完成或無法存取"))?;
+    let platform = if platform == MACOS_QUEUE {
+        Platform::MacosArm64.as_str()
+    } else {
+        &platform
+    };
     let file = tokio::fs::File::open(store.artifact(id, Uuid::parse_str(&lease)?))
         .await
         .map_err(|_| ApiError::not_found("安裝檔不存在"))?;

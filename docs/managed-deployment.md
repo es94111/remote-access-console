@@ -37,18 +37,19 @@ docker compose -p rustdesk-wire-check -f upstream/tests/compose.yaml up --build 
 
 1. API 配置 `RUSTDESK_BUILD_TOKEN` 與持久化的 `RUSTDESK_ARTIFACT_DIR`。主控台使用「原生安裝檔」的建置權限。每筆工作固定當時的品牌、ID Server、API Server 和 hbbs 公開金鑰。品牌圖示採 PNG，輸入尺寸上限為 2048 × 2048。
 2. 對工作站提供專用的 **私有 HTTPS** 入口，將 `/api/internal/client-builds/*` 轉發給 API，支援最多 600 MiB 的串流上傳和最多 300 秒的請求。主控台的公開反向代理封鎖 `/api/internal/`。工作站不需要 `RUSTDESK_CORE_TOKEN`。
-3. 準備三種原生工作站，使用 Python 3.11 以上、Git、Pillow（有品牌 PNG 時）、對應架構的 Rust 和 vcpkg。依 [鎖定的 RustDesk 上游工作流程](https://github.com/rustdesk/rustdesk/blob/95cca3f661f635b3cc85c04935fe8d96d8f432ef/.github/workflows/flutter-build.yml) 準備 vcpkg 相依套件、Flutter SDK 以及 `cargo-expand 1.0.95`、`flutter_rust_bridge_codegen 1.80.1`（uuid 功能）。上游對 Flutter 3.24.5 使用下拉選單修補，Apple Silicon 的 3.44.9 需啟用 CocoaPods 並將 GNU sed 放在 PATH 前方。兩種 macOS 工作站需有 Xcode、CocoaPods 和 create-dmg。
+3. 準備 Windows x64 或 Apple Silicon 工作站，使用 Python 3.11 以上、Git、Pillow（有品牌 PNG 時）、原生 Rust 和 vcpkg。依鎖定的原始碼準備 vcpkg 相依套件、Flutter SDK、`cargo-expand 1.0.95` 與 `flutter_rust_bridge_codegen 1.80.1`（啟用 `uuid`）。Windows 的 Flutter 3.24.5 需套用上游的下拉選單修補。Mac 工作站需將 GNU sed 放在 PATH 前方，並準備 CocoaPods 和 create-dmg。[鎖定的 RustDesk 上游工作流程](https://github.com/rustdesk/rustdesk/blob/95cca3f661f635b3cc85c04935fe8d96d8f432ef/.github/workflows/flutter-build.yml)
 4. 依平台配置憑證，從各原生工作站執行 `python3 upstream/build_worker.py`，或用 `--once` 只取一個工作。
 
 | 平台 | SDK | 簽署工作站環境變數 |
 | --- | --- | --- |
 | Windows x64 MSI | Flutter 3.24.5、VS 2022 Build Tools、Windows SDK SignTool、NuGet、WiX 4 | `RUSTDESK_WINDOWS_SIGN_THUMBPRINT`、`RUSTDESK_WINDOWS_SIGN_TIMESTAMP` |
-| macOS Apple Silicon DMG | Flutter 3.44.9 | `RUSTDESK_MACOS_SIGN_IDENTITY`、`RUSTDESK_MACOS_NOTARY_PROFILE` |
-| macOS Intel DMG | Flutter 3.24.5 | `RUSTDESK_MACOS_SIGN_IDENTITY`、`RUSTDESK_MACOS_NOTARY_PROFILE` |
+| macOS Apple Silicon DMG | Flutter 3.44.9、Xcode 與 macOS 27.2 SDK 或更新版本 | `RUSTDESK_MACOS_SIGN_IDENTITY`、`RUSTDESK_MACOS_NOTARY_PROFILE` |
 
-三種工作站共用工作佇列的 `RUSTDESK_WORKER_URL` 與 `RUSTDESK_BUILD_TOKEN`。私鑰保留在工作站的憑證庫或硬體簽署設備。Windows 只有通過 Authenticode 驗證的 MSI 可上傳。macOS 由工作站驗證簽章，等待 Apple 公證成功，再訂上並驗證公證票證。ZIP 內有安裝檔、雜湊、建置設定、鎖定原始碼及補丁。
+工作站透過 `RUSTDESK_WORKER_URL` 與 `RUSTDESK_BUILD_TOKEN` 取得工作。私鑰保留在工作站的憑證庫或硬體簽署設備。Windows 的 MSI 必須通過 Authenticode 驗證。Mac 只建置一份 `arm64` DMG，支援搭載 M1 或更新晶片、執行 macOS 27.2 以上的 Mac。更新後台時，未完成的 Apple Silicon 工作會改用 27.2，舊版 Mac 成品的下載會關閉。工作站驗證簽章與公證票證後，將安裝檔、雜湊、建置設定、對應原始碼及補丁包成 ZIP。
 
 [Microsoft SignTool](https://learn.microsoft.com/en-us/windows/win32/seccrypto/signtool) · [Apple 公證文件](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)
+
+Mac 受控端和 iPhone 控制端的首版建置與實機驗收步驟見 [Apple 安裝檔指南](apple-installers.md)。
 
 ## GKE 與 Zeabur
 

@@ -4079,6 +4079,7 @@ async fn client_build_queue_claim_upload_and_download() {
     use sha2::{Digest, Sha256};
     const WORKER: &str = "test-only-client-builder-token-long-enough";
     let dir = tempfile::tempdir().unwrap();
+    let mut build_settings = None;
     let app = test_app_with(|config| {
         config.build_token = Some(WORKER.into());
         config.artifact_dir = Some(dir.path().to_owned());
@@ -4089,6 +4090,7 @@ async fn client_build_queue_claim_upload_and_download() {
                 .verifying_key()
                 .as_bytes(),
         );
+        build_settings = Some(config.clone());
     })
     .await;
     let admin = get_admin_token(&app).await;
@@ -4116,7 +4118,7 @@ async fn client_build_queue_claim_upload_and_download() {
             &app,
             "/api/internal/client-builds/claim",
             Some(WORKER),
-            json!({"platform":"macos-arm64"})
+            json!({"platform":"macos-arm64","minimum_macos":"27.2"})
         )
         .await
         .0,
@@ -4142,7 +4144,7 @@ async fn client_build_queue_claim_upload_and_download() {
     zip.write_all(b"test artifact").unwrap();
     let artifact = zip.finish().unwrap().into_inner();
     let digest = data_encoding::HEXLOWER.encode(&Sha256::digest(&artifact));
-    let request = |method: &str, lease: &str, checksum: &str| {
+    let request = |id: &str, method: &str, lease: &str, checksum: &str| {
         Request::builder()
             .method(method)
             .uri(format!("/api/internal/client-builds/{id}/artifact"))
@@ -4158,14 +4160,19 @@ async fn client_build_queue_claim_upload_and_download() {
     };
     let invalid = app
         .clone()
-        .oneshot(request("PUT", &uuid::Uuid::new_v4().to_string(), &digest))
+        .oneshot(request(
+            id,
+            "PUT",
+            &uuid::Uuid::new_v4().to_string(),
+            &digest,
+        ))
         .await
         .unwrap();
     assert_eq!(invalid.status(), StatusCode::FORBIDDEN);
     for method in ["PUT", "GET", "PUT"] {
         let uploaded = app
             .clone()
-            .oneshot(request(method, lease, &digest))
+            .oneshot(request(id, method, lease, &digest))
             .await
             .unwrap();
         assert_eq!(uploaded.status(), StatusCode::OK);
@@ -4196,6 +4203,154 @@ async fn client_build_queue_claim_upload_and_download() {
             .as_ref(),
         artifact
     );
+
+    assert_eq!(
+        post_json(
+            &app,
+            "/api/admin/client-builds",
+            Some(&admin),
+            json!({"platform":"macos-x64"})
+        )
+        .await
+        .0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let (status, mac) = post_json(
+        &app,
+        "/api/admin/client-builds",
+        Some(&admin),
+        json!({"platform":"macos-arm64"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    for request in [
+        json!({"platform":"macos-arm64"}),
+        json!({"platform":"macos-arm64","minimum_macos":"12.3"}),
+    ] {
+        assert_eq!(
+            post_json(
+                &app,
+                "/api/internal/client-builds/claim",
+                Some(WORKER),
+                request
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let (status, claimed) = post_json(
+        &app,
+        "/api/internal/client-builds/claim",
+        Some(WORKER),
+        json!({"platform":"macos-arm64","minimum_macos":"27.2"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{claimed}");
+    assert_eq!(claimed["id"], mac["id"]);
+    assert_eq!(claimed["config"]["minimum_macos"], "27.2");
+    let mac_id = claimed["id"].as_str().unwrap();
+    let mac_lease = claimed["lease"].as_str().unwrap();
+    assert_eq!(
+        app.clone()
+            .oneshot(request(mac_id, "PUT", mac_lease, &digest))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let path = format!("/api/admin/client-builds/{mac_id}/download");
+    let response = get_response(&app, &path, Some(&admin)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()["content-disposition"],
+        format!("attachment; filename=rustdesk-macos-arm64-{mac_id}.zip")
+    );
+
+    let build_settings = build_settings.unwrap();
+    let pool = db::init_pool(&build_settings).await.unwrap();
+    let queue: String =
+        sqlx::query_scalar("SELECT platform FROM managed_client_builds WHERE id = ?")
+            .bind(mac_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(queue, "macos-arm64-27.2");
+    let old_lease = uuid::Uuid::new_v4();
+    let intel_ready = uuid::Uuid::new_v4();
+    let arm_ready = uuid::Uuid::new_v4();
+    let arm_building = uuid::Uuid::new_v4();
+    let mut old_config = claimed["config"].clone();
+    old_config.as_object_mut().unwrap().remove("minimum_macos");
+    for (id, platform, status) in [
+        (intel_ready, "macos-x64", "ready"),
+        (arm_ready, "macos-arm64", "ready"),
+        (arm_building, "macos-arm64", "building"),
+    ] {
+        sqlx::query("INSERT INTO managed_client_builds
+            (id, requested_by, platform, status, config, lease, lease_until, attempts, sha256, size_bytes)
+            VALUES (?, 1, ?, ?, ?, ?, TIMESTAMPADD(HOUR, 8, UTC_TIMESTAMP()), 1, ?, ?)")
+            .bind(id.to_string())
+            .bind(platform)
+            .bind(status)
+            .bind(old_config.to_string())
+            .bind(old_lease.to_string())
+            .bind(&digest)
+            .bind(artifact.len() as i64)
+            .execute(&pool)
+            .await
+            .unwrap();
+        if status == "ready" {
+            std::fs::write(dir.path().join(format!("{id}-{old_lease}.zip")), &artifact).unwrap();
+        }
+    }
+    db::init_pool(&build_settings).await.unwrap();
+    sqlx::query(
+        "UPDATE managed_client_builds SET status = 'ready', lease = ?, failure = NULL WHERE id = ?",
+    )
+    .bind(old_lease.to_string())
+    .bind(arm_ready.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (_, list) = get_json(&app, "/api/admin/client-builds", Some(&admin)).await;
+    assert!(list["builds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["id"] == mac_id
+            && row["platform"] == "macos-arm64"
+            && row["status"] == "ready"));
+    for (id, failure) in [
+        (intel_ready, "platform_retired"),
+        (arm_ready, "minimum_macos_changed"),
+    ] {
+        let row = list["builds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == id.to_string())
+            .unwrap();
+        assert_eq!(row["status"], "failed");
+        assert_eq!(row["failure"], failure);
+        assert_eq!(row["sha256"], digest);
+        let path = format!("/api/admin/client-builds/{id}/download");
+        assert_eq!(
+            get_response(&app, &path, Some(&admin)).await.status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    let (status, rebuilt) = post_json(
+        &app,
+        "/api/internal/client-builds/claim",
+        Some(WORKER),
+        json!({"platform":"macos-arm64","minimum_macos":"27.2"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rebuilt}");
+    assert_eq!(rebuilt["id"], arm_building.to_string());
+    assert_eq!(rebuilt["config"]["minimum_macos"], "27.2");
+    assert_ne!(rebuilt["lease"], old_lease.to_string());
 }
 
 #[tokio::test]
