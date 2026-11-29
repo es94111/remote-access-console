@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
-  api, ApiToken, ClientBundleRequest, ClientConfigPayload, DeploymentPreset, EmailLog, LdapConfig, LoginPolicy, OidcConfig, OtherSwitches, PermCatalog, RelayGeoipStatus, RelayServer, SamlConfig, SmtpConfig,
+  api, ApiToken, ClientBundleRequest, ClientConfigPayload, DeploymentPreset, EmailLog, LdapConfig, LoginPolicy, OidcConfig, OtherSwitches, PermCatalog, RelayGeoipStatus, RelayHealth, RelayServer, SamlConfig, SmtpConfig,
 } from '../api';
 import Icon, { type IconName } from '../components/Icon';
 import { Alert, ErrorState } from '../components/Feedback';
@@ -88,13 +88,15 @@ export default function Settings() {
     password_min_length: 8, password_require_special: false, login_max_attempts: 10,
   });
   const [smtp, setSmtp] = useState<SmtpConfig>({
-    provider: 'smtp', smtp_host: '', smtp_port: 587, smtp_user: '', smtp_from: '', zeabur_from: '', has_zeabur_key: false, configured: false,
+    provider: 'smtp', smtp_host: '', smtp_port: 587, smtp_user: '', smtp_from: '', zeabur_from: '', has_zeabur_key: false, smtp_oauth_tenant: '', smtp_oauth_client: '', has_smtp_oauth_secret: false, configured: false,
   });
   const [smtpPass, setSmtpPass] = useState('');
+  const [smtpOAuthSecret, setSmtpOAuthSecret] = useState('');
   const [zeaburKey, setZeaburKey] = useState('');
   const [smtpTestTo, setSmtpTestTo] = useState('');
   const [emailLogs, setEmailLogs] = useState<EmailLog[]>([]);
   const [relayServers, setRelayServers] = useState<RelayServer[]>([]);
+  const [relayHealth, setRelayHealth] = useState<RelayHealth[]>([]);
   const [relayHbbsCommand, setRelayHbbsCommand] = useState('');
   const [relayGeoip, setRelayGeoip] = useState<RelayGeoipStatus | null>(null);
   const [oidc, setOidc] = useState<OidcConfig>({
@@ -111,7 +113,7 @@ export default function Settings() {
   });
   const [brandingKeepLogo, setBrandingKeepLogo] = useState(true);
   const [ldap, setLdap] = useState<LdapConfig>({
-    ldap_enabled: false, ldap_url: '', ldap_bind_dn: '', ldap_user_base: '', ldap_user_filter: '(uid={})', ldap_display_name_attr: 'cn', has_password: false,
+    ldap_enabled: false, ldap_url: '', ldap_bind_dn: '', ldap_user_base: '', ldap_user_filter: '(uid={})', ldap_display_name_attr: 'cn', ldap_starttls: false, ldap_search_scope: 'sub', has_password: false,
   });
   const [ldapPass, setLdapPass] = useState('');
   const [other, setOther] = useState<OtherSwitches>(EMPTY_OTHER);
@@ -151,7 +153,7 @@ export default function Settings() {
         })), api.getBrandingAdmin().catch(() => ({ app_name: '', logo_data: '', primary_color: '', login_subtitle: '' })),
         api.getLdapConfig(), api.getOtherSwitches(),
         api.getDeploymentPreset(), api.listApiTokens(), api.listEmailLogs().catch(() => ({ logs: [] })),
-        api.getRelayConfig().catch(() => ({ servers: [], hbbs_command: '' })),
+        api.getRelayConfig().catch(() => ({ servers: [], hbbs_command: '', health: [] })),
         api.getRelayGeoipStatus().catch(() => null),
         api.getClientConfig().catch(() => null),
         api.listPermCatalog().catch(() => ({ groups: [] })),
@@ -170,6 +172,7 @@ export default function Settings() {
       setEmailLogs(el.logs);
       setPermCatalog(cat);
       setRelayServers(rl.servers);
+      setRelayHealth(rl.health ?? []);
       setRelayHbbsCommand(rl.hbbs_command);
       setRelayGeoip(rg);
       if (cc) {
@@ -254,8 +257,9 @@ export default function Settings() {
     return '登入策略已更新';
   });
   const saveSmtp = submitter('smtp', async () => {
-    await api.setSmtpConfig({ ...smtp, smtp_pass: smtpPass, zeabur_api_key: zeaburKey });
+    await api.setSmtpConfig({ ...smtp, smtp_pass: smtpPass, zeabur_api_key: zeaburKey, smtp_oauth_secret: smtpOAuthSecret });
     setSmtpPass('');
+    setSmtpOAuthSecret('');
     setZeaburKey('');
     setSmtp(await api.getSmtpConfig());
     return '寄信設定已更新';
@@ -288,6 +292,7 @@ export default function Settings() {
   const saveRelay = submitter('relay', async () => {
     const resp = await api.setRelayConfig(relayServers);
     setRelayServers(resp.servers);
+    setRelayHealth(resp.health ?? []);
     setRelayHbbsCommand(resp.hbbs_command);
     return '中繼伺服器設定已更新';
   });
@@ -565,11 +570,20 @@ export default function Settings() {
             <SelectField label="寄送方式" value={smtp.provider} onChange={(e) => setSmtp({ ...smtp, provider: e.target.value })}>
               <option value="smtp">SMTP</option>
               <option value="zeabur">Zeabur Email</option>
+              <option value="microsoft365">Microsoft 365 OAuth2</option>
             </SelectField>
             {smtp.provider === 'zeabur' ? (
               <>
                 <Field label="API Key" type="password" value={zeaburKey} onChange={(e) => setZeaburKey(e.target.value)} placeholder={smtp.has_zeabur_key ? '（已設定，留空不變）' : ''} hint="在 Zeabur Email 管理頁建立 API 金鑰；留空表示不變更現有金鑰。" autoComplete="new-password" mono />
                 <Field label="寄件人" type="email" value={smtp.zeabur_from} onChange={(e) => setSmtp({ ...smtp, zeabur_from: e.target.value })} placeholder="hello@yourdomain.com" hint="需為已在 Zeabur 驗證的網域位址。" mono />
+              </>
+            ) : smtp.provider === 'microsoft365' ? (
+              <>
+                <Field label="Tenant ID" required value={smtp.smtp_oauth_tenant} onChange={(e) => setSmtp({ ...smtp, smtp_oauth_tenant: e.target.value })} mono />
+                <Field label="Client ID" required value={smtp.smtp_oauth_client} onChange={(e) => setSmtp({ ...smtp, smtp_oauth_client: e.target.value })} mono />
+                <Field label="Client Secret" type="password" required={!smtp.has_smtp_oauth_secret} value={smtpOAuthSecret} onChange={(e) => setSmtpOAuthSecret(e.target.value)} autoComplete="new-password" />
+                <Field label="Exchange Online 帳號" type="email" required value={smtp.smtp_user} onChange={(e) => setSmtp({ ...smtp, smtp_user: e.target.value })} />
+                <Field label="寄件人" type="email" required value={smtp.smtp_from} onChange={(e) => setSmtp({ ...smtp, smtp_from: e.target.value })} />
               </>
             ) : (
               <>
@@ -589,13 +603,13 @@ export default function Settings() {
 
         <Card title="寄信紀錄" description="最近寄出的信件與狀態；Zeabur 提供者可查詢即時狀態。" actions={<button type="button" className="btn" onClick={refreshEmails} disabled={busy === 'emails'}><Icon name="refresh" size={16} />重新整理</button>}>
           {emailLogs.length === 0 ? <p className="text-muted text-sm">尚未有寄信紀錄。</p> : <div className="table-wrap"><table className="table"><caption className="sr-only">寄信紀錄</caption><thead><tr><th scope="col">時間</th><th scope="col">收件人</th><th scope="col">主旨</th><th scope="col">提供者</th><th scope="col">狀態</th><th scope="col" className="table__actions">操作</th></tr></thead><tbody>
-            {emailLogs.map((log) => <tr key={log.id}><td className="table__time">{formatDateTime(log.created_at, timezone)}</td><td>{log.recipient}</td><td className="table__truncate" style={{ maxWidth: 200 }}>{log.subject}</td><td>{log.provider === 'zeabur' ? 'Zeabur' : 'SMTP'}</td><td><StatusBadge tone={emailStatusTone(log.status)}>{log.status}</StatusBadge></td><td className="table__actions">{log.provider === 'zeabur' && log.email_id ? <button type="button" className="btn btn--sm" onClick={() => checkEmailLogStatus(log)} disabled={busy === 'emails'}><Icon name="refresh" size={14} />查詢狀態</button> : <span className="text-muted text-sm">—</span>}</td></tr>)}
+            {emailLogs.map((log) => <tr key={log.id}><td className="table__time">{formatDateTime(log.created_at, timezone)}</td><td>{log.recipient}</td><td className="table__truncate" style={{ maxWidth: 200 }}>{log.subject}</td><td>{log.provider === 'zeabur' ? 'Zeabur' : log.provider === 'microsoft365' ? 'Microsoft 365' : 'SMTP'}</td><td><StatusBadge tone={emailStatusTone(log.status)}>{log.status}</StatusBadge></td><td className="table__actions">{log.provider === 'zeabur' && log.email_id ? <button type="button" className="btn btn--sm" onClick={() => checkEmailLogStatus(log)} disabled={busy === 'emails'}><Icon name="refresh" size={14} />查詢狀態</button> : <span className="text-muted text-sm">—</span>}</td></tr>)}
           </tbody></table></div>}
         </Card>
           </SettingsCategoryGroup>
 
           <SettingsCategoryGroup active={activeCategory === 'deployment'}>
-        <Card title="中繼伺服器" description="設定一台或多台中繼伺服器（hbbr），供用戶端設定下載使用。">
+        <Card title="中繼伺服器" description="受管連線會在建立工作階段時選擇可用的中繼。">
           <form onSubmit={saveRelay}><div className="stack">
             {relayServers.length === 0 && <Alert tone="warning">尚未設定中繼伺服器，「自訂用戶端設定」下載將無法使用。</Alert>}
             {relayServers.map((s, i) => (
@@ -616,9 +630,19 @@ export default function Settings() {
               <div className="field">
                 <span className="field__label">hbbs 啟動參數</span>
                 <div className="secret-block">hbbs -r {relayHbbsCommand}</div>
-                <p className="field__hint">將此參數套用到 hbbs 的啟動指令，用戶端即可使用這些中繼伺服器。OSS hbbs 對多台中繼採輪詢；地理位置自動選擇由本系統在 config.json 下載時依設備群組／來源 IP 選定，不需 Pro 版 hbbs。</p>
+                <p className="field__hint">此啟動參數供使用 OSS 中繼模式的部署使用。</p>
               </div>
             )}
+            {relayHealth.length > 0 && <div className="field">
+              <span className="field__label">中繼 TCP 檢查</span>
+              <ul className="stack">
+                {relayHealth.map((relay) => <li key={relay.address} className="row">
+                  <code>{relay.address}</code>
+                  <StatusBadge tone={relay.online ? 'success' : 'danger'}>{relay.online ? '可用' : '無法連線'}</StatusBadge>
+                  {relay.latency_ms !== null && <span className="text-muted">{relay.latency_ms} ms</span>}
+                </li>)}
+              </ul>
+            </div>}
             <div className="field" style={{ borderTop: '1px solid var(--color-border)', paddingTop: 'var(--space-3)' }}>
               <span className="field__label">GeoIP 庫狀態</span>
               {relayGeoip ? (
@@ -678,6 +702,11 @@ export default function Settings() {
           <form onSubmit={saveLdap}><div className="stack">
             <CheckField label="啟用 LDAP 登入" checked={ldap.ldap_enabled} onChange={(e) => setLdap({ ...ldap, ldap_enabled: e.target.checked })} />
             <Field label="LDAP URL" value={ldap.ldap_url} onChange={(e) => setLdap({ ...ldap, ldap_url: e.target.value })} placeholder="ldap://dc.example.com:389 或 ldaps://..." mono />
+            <CheckField label="使用 StartTLS" checked={ldap.ldap_starttls} onChange={(e) => setLdap({ ...ldap, ldap_starttls: e.target.checked })} />
+            <SelectField label="搜尋範圍" value={ldap.ldap_search_scope} onChange={(e) => setLdap({ ...ldap, ldap_search_scope: e.target.value })}>
+              <option value="sub">整個子樹</option>
+              <option value="one">單層</option>
+            </SelectField>
             <Field label="Bind DN（服務帳號）" value={ldap.ldap_bind_dn} onChange={(e) => setLdap({ ...ldap, ldap_bind_dn: e.target.value })} placeholder="cn=admin,dc=example,dc=com" hint="用來搜尋使用者 DN 的服務帳號；留空則匿名 bind。" mono />
             <Field label="Bind 密碼" type="password" value={ldapPass} onChange={(e) => setLdapPass(e.target.value)} placeholder={ldap.has_password ? '（已設定，留空不變）' : ''} hint="留空表示不變更現有密碼。" autoComplete="new-password" />
             <Field label="使用者搜尋基準" value={ldap.ldap_user_base} onChange={(e) => setLdap({ ...ldap, ldap_user_base: e.target.value })} placeholder="ou=users,dc=example,dc=com" mono />

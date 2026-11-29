@@ -210,6 +210,12 @@ spec:
                 configMapKeyRef:
                   name: rustdesk-config
                   key: CORS_ORIGIN
+            - name: RUSTDESK_TRUSTED_PROXY_CIDRS
+              valueFrom:
+                configMapKeyRef:
+                  name: rustdesk-config
+                  key: RUSTDESK_TRUSTED_PROXY_CIDRS
+                  optional: true
             - name: RUST_LOG
               value: info
             # GeoIP mmdb 存在 PVC；更新 API image 時會直接重新載入既有檔案。

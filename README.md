@@ -2,7 +2,10 @@
 
 以官方開源 RustDesk Server 為連線層，搭配自架 API 與管理後台的部署方案。它不是 RustDesk Server Pro，也不包含官方授權、官方簽章或官方建置服務。
 
-採用**官方 hbbs/hbbr + 自製 Rust API 伺服器 + TypeScript 管理後台 + MySQL** 的架構。
+採用 **hbbs／hbbr、自製 Rust API、TypeScript 管理後台與 MySQL**。一般模式使用官方開源映像，受管模式使用本專案建置的 hbbs／hbbr。
+
+[受管模式部署與原生安裝檔](docs/managed-deployment.md)涵蓋連線 ACL、策略、控制角色、活動工作階段和 Windows／macOS 安裝檔。
+[Apple 安裝檔指南](docs/apple-installers.md)提供 Mac 受控端和 iPhone TestFlight 控制端的建置與驗收步驟。
 
 ## 架構
 
@@ -22,7 +25,7 @@
                                    └──────────┘
 ```
 
-- **hbbs/hbbr**：官方鏡像，只做 ID 註冊、rendezvous、打洞、中繼。完全不知道使用者/通訊錄/token。
+- **hbbs/hbbr** 負責 ID 註冊、打洞與中繼。受管模式會向 API 確認連線授權。
 - **api**：自製 Rust (axum) API 伺服器，處理用戶端登入、通訊錄、設備、管理 API。
 - **web**：React + TypeScript 管理後台。
 - **mysql**：資料庫。
@@ -135,13 +138,15 @@ Windows 包的官方 MSI 由伺服器在產生時從 RustDesk GitHub Release 取
 
 ### 6. 與 RustDesk Server Pro 的功能對照
 
-完整對照、可用範圍與刻意未提供的官方功能請見[功能對照表](docs/PRO_FEATURE_GAPS.md)。重點如下：
+部署方式、支援的功能與限制詳見[功能對照表](docs/PRO_FEATURE_GAPS.md)。
 
 | 類別 | 本專案狀態 |
 |---|---|
 | 管理後台、帳號整合、通訊錄、設備與審計 | 已提供 |
-| 中繼區域選擇、策略／控制角色、API 權杖 | 部分提供；詳見功能對照表中的限制 |
-| 官方簽章的二進位生成器、rendezvous 層 ACL／中斷連線、Web Client／WSS | 未提供 |
+| 即時中繼選擇、策略、控制角色、連線 ACL 與活動連線中斷 | 受管模式支援 |
+| 有權限範圍與效期的 API 權杖、CLI 指派 | 支援列出的設備、審計與管理操作 |
+| 自訂原生安裝檔 | 受管工作站可建置 Windows x64 MSI 和 Apple Silicon DMG，使用自己的簽章憑證 |
+| 瀏覽器 Web Client／WSS | 一般模式可另行配置 Web Client 與反向代理 |
 
 ## 本機開發
 
@@ -262,7 +267,7 @@ npm run build # 產出 dist/
 
 ### Email 登入驗證
 
-設定 SMTP 後，用戶端可用 Email 驗證碼登入（不需密碼）。驗證碼 5 分鐘內有效、單次使用。
+設定 SMTP 後，適用的帳號可用 Email 驗證碼登入。驗證碼在 5 分鐘內可使用一次。帳號已啟用兩步驟驗證，或管理員強制使用 TOTP 時，請以帳密流程登入並依提示驗證。
 
 ### OIDC / SSO 與 LDAP / Active Directory
 
@@ -270,11 +275,11 @@ npm run build # 產出 dist/
 
 ### 策略與控制角色
 
-「策略」頁可建立用戶端設定組合並指派給使用者、設備或設備群組；「控制角色」頁可設定鍵盤、剪貼簿、檔案傳輸等 12 類遠端控制權限並指派給使用者。資料管理與權限介面已完整實作，但實際同步和強制執行需要 Pro 版 hbbs，使用 OSS hbbs 時僅保存管理資料。
+「策略」頁可將設定組合指派給使用者、設備或設備群組。「控制角色」頁可將鍵盤、剪貼簿、檔案傳輸等操作權限指派給使用者。[受管模式](docs/managed-deployment.md)會將設定同步至已部署的受控端，並在連線時執行控制角色權限。一般模式會保存這些管理設定。
 
 ### 審計匯出、連線備註與 API Token
 
-審計日誌可依類型匯出 CSV，連線紀錄可直接編輯備註。管理員也可建立一次顯示明文的 API Token，提供外部系統以唯讀方式查詢審計資料；Token 在資料庫中只保存雜湊，可隨時撤銷。
+審計日誌可依類型匯出 CSV，連線紀錄可直接編輯備註。管理員可為 API 權杖設定權限範圍與效期，供審計查詢、CLI 指派及受管部署等操作使用。系統在建立時顯示一次明文，資料庫保存雜湊，權杖可隨時撤銷。
 
 **使用方式**：呼叫 `GET /api/audits/query?kind=conn&limit=50` 並在 Header 帶 `X-API-Token: <明文 token>`。Token 一律經 Header 傳遞，**不要放在 URL query string**，以免洩漏到 Web server access log、瀏覽器歷史或 Referrer。
 
@@ -324,9 +329,9 @@ Web 主控台的管理操作（使用者/設備/群組/角色/策略/2FA/通訊�
 
 「設定」頁可管理一台或多台**中繼伺服器**（主機、連接埠、備註與區域），並自動產生給 hbbs 使用的 `-r` 啟動參數（如 `hbbs -r relay1.example.com,relay2.example.com:21118`）。
 
-#### 地理位置 relay 自動選擇（OSS 相容，達到付費功能）
+#### 中繼區域選擇
 
-OSS hbbs 對多台中繼只做**輪詢**，且只推單一 relay-server 給用戶端，沒有依客戶端位置選擇的邏輯（這是 Pro hbbs 獨有）。本系統繞過 hbbs 的選擇，在「自訂用戶端設定」下載時依下列優先序挑選中繼，寫入 config.json：
+一般模式可在「自訂用戶端設定」下載時依下列優先序挑選中繼，寫入 `config.json`。受管模式在建立新連線時選擇可用的中繼，支援設備群組、地理距離與健康檢查。 [受管部署指南](docs/managed-deployment.md)
 
 1. **設備群組綁定的區域**：設備群組可設定「中繼區域」標籤（ISO 國碼如 `TW`/`JP`/`US`），該群組設備下載設定時固定用同區域的中繼。
 2. **設備公網 IP 的 GeoIP 國碼**：群組未綁定區域時，以設備心跳記錄的來源 IP 經 GeoIP 查國碼，比對中繼區域挑出最近的一台。
@@ -341,7 +346,7 @@ GeoIP 庫由 API 容器啟動時自動下載、每週更新：
 
 「設定 → 中繼伺服器」卡片可查看 GeoIP 庫來源、天齡並手動更新；下載完成後會先驗證資料庫再替換現有資料，更新失敗不影響已在使用的資料庫。「設備群組」頁可設定各群組的中繼區域。
 
-> 已安裝的用戶端需重新套用 config.json 才會改用選定的新中繼。
+> 一般模式已安裝的用戶端可重新套用 `config.json` 更新中繼設定。
 
 ### SAML 2.0 SSO
 
@@ -402,13 +407,7 @@ GeoIP 庫由 API 容器啟動時自動下載、每週更新：
 
 公開端點 `GET /api/health` 回傳 `{ status, db, version }`（檢查 DB `SELECT 1`），供 Docker `HEALTHCHECK` 與負載平衡器探活使用，不需登入。
 
-## 架構限制（與官方 Server Pro 的差異）
+## 連線與部署模式
 
-本專案使用**官方 OSS hbbs/hbbr**，它不知道使用者/群組/設備資料庫。因此以下 Server Pro 功能**無法完整實作**：
-
-- **連線中斷**：官方需 Pro 版 hbbs 接受主控台的斷線指令，OSS hbbs 無此通道。
-- **rendezvous 層存取控制**：官方在 hbbs 層查庫強制存取控制；本專案只能在 API 登入層做，實際打洞/中繼仍由 OSS hbbs 放行。
-- **策略與控制角色執行**：後台 CRUD、指派與資料儲存已完成，但用戶端同步及真正的遠端權限強制需要 Pro 版 hbbs。
-- **Web 用戶端**：`/web` 路由與 WebSocket 反代已就緒，但瀏覽器版用戶端需從 rustdesk 原始碼自行建置（`scripts/fetch-web-client.sh`），官方不提供獨立 release 資產。
-
-OIDC、LDAP、審計 CSV/API Token、連線備註、通訊錄回收站、部署預設、**多中繼地理位置自動選擇**（經 config.json 下載路徑實作，不依賴 hbbs）、用戶端指令列管理（`--assign`/`--deploy`）、管理角色三型態、設備搜尋與批次指派、主控台 Email 登入驗證，由 API 層處理，可在本專案架構內完整生效。
+- **一般模式**使用官方 OSS hbbs／hbbr 處理連線流量，管理 API 負責登入、通訊錄、設備與後台管理。若需要瀏覽器控制，可自行建置 Web Client 並透過 `/web/` 和 WebSocket 反向代理連線。
+- **受管模式**搭配本專案的 hbbs／hbbr 和已部署的受控端，可在連線過程執行 ACL、策略同步、控制角色及管理端中斷。[受管部署指南](docs/managed-deployment.md)

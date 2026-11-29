@@ -200,6 +200,8 @@ kubectl -n rustdesk get pvc
 
 `geoip-data` 只掛載到 API 的 `/data/geoip`。首次啟動完成下載後，更新 API 時會直接重載既有 GeoIP 資料庫；更新 Web 不會碰觸這顆磁碟。API 只有在資料不存在或超過一週時才會下載更新。請勿把它改掛到 `rustdesk-data`，避免兩個 ReadWriteOnce 工作負載競爭同一顆磁碟。
 
+自動下載的是國別資料庫。在受管覆疊使用城市定位時，將自行取得的 City 資料庫放入同一個 PVC，並在 `rustdesk-config` 設定 `RUSTDESK_GEOIP_CITY_DB` 為對應的容器內路徑。
+
 ## 9. 對外開放 RustDesk TCP/UDP
 
 ```bash

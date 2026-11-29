@@ -105,7 +105,7 @@ pub struct ClientConfigQuery {
 /// email_code 是否可用取決於 SMTP 是否已設定；oauth 是否可用取決於 OIDC。
 pub async fn login_options(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     let smtp = crate::smtp::SmtpConfig::load(&state.pool).await;
-    let email_code = smtp.is_configured();
+    let email_code = smtp.is_configured() && !tfa_enforced(&state).await;
     let oidc = crate::routes::admin_oidc::OidcFull::load(&state.pool).await;
     let oauth = oidc.is_configured();
     let saml = crate::routes::admin_saml::SamlFull::load(&state.pool).await;
@@ -129,42 +129,34 @@ pub async fn login_options(State(state): State<AppState>) -> Result<Json<Value>,
     })))
 }
 
-/// RustDesk 用戶端的 TOTP 續接不會重送密碼；用短效伺服器端 challenge
-/// 證明同一帳號剛剛已通過第一因素，避免 username + TOTP 直接換 JWT。
-fn tfa_login_challenges() -> &'static std::sync::Mutex<std::collections::HashMap<String, i64>> {
-    static CHALLENGES: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<String, i64>>,
-    > = std::sync::OnceLock::new();
-    CHALLENGES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+fn login_device_hash(body: &LoginRequest) -> String {
+    super::oidc_login::hash(&json!([body.id, body.uuid]).to_string())
 }
 
-const TFA_LOGIN_CHALLENGE_TTL_SECS: i64 = 120;
-
-fn tfa_challenge_key(body: &LoginRequest) -> String {
-    body.username.trim().to_ascii_lowercase()
-}
-
-fn issue_tfa_login_challenge(body: &LoginRequest) {
-    let now = chrono::Utc::now().timestamp();
-    let mut challenges = tfa_login_challenges().lock().unwrap();
-    challenges.retain(|_, created| now - *created <= TFA_LOGIN_CHALLENGE_TTL_SECS);
-    challenges.insert(tfa_challenge_key(body), now);
-}
-
-fn has_tfa_login_challenge(body: &LoginRequest) -> bool {
-    let now = chrono::Utc::now().timestamp();
-    let mut challenges = tfa_login_challenges().lock().unwrap();
-    challenges.retain(|_, created| now - *created <= TFA_LOGIN_CHALLENGE_TTL_SECS);
-    challenges
-        .get(&tfa_challenge_key(body))
-        .is_some_and(|created| now - *created <= TFA_LOGIN_CHALLENGE_TTL_SECS)
-}
-
-fn consume_tfa_login_challenge(body: &LoginRequest) {
-    tfa_login_challenges()
-        .lock()
-        .unwrap()
-        .remove(&tfa_challenge_key(body));
+async fn issue_tfa_login_challenge(
+    state: &AppState,
+    user: &User,
+    body: &LoginRequest,
+    method: &str,
+) -> Result<String, ApiError> {
+    let secret = super::oidc_login::secret();
+    sqlx::query(
+        "DELETE FROM client_login_challenges WHERE expires_at <= UTC_TIMESTAMP() LIMIT 100",
+    )
+    .execute(&state.pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO client_login_challenges (proof_hash, user_id, auth_version, device_hash, method, expires_at)
+         VALUES (?, ?, ?, ?, ?, TIMESTAMPADD(MINUTE, 5, UTC_TIMESTAMP()))",
+    )
+    .bind(super::oidc_login::hash(&secret))
+    .bind(user.id)
+    .bind(user.token_version)
+    .bind(login_device_hash(body))
+    .bind(method)
+    .execute(&state.pool)
+    .await?;
+    Ok(secret)
 }
 
 pub async fn login(
@@ -172,9 +164,6 @@ pub async fn login(
     ClientIp(ip): ClientIp,
     Json(body): Json<LoginRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    // 支援 type: account（帳密）、email_code（email 驗證碼）、oauth（OIDC，個人版回未支援）。
-    // 2FA 續接：若使用者已啟用 TOTP，第一次登入回 type:"email_check" + tfa_type（官方用戶端
-    // 以 on_2fa_check 顯示驗證碼輸入框），用戶端帶 tfaCode 再以 type:"email_code" POST 一次完成登入。
     match body.r#type.as_str() {
         "oauth" => {
             // 用戶端若要求 oauth 登入，應走 /api/oauth/redirect → IdP → /api/oauth/callback。
@@ -188,127 +177,20 @@ pub async fn login(
             return Err(ApiError::bad_request("OAuth 登入未啟用"));
         }
         "email_code" => {
-            // 官方用戶端 2FA 續接：對 TOTP，用戶端在收到 type:"email_check" + tfa_type 後，
-            // 會以 type:"email_code" 再 POST 一次，並把驗證碼同時放在 tfaCode 與 verificationCode
-            // （見 rustdesk/src/ui/index.tis on_2fa_check）。tfaCode 非空即為 2FA 續接。
-            if !body.tfaCode.is_empty() {
-                return tfa_continuation_login(&state, &body).await;
+            if !body.secret.is_empty() || !body.tfaCode.is_empty() {
+                return tfa_continuation_login(&state, &body, &ip).await;
             }
-            // Email 驗證碼登入：body.username 為 email，body.verificationCode 為驗證碼
-            return email_code_login(&state, &body).await;
+            return email_code_login(&state, &body, &ip).await;
         }
         _ => {}
     }
 
-    let user: Option<User> = sqlx::query_as("SELECT * FROM users WHERE name = ? OR email = ?")
-        .bind(&body.username)
-        .bind(&body.username)
-        .fetch_optional(&state.pool)
-        .await?;
-
-    let mut user = match user {
-        Some(u) => u,
-        None => {
-            // 本機找不到使用者：若啟用 LDAP，嘗試 LDAP bind 驗證；成功則自動建立使用者。
-            let ldap = crate::routes::admin_ldap::LdapFull::load(&state.pool).await;
-            if ldap.is_configured() {
-                if let Some((display_name, email)) =
-                    crate::routes::admin_ldap::bind_verify(&ldap, &body.username, &body.password)
-                        .await
-                {
-                    let guid = uuid::Uuid::new_v4().to_string();
-                    let hash = crate::auth::hash_password(&body.password)
-                        .map_err(|e| ApiError::internal(e.to_string()))?;
-                    let _ = sqlx::query(
-                        "INSERT INTO users (guid, name, password_hash, email, display_name, is_admin, status, email_verified)
-                         VALUES (?, ?, ?, ?, ?, FALSE, 1, TRUE)",
-                    )
-                    .bind(&guid)
-                    .bind(&body.username)
-                    .bind(&hash)
-                    .bind(&email)
-                    .bind(if display_name.is_empty() {
-                        body.username.clone()
-                    } else {
-                        display_name
-                    })
-                    .execute(&state.pool)
-                    .await;
-                    let u: User = sqlx::query_as("SELECT * FROM users WHERE name = ?")
-                        .bind(&body.username)
-                        .fetch_one(&state.pool)
-                        .await?;
-                    let token = crate::auth::sign_token(
-                        &state.cfg.jwt_secret,
-                        u.id,
-                        u.is_admin,
-                        u.token_version,
-                        7 * 24 * 3600,
-                    )?;
-                    register_device(&state, &u, &body).await;
-                    return Ok(Json(json!({
-                        "access_token": token,
-                        "type": "access_token",
-                        "user": {
-                            "name": u.name,
-                            "display_name": u.display_name,
-                            "avatar": u.avatar,
-                            "status": u.status,
-                        }
-                    })));
-                }
-            }
-            // 暴力破解偵測
-            detect_brute_force(&state, &body.username).await;
-            return Err(ApiError::bad_request("使用者名稱或密碼錯誤"));
-        }
-    };
-
-    // 本機使用者密碼驗證失敗：再嘗試 LDAP（可能是 LDAP 建立後改了密碼）
-    if !crate::auth::verify_password(&body.password, &user.password_hash) {
-        let ldap = crate::routes::admin_ldap::LdapFull::load(&state.pool).await;
-        if ldap.is_configured() {
-            if let Some((display_name, email)) =
-                crate::routes::admin_ldap::bind_verify(&ldap, &body.username, &body.password).await
-            {
-                // 更新本機使用者資料以同步 LDAP
-                let _ = sqlx::query(
-                    "UPDATE users SET email = IF(email = '', ?, email), display_name = IF(display_name = '', ?, display_name), email_verified = TRUE WHERE id = ?",
-                )
-                .bind(&email)
-                .bind(&display_name)
-                .bind(user.id)
-                .execute(&state.pool)
-                .await;
-                // 重新載入
-                user = sqlx::query_as("SELECT * FROM users WHERE id = ?")
-                    .bind(user.id)
-                    .fetch_one(&state.pool)
-                    .await?;
-                let token = crate::auth::sign_token(
-                    &state.cfg.jwt_secret,
-                    user.id,
-                    user.is_admin,
-                    user.token_version,
-                    7 * 24 * 3600,
-                )?;
-                register_device(&state, &user, &body).await;
-                return Ok(Json(json!({
-                    "access_token": token,
-                    "type": "access_token",
-                    "user": {
-                        "name": user.name,
-                        "display_name": user.display_name,
-                        "avatar": user.avatar,
-                        "status": user.status,
-                    }
-                })));
-            }
-        }
-        // 暴力破解偵測：記錄失敗登入，若短時間內過多則寫入 alarm 日誌
+    let Some(user) =
+        super::admin_ldap::authenticate(&state, &body.username, &body.password).await?
+    else {
         detect_brute_force(&state, &body.username).await;
         return Err(ApiError::bad_request("使用者名稱或密碼錯誤"));
-    }
+    };
 
     if user.status == 0 {
         return Err(ApiError::forbidden("Account disabled"));
@@ -322,44 +204,31 @@ pub async fn login(
     }
 
     // TOTP 強制：若管理員已啟用強制，未啟用 2FA 的使用者登入被拒
-    let tfa_enforced = super::admin_settings::get_setting(&state.pool, "tfa_enforced")
-        .await
-        .and_then(|s| s.parse::<bool>().ok())
-        .unwrap_or(false);
-    if tfa_enforced && !user.tfa_enabled {
+    if tfa_enforced(&state).await && !user.tfa_enabled {
         return Err(ApiError::forbidden(
             "Two-factor authentication required, please enable 2FA first",
         ));
     }
 
-    // IP 白名單檢查：若使用者設了白名單，來源 IP 必須在其中
-    if let Some(wl) = user.ip_whitelist.as_deref() {
-        if !wl.trim().is_empty() && !ip_allowed(&ip, wl) {
-            // 寫 alarm 日誌
-            let _ = sqlx::query(
-                "INSERT INTO audit_logs (kind, action, detail) VALUES ('alarm', 'ip_whitelist', ?)",
-            )
-            .bind(format!(
-                "Login from {} denied for user '{}' (not in whitelist)",
-                ip, user.name
-            ))
-            .execute(&state.pool)
-            .await;
-            return Err(ApiError::forbidden("IP not in whitelist"));
-        }
-    }
+    require_login_ip(&state, &user, &ip).await?;
 
-    // 2FA：若使用者已啟用 TOTP，且本次未帶 tfaCode，則要求 2FA。
-    if user.tfa_enabled && body.tfaCode.is_empty() {
-        issue_tfa_login_challenge(&body);
-        // 官方 RustDesk 用戶端只認得 type:"email_check" 的 2FA 續接（見 rustdesk/src/ui/index.tis
-        // login()：只有 email_check 會進入 on_2fa_check，其他 type 一律視為登入成功）。
-        // tfa_type 非 "email_check" 時，用戶端顯示「2FA code」輸入框，並在續接請求把驗證碼
-        // 放在 tfaCode。請勿在此回傳 tfa_required——用戶端不認識它，會把 undefined 當 token
-        // 存下，後續 API 全部 401 而登入失敗。
+    let challenge = if user.tfa_enabled && body.tfaCode.is_empty() {
+        Some("tfa_check")
+    } else if !user.tfa_enabled && user.email_2fa_enabled {
+        if !user.email_verified || user.email.is_empty() {
+            return Err(ApiError::forbidden("兩步驟驗證需要已驗證的 Email"));
+        }
+        send_login_code(&state, &user.email).await?;
+        Some("email_check")
+    } else {
+        None
+    };
+    if let Some(tfa_type) = challenge {
+        // Flutter and desktop clients send the returned secret with the second factor.
         return Ok(Json(json!({
             "type": "email_check",
-            "tfa_type": "totp",
+            "tfa_type": tfa_type,
+            "secret": issue_tfa_login_challenge(&state, &user, &body, tfa_type).await?,
             "user": {
                 "name": user.name,
                 "display_name": user.display_name,
@@ -385,6 +254,14 @@ pub async fn login(
         }
     }
 
+    login_response(&state, user, &body).await
+}
+
+async fn login_response(
+    state: &AppState,
+    user: User,
+    body: &LoginRequest,
+) -> Result<Json<Value>, ApiError> {
     let token = crate::auth::sign_token(
         &state.cfg.jwt_secret,
         user.id,
@@ -394,13 +271,13 @@ pub async fn login(
     )?;
 
     // 登記設備
-    register_device(&state, &user, &body).await;
+    register_device(state, &user, body).await;
 
     let resp = LoginResponse {
         access_token: token,
         r#type: "access_token".into(),
         user: UserPayload {
-            name: user.name.clone(),
+            name: user.name,
             display_name: user.display_name,
             avatar: user.avatar,
             status: user.status,
@@ -410,6 +287,13 @@ pub async fn login(
 }
 
 // ---------- Email 登入驗證 ----------
+
+pub(crate) async fn tfa_enforced(state: &AppState) -> bool {
+    super::admin_settings::get_setting(&state.pool, "tfa_enforced")
+        .await
+        .as_deref()
+        == Some("true")
+}
 
 /// 產生並寄送 Email 登入驗證碼到指定信箱。
 /// 驗證碼存 `email_codes` 表，5 分鐘內有效，單次使用。
@@ -472,6 +356,17 @@ pub(crate) async fn verify_login_code(
     email: &str,
     code: &str,
 ) -> Result<bool, ApiError> {
+    let Some(id) = find_login_code(state, email, code).await? else {
+        return Ok(false);
+    };
+    consume_login_code(state, id).await
+}
+
+async fn find_login_code(
+    state: &AppState,
+    email: &str,
+    code: &str,
+) -> Result<Option<i64>, ApiError> {
     let rows: Vec<(i64, String)> = sqlx::query_as(
         "SELECT id, code_hash FROM email_codes
          WHERE email = ? AND purpose = 'login' AND used = FALSE
@@ -482,14 +377,20 @@ pub(crate) async fn verify_login_code(
     .await?;
     for (id, hash) in rows {
         if crate::tfa::verify_code(code, &hash) {
-            let _ = sqlx::query("UPDATE email_codes SET used = TRUE WHERE id = ?")
-                .bind(id)
-                .execute(&state.pool)
-                .await;
-            return Ok(true);
+            return Ok(Some(id));
         }
     }
-    Ok(false)
+    Ok(None)
+}
+
+async fn consume_login_code(state: &AppState, id: i64) -> Result<bool, ApiError> {
+    let changed = sqlx::query(
+        "UPDATE email_codes SET used = TRUE WHERE id = ? AND NOT used AND expires_at > NOW()",
+    )
+    .bind(id)
+    .execute(&state.pool)
+    .await?;
+    Ok(changed.rows_affected() == 1)
 }
 
 /// 每個 email 的寄信頻率限制（60 秒內只寄一次）。
@@ -514,14 +415,15 @@ pub async fn send_email_code(
         return Err(ApiError::bad_request("email 不能為空"));
     }
 
-    // 該 email 必須對應到一個使用者
-    let exists: Option<(i64,)> = sqlx::query_as("SELECT id FROM users WHERE email = ?")
-        .bind(&email)
-        .fetch_optional(&state.pool)
-        .await?;
-    if exists.is_none() {
-        // 安全：統一回應成功（不寄信），避免帳號枚舉——否則 `reason:"no_user"`
-        // 會洩漏該 email 是否已註冊，攻擊者可掃描有效帳號。
+    let can_use_email: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM users WHERE email = ? AND status <> 0
+            AND NOT tfa_enabled AND NOT email_2fa_enabled)",
+    )
+    .bind(&email)
+    .fetch_one(&state.pool)
+    .await?;
+    if !can_use_email || tfa_enforced(&state).await {
+        // Keep the same response for unknown accounts and accounts requiring MFA.
         return Ok(Json(json!({ "sent": true })));
     }
 
@@ -544,136 +446,108 @@ pub async fn send_email_code(
 }
 
 /// 用 Email 驗證碼登入。body.username 為 email，body.verificationCode 為驗證碼。
-async fn email_code_login(state: &AppState, body: &LoginRequest) -> Result<Json<Value>, ApiError> {
-    let email = body.username.trim().to_string();
-    let code = body.verificationCode.trim().to_string();
+async fn email_code_login(
+    state: &AppState,
+    body: &LoginRequest,
+    ip: &str,
+) -> Result<Json<Value>, ApiError> {
+    let email = body.username.trim();
+    let code = body.verificationCode.trim();
     if email.is_empty() || code.is_empty() {
         return Err(ApiError::bad_request("email 和驗證碼不能為空"));
     }
 
-    // 找未用的驗證碼，檢查是否匹配且未過期
-    let rows: Vec<(i64, String)> = sqlx::query_as(
-        "SELECT id, code_hash FROM email_codes
-         WHERE email = ? AND purpose = 'login' AND used = FALSE
-           AND expires_at > NOW()",
-    )
-    .bind(&email)
-    .fetch_all(&state.pool)
-    .await?;
-
-    let mut matched = false;
-    for (id, hash) in rows {
-        if crate::tfa::verify_code(&code, &hash) {
-            let _ = sqlx::query("UPDATE email_codes SET used = TRUE WHERE id = ?")
-                .bind(id)
-                .execute(&state.pool)
-                .await;
-            matched = true;
-            break;
-        }
-    }
-    if !matched {
-        return Err(ApiError::bad_request("驗證碼錯誤或已過期"));
-    }
+    let invalid_code = || ApiError::bad_request("驗證碼錯誤或已過期");
+    let code_id = find_login_code(state, email, code)
+        .await?
+        .ok_or_else(invalid_code)?;
 
     // 依 email 找使用者並登入
     let user: User = sqlx::query_as("SELECT * FROM users WHERE email = ?")
-        .bind(&email)
+        .bind(email)
         .fetch_optional(&state.pool)
         .await?
         .ok_or_else(|| ApiError::bad_request("使用者不存在"))?;
     if user.status == 0 {
         return Err(ApiError::forbidden("Account disabled"));
     }
+    if user.tfa_enabled || user.email_2fa_enabled || tfa_enforced(state).await {
+        return Err(ApiError::forbidden("請以密碼登入並完成兩步驟驗證"));
+    }
+    require_login_ip(state, &user, ip).await?;
+    if !consume_login_code(state, code_id).await? {
+        return Err(invalid_code());
+    }
 
-    let token = crate::auth::sign_token(
-        &state.cfg.jwt_secret,
-        user.id,
-        user.is_admin,
-        user.token_version,
-        7 * 24 * 3600,
-    )?;
-    register_device(state, &user, body).await;
-
-    Ok(Json(json!({
-        "access_token": token,
-        "type": "access_token",
-        "user": {
-            "name": user.name,
-            "display_name": user.display_name,
-            "avatar": user.avatar,
-            "status": user.status,
-        }
-    })))
+    login_response(state, user, body).await
 }
 
-/// 官方用戶端 2FA 續接登入。
-///
-/// 官方 RustDesk 用戶端在收到 type:"email_check" + tfa_type（非 email_check）後，會以
-/// type:"email_code" 再 POST 一次 /api/login，並把 TOTP/備用碼放在 `tfaCode`
-/// （同時也放 `verificationCode`，此處以 tfaCode 為準）。此請求不含密碼，因此不重新驗證密碼，
-/// 只驗證 2FA 碼後簽發 token——與 email_code_login 對續接請求的處理一致。
-/// 安全性：TOTP 為 6 位數字、30 秒窗口（每次嘗試 1/10^6），備用碼為 10 字元隨機碼，
-/// 遠端暴力破解不可行；且仍套用登入鎖定與暴力破解偵測。
+/// 用戶端完成密碼驗證後，以同一設備的短效 challenge 續接第二因素。
 async fn tfa_continuation_login(
     state: &AppState,
     body: &LoginRequest,
+    ip: &str,
 ) -> Result<Json<Value>, ApiError> {
-    let user: Option<User> = sqlx::query_as("SELECT * FROM users WHERE name = ? OR email = ?")
-        .bind(&body.username)
-        .bind(&body.username)
-        .fetch_optional(&state.pool)
-        .await?;
-    let user = match user {
-        Some(u) => u,
-        None => {
-            detect_brute_force(state, &body.username).await;
-            return Err(ApiError::bad_request("使用者名稱或密碼錯誤"));
-        }
-    };
+    let expired = || ApiError::bad_request("2FA challenge 已過期，請重新以密碼登入");
+    if body.secret.len() != 43 {
+        return Err(expired());
+    }
+    let proof = super::oidc_login::hash(&body.secret);
+    let (user_id, auth_version, method): (i64, i32, String) = sqlx::query_as(
+        "SELECT user_id, auth_version, method FROM client_login_challenges
+         WHERE proof_hash = ? AND device_hash = ? AND expires_at > UTC_TIMESTAMP()",
+    )
+    .bind(&proof)
+    .bind(login_device_hash(body))
+    .fetch_optional(&state.pool)
+    .await?
+    .ok_or_else(expired)?;
+    let user: User =
+        sqlx::query_as("SELECT * FROM users WHERE id = ? AND name = ? AND token_version = ?")
+            .bind(user_id)
+            .bind(&body.username)
+            .bind(auth_version)
+            .fetch_optional(&state.pool)
+            .await?
+            .ok_or_else(expired)?;
     if user.status == 0 {
         return Err(ApiError::forbidden("Account disabled"));
     }
-    if check_login_locked(state, &body.username).await {
+    if check_login_locked(state, &user.name).await {
         return Err(ApiError::forbidden(
             "Too many failed attempts, please try later",
         ));
     }
-    if !user.tfa_enabled {
-        detect_brute_force(state, &body.username).await;
-        return Err(ApiError::bad_request("此帳號未啟用兩步驟驗證"));
-    }
-    if !has_tfa_login_challenge(body) {
-        detect_brute_force(state, &body.username).await;
-        return Err(ApiError::bad_request(
-            "2FA challenge 已過期，請重新以密碼登入",
-        ));
-    }
-    let otp_ok = crate::tfa::verify_otp(&user.tfa_secret, &body.tfaCode);
-    let backup_ok = verify_backup_code(state, user.id, &body.tfaCode).await;
-    if !otp_ok && !backup_ok {
-        detect_brute_force(state, &body.username).await;
+    require_login_ip(state, &user, ip).await?;
+    let valid = match method.as_str() {
+        "tfa_check" if user.tfa_enabled => {
+            crate::tfa::verify_otp(&user.tfa_secret, &body.tfaCode)
+                || verify_backup_code(state, user.id, &body.tfaCode).await
+        }
+        "email_check"
+            if !user.tfa_enabled
+                && user.email_verified
+                && user.email_2fa_enabled
+                && !tfa_enforced(state).await =>
+        {
+            verify_login_code(state, &user.email, body.verificationCode.trim()).await?
+        }
+        _ => return Err(expired()),
+    };
+    if !valid {
+        detect_brute_force(state, &user.name).await;
         return Err(ApiError::bad_request("驗證碼錯誤"));
     }
-    consume_tfa_login_challenge(body);
-    let token = crate::auth::sign_token(
-        &state.cfg.jwt_secret,
-        user.id,
-        user.is_admin,
-        user.token_version,
-        7 * 24 * 3600,
-    )?;
-    register_device(state, &user, body).await;
-    Ok(Json(json!({
-        "access_token": token,
-        "type": "access_token",
-        "user": {
-            "name": user.name,
-            "display_name": user.display_name,
-            "avatar": user.avatar,
-            "status": user.status,
-        }
-    })))
+    let used = sqlx::query(
+        "DELETE FROM client_login_challenges WHERE proof_hash = ? AND expires_at > UTC_TIMESTAMP()",
+    )
+    .bind(proof)
+    .execute(&state.pool)
+    .await?;
+    if used.rows_affected() != 1 {
+        return Err(expired());
+    }
+    login_response(state, user, body).await
 }
 
 // ---------- 登出 ----------
@@ -1376,6 +1250,14 @@ pub async fn devices_deploy(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
+    if let Some(token) = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .filter(|token| token.starts_with("rdm-"))
+    {
+        return super::managed::enroll(&state, token, &body).await;
+    }
     let session = resolve_bearer_identity(&state, &headers).await?;
 
     // 「Require deployment for new devices」開關：關閉時回 NOT_ENABLED
@@ -1639,7 +1521,7 @@ async fn find_or_create_ab(
     user_id: i64,
 ) -> Result<crate::models::AddressBook, ApiError> {
     if let Some(ab) = sqlx::query_as::<_, crate::models::AddressBook>(
-        "SELECT * FROM address_books WHERE owner_user_id = ? ORDER BY id LIMIT 1",
+        "SELECT * FROM address_books WHERE owner_user_id = ? AND NOT is_named_shared ORDER BY id LIMIT 1",
     )
     .bind(user_id)
     .fetch_optional(&state.pool)
@@ -1656,7 +1538,7 @@ async fn find_or_create_ab(
         .await?;
 
     sqlx::query_as::<_, crate::models::AddressBook>(
-        "SELECT * FROM address_books WHERE owner_user_id = ? ORDER BY id LIMIT 1",
+        "SELECT * FROM address_books WHERE owner_user_id = ? AND NOT is_named_shared ORDER BY id LIMIT 1",
     )
     .bind(user_id)
     .fetch_one(&state.pool)
@@ -1674,28 +1556,52 @@ async fn register_device(state: &AppState, user: &User, body: &LoginRequest) {
     if guid.is_empty() {
         return;
     }
-    // 停用設備：不更新 last_online、不重新指派擁有者，維持停用狀態。
-    if device_is_disabled(&state.pool, &guid).await {
+    let Ok(mut tx) = state.pool.begin().await else {
         return;
-    }
+    };
     let device_info = body.deviceInfo.clone().unwrap_or(json!({}));
     let os = device_info["os"].as_str().unwrap_or("").to_string();
     let platform = device_info["type"].as_str().unwrap_or("client").to_string();
     let name = device_info["name"].as_str().unwrap_or(&guid).to_string();
 
-    let _ = sqlx::query(
+    // 鎖定設備列，讓登入登記與部署票證／受管簽章註冊依序寫入。
+    if sqlx::query(
         "INSERT INTO devices (guid, name, owner_user_id, os, platform, last_online, status)
          VALUES (?, ?, ?, ?, ?, NOW(), 1)
-         ON DUPLICATE KEY UPDATE name = VALUES(name), owner_user_id = VALUES(owner_user_id),
-            os = VALUES(os), platform = VALUES(platform), last_online = NOW()",
+         ON DUPLICATE KEY UPDATE guid = guid",
     )
     .bind(&guid)
     .bind(&name)
     .bind(user.id)
     .bind(&os)
     .bind(&platform)
-    .execute(&state.pool)
-    .await;
+    .execute(&mut *tx)
+    .await
+    .is_err()
+    {
+        return;
+    }
+
+    if sqlx::query(
+        "UPDATE devices d
+         LEFT JOIN managed_devices md ON md.device_id = d.id
+         LEFT JOIN managed_enrollments me ON me.device_id = d.id AND me.expires_at > UTC_TIMESTAMP()
+         SET d.name = ?, d.owner_user_id = ?, d.os = ?, d.platform = ?, d.last_online = NOW()
+         WHERE d.guid = ? AND d.status <> 0
+           AND ((md.device_id IS NULL AND me.device_id IS NULL) OR d.owner_user_id = ?)",
+    )
+    .bind(&name)
+    .bind(user.id)
+    .bind(&os)
+    .bind(&platform)
+    .bind(&guid)
+    .bind(user.id)
+    .execute(&mut *tx)
+    .await
+    .is_ok()
+    {
+        let _ = tx.commit().await;
+    }
 }
 
 #[derive(Default)]
@@ -1813,9 +1719,10 @@ async fn apply_deployment_preset(
 async fn insert_audit(state: &AppState, kind: &str, body: &Value) -> Result<(), ApiError> {
     // RustDesk 在被控端背景服務上傳審計事件，這類請求不帶帳號 JWT。
     // 以事件內的本機 RustDesk ID 對應已登記設備與擁有者。
-    let device = if let Some(guid) = body.get("id").and_then(Value::as_str) {
-        sqlx::query_as::<_, (i64, Option<i64>)>(
-            "SELECT id, owner_user_id FROM devices WHERE guid = ?",
+    let target = audit_id(body.get("id").and_then(Value::as_str));
+    let device = if let Some(guid) = target.as_deref() {
+        sqlx::query_as::<_, (i64, Option<i64>, String)>(
+            "SELECT id, owner_user_id, name FROM devices WHERE guid = ?",
         )
         .bind(guid)
         .fetch_optional(&state.pool)
@@ -1823,9 +1730,9 @@ async fn insert_audit(state: &AppState, kind: &str, body: &Value) -> Result<(), 
     } else {
         None
     };
-    let (device_id, user_id) = device
-        .map(|(device_id, user_id)| (Some(device_id), user_id))
-        .unwrap_or((None, None));
+    let (device_id, user_id, target_name) = device
+        .map(|(device_id, user_id, name)| (Some(device_id), user_id, Some(name)))
+        .unwrap_or((None, None, None));
 
     let action = body
         .get("action")
@@ -1857,20 +1764,47 @@ async fn insert_audit(state: &AppState, kind: &str, body: &Value) -> Result<(), 
         .get("nonce")
         .and_then(Value::as_str)
         .filter(|nonce| !nonce.is_empty());
+    let source_device = audit_id(
+        body.get("peer_id")
+            .and_then(Value::as_str)
+            .or_else(|| body.pointer("/peer/0").and_then(Value::as_str)),
+    );
+    let source_ip = body
+        .get("ip")
+        .and_then(Value::as_str)
+        .and_then(|value| value.parse::<std::net::IpAddr>().ok())
+        .map(|ip| ip.to_string());
+    let primary_auth = body
+        .get("primary_auth")
+        .and_then(Value::as_i64)
+        .filter(|value| (1..=4).contains(value))
+        .map(|value| value as i16);
+    let two_factor = body
+        .get("two_factor")
+        .and_then(Value::as_i64)
+        .filter(|value| (1..=2).contains(value))
+        .map(|value| value as i16);
+    let connection_state = if kind == "conn" {
+        match action.as_str() {
+            "new" => Some("pending"),
+            "close" => Some("ended"),
+            _ if source_device.is_some() => Some("authorized"),
+            _ => None,
+        }
+    } else {
+        None
+    };
     sqlx::query(
-        "INSERT INTO audit_logs (user_id, device_id, kind, action, detail, nonce, note)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
-         ON DUPLICATE KEY UPDATE nonce = VALUES(nonce), note = VALUES(note)",
+        "INSERT INTO audit_logs (user_id, device_id, kind, action, detail, nonce, note,
+                                 source_device, target_device, device_name_snapshot, target_owner_id,
+                                 source_ip, primary_auth, two_factor, connection_state)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE nonce = VALUES(nonce), note = COALESCE(VALUES(note), note)",
     )
-    .bind(user_id)
-    .bind(device_id)
-    .bind(kind)
-    .bind(&action)
-    .bind(&detail)
-    .bind(nonce)
-    .bind(note)
-    .execute(&state.pool)
-    .await?;
+    .bind(user_id).bind(device_id).bind(kind).bind(&action).bind(&detail).bind(nonce).bind(note)
+    .bind(source_device).bind(target).bind(target_name).bind(user_id).bind(source_ip)
+    .bind(primary_auth).bind(two_factor).bind(connection_state)
+    .execute(&state.pool).await?;
     // alarm 事件觸發告警通知（fire-and-forget，不阻擋審計上傳）
     if kind == "alarm" {
         let severity = body.get("typ").and_then(Value::as_i64);
@@ -1885,8 +1819,14 @@ async fn insert_audit(state: &AppState, kind: &str, body: &Value) -> Result<(), 
     Ok(())
 }
 
+fn audit_id(value: Option<&str>) -> Option<String> {
+    value
+        .filter(|value| !value.is_empty() && value.chars().count() <= 64)
+        .map(str::to_owned)
+}
+
 /// 檢查 IP 是否在白名單內。白名單為逗號分隔的 IP 或 CIDR。
-fn ip_allowed(ip: &str, whitelist: &str) -> bool {
+pub(crate) fn ip_allowed(ip: &str, whitelist: &str) -> bool {
     let Ok(parsed) = ip.parse::<std::net::IpAddr>() else {
         return false;
     };
@@ -1910,6 +1850,34 @@ fn ip_allowed(ip: &str, whitelist: &str) -> bool {
     })
 }
 
+pub(crate) fn login_ip_allowed(ip: &str, whitelist: Option<&str>) -> bool {
+    whitelist.is_none_or(|list| list.trim().is_empty() || ip_allowed(ip, list))
+}
+
+pub(crate) async fn require_login_ip(
+    state: &AppState,
+    user: &User,
+    ip: &str,
+) -> Result<(), ApiError> {
+    if login_ip_allowed(ip, user.ip_whitelist.as_deref()) {
+        return Ok(());
+    }
+    Err(deny_login_ip(state, user, ip).await)
+}
+
+pub(crate) async fn deny_login_ip(state: &AppState, user: &User, ip: &str) -> ApiError {
+    let _ = sqlx::query(
+        "INSERT INTO audit_logs (kind, action, detail) VALUES ('alarm', 'ip_whitelist', ?)",
+    )
+    .bind(format!(
+        "Login from {} denied for user '{}' (not in whitelist)",
+        ip, user.name
+    ))
+    .execute(&state.pool)
+    .await;
+    ApiError::forbidden("IP not in whitelist")
+}
+
 /// 驗證 2FA 備用碼。成功則標記該碼為已用（單次有效）。
 /// pub(crate)：Web 後台登入（admin_login）也使用此驗證。
 pub(crate) async fn verify_backup_code(state: &AppState, user_id: i64, code: &str) -> bool {
@@ -1922,231 +1890,16 @@ pub(crate) async fn verify_backup_code(state: &AppState, user_id: i64, code: &st
     .unwrap_or_default();
     for (id, hash) in rows {
         if crate::tfa::verify_code(code, &hash) {
-            let _ = sqlx::query("UPDATE tfa_backup_codes SET used = TRUE WHERE id = ?")
-                .bind(id)
-                .execute(&state.pool)
-                .await;
-            return true;
+            return sqlx::query(
+                "UPDATE tfa_backup_codes SET used = TRUE WHERE id = ? AND NOT used",
+            )
+            .bind(id)
+            .execute(&state.pool)
+            .await
+            .is_ok_and(|result| result.rows_affected() == 1);
         }
     }
     false
-}
-
-// ---------- OIDC 登入流程（瀏覽器 SSO） ----------
-
-/// OIDC state（防 CSRF）的簡易記憶體表。
-/// 個人版單程序，state 存記憶體即可（重啟會清空，可接受）。
-fn oauth_states() -> &'static std::sync::Mutex<std::collections::HashMap<String, i64>> {
-    static STATES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, i64>>> =
-        std::sync::OnceLock::new();
-    STATES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-}
-
-/// 產生隨機 state（base64url）。
-fn random_state() -> String {
-    let mut bytes = [0u8; 24];
-    use rand::Rng;
-    rand::rng().fill_bytes(&mut bytes);
-    use base64::Engine;
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
-}
-
-/// 重導向到 IdP 的 authorize 端點。
-/// ?redirect=<url> 為登入成功後要回到的前端位址（可選，存 state 對照）。
-pub async fn oauth_redirect(
-    State(state): State<AppState>,
-    axum::extract::Query(query): axum::extract::Query<OAuthRedirectQuery>,
-) -> Result<axum::response::Redirect, ApiError> {
-    let oidc = crate::routes::admin_oidc::OidcFull::load(&state.pool).await;
-    if !oidc.is_configured() {
-        return Err(ApiError::bad_request("OIDC 尚未設定"));
-    }
-    // 向 issuer 的 discovery 端點取 authorization_endpoint
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|e| ApiError::internal(format!("HTTP client 失敗: {e}")))?;
-    let disc_url = format!(
-        "{}/.well-known/openid-configuration",
-        oidc.issuer.trim().trim_end_matches('/')
-    );
-    let disc: Value = client
-        .get(&disc_url)
-        .send()
-        .await
-        .map_err(|e| ApiError::bad_request(format!("無法取得 OIDC discovery: {e}")))?
-        .json()
-        .await
-        .map_err(|e| ApiError::bad_request(format!("解析 discovery 失敗: {e}")))?;
-    let auth_ep = disc
-        .get("authorization_endpoint")
-        .and_then(Value::as_str)
-        .ok_or_else(|| ApiError::bad_request("discovery 缺 authorization_endpoint"))?;
-
-    oauth_states()
-        .lock()
-        .unwrap()
-        .retain(|_, created| chrono::Utc::now().timestamp() - *created <= 600);
-    let state_val = random_state();
-    oauth_states()
-        .lock()
-        .unwrap()
-        .insert(state_val.clone(), chrono::Utc::now().timestamp());
-    // redirect_uri 期望為同主機的 /api/oauth/callback；由前端反向代理/host 決定，
-    // 個人版以環境變數 OIDC_REDIRECT_URI 覆寫，缺省用相對路徑（多數 IdP 需絕對位址）。
-    let redirect_uri =
-        std::env::var("OIDC_REDIRECT_URI").unwrap_or_else(|_| "/api/oauth/callback".into());
-    let auth_url = format!(
-        "{}?response_type=code&client_id={}&redirect_uri={}&scope={}&state={}",
-        auth_ep,
-        url_encode(&oidc.client_id),
-        url_encode(&redirect_uri),
-        url_encode(&oidc.scopes),
-        state_val,
-    );
-    let _ = query.redirect; // 個人版：登入後回到前端由前端自行處理，此處略
-    Ok(axum::response::Redirect::temporary(&auth_url))
-}
-
-/// OAuth 回呼：用 code 換 token、取 userinfo、找/建使用者、簽 JWT，
-/// 再將登入資訊交給管理後台完成本機 session 儲存。
-pub async fn oauth_callback(
-    State(state): State<AppState>,
-    axum::extract::Query(query): axum::extract::Query<OAuthCallbackQuery>,
-) -> Result<Html<String>, ApiError> {
-    let oidc = crate::routes::admin_oidc::OidcFull::load(&state.pool).await;
-    if !oidc.is_configured() {
-        return Err(ApiError::bad_request("OIDC 尚未設定"));
-    }
-    let code = query.code.as_deref().unwrap_or("");
-    let state_val = query.state.as_deref().unwrap_or("");
-    if code.is_empty() || state_val.is_empty() {
-        return Err(ApiError::bad_request("缺少 code 或 state"));
-    }
-    // 驗證 state
-    {
-        let mut states = oauth_states().lock().unwrap();
-        if !states.contains_key(state_val) {
-            return Err(ApiError::bad_request("state 不符（可能為 CSRF）"));
-        }
-        states.remove(state_val);
-    }
-
-    // 用 code 換 token
-    let token_url = format!("{}/token", oidc.issuer.trim().trim_end_matches('/'));
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|e| ApiError::internal(format!("HTTP client 失敗: {e}")))?;
-    let redirect_uri =
-        std::env::var("OIDC_REDIRECT_URI").unwrap_or_else(|_| "/api/oauth/callback".into());
-    let token_resp = client
-        .post(&token_url)
-        .form(&[
-            ("grant_type", "authorization_code"),
-            ("code", code),
-            ("client_id", &oidc.client_id),
-            ("client_secret", &oidc.client_secret),
-            ("redirect_uri", &redirect_uri),
-        ])
-        .send()
-        .await
-        .map_err(|e| ApiError::bad_request(format!("換 token 失敗: {e}")))?;
-    let token_json: Value = token_resp
-        .json()
-        .await
-        .map_err(|e| ApiError::bad_request(format!("解析 token 回應失敗: {e}")))?;
-    let access_token = token_json
-        .get("access_token")
-        .and_then(Value::as_str)
-        .ok_or_else(|| ApiError::bad_request("IdP 未回傳 access_token"))?;
-
-    // 取 userinfo
-    let userinfo_url = format!("{}/userinfo", oidc.issuer.trim().trim_end_matches('/'));
-    let userinfo: Value = client
-        .get(&userinfo_url)
-        .bearer_auth(access_token)
-        .send()
-        .await
-        .map_err(|e| ApiError::bad_request(format!("取 userinfo 失敗: {e}")))?
-        .json()
-        .await
-        .map_err(|e| ApiError::bad_request(format!("解析 userinfo 失敗: {e}")))?;
-    let email = userinfo.get("email").and_then(Value::as_str).unwrap_or("");
-    let name = userinfo
-        .get("preferred_username")
-        .or_else(|| userinfo.get("name"))
-        .and_then(Value::as_str)
-        .unwrap_or(email);
-    if email.is_empty() {
-        return Err(ApiError::bad_request("IdP 未回傳 email"));
-    }
-
-    // 依 email 找/建使用者
-    let user: User = match sqlx::query_as("SELECT * FROM users WHERE email = ?")
-        .bind(email)
-        .fetch_optional(&state.pool)
-        .await?
-    {
-        Some(u) => u,
-        None => {
-            let guid = uuid::Uuid::new_v4().to_string();
-            sqlx::query(
-                "INSERT INTO users (guid, name, password_hash, email, display_name, is_admin, status, email_verified)
-                 VALUES (?, ?, '', ?, ?, FALSE, 1, TRUE)",
-            )
-            .bind(&guid)
-            .bind(name)
-            .bind(email)
-            .bind(name)
-            .execute(&state.pool)
-            .await?;
-            sqlx::query_as("SELECT * FROM users WHERE email = ?")
-                .bind(email)
-                .fetch_one(&state.pool)
-                .await?
-        }
-    };
-    if user.status == 0 {
-        return Err(ApiError::forbidden("Account disabled"));
-    }
-    let token = crate::auth::sign_token(
-        &state.cfg.jwt_secret,
-        user.id,
-        user.is_admin,
-        user.token_version,
-        7 * 24 * 3600,
-    )?;
-    let permissions = crate::routes::load_perms(&state.pool, user.id, user.is_admin).await;
-    let payload = json!({
-        "access_token": token,
-        "user": {
-            "name": user.name,
-            "display_name": user.display_name,
-            "is_admin": user.is_admin,
-            "permissions": permissions,
-            "timezone": user.timezone,
-        }
-    })
-    .to_string()
-    .replace('<', "\\u003c");
-    Ok(Html(format!(
-        "<!doctype html><html lang=\"zh-Hant\"><head><meta charset=\"utf-8\"><title>SSO 登入完成</title></head><body><p>SSO 登入完成，正在返回管理主控台…</p><script>sessionStorage.setItem('rustdesk_sso_result', JSON.stringify({payload}));location.replace('/login?sso=1');</script></body></html>"
-    )))
-}
-
-#[derive(serde::Deserialize)]
-pub struct OAuthRedirectQuery {
-    #[serde(default)]
-    pub redirect: Option<String>,
-}
-
-#[derive(serde::Deserialize)]
-pub struct OAuthCallbackQuery {
-    #[serde(default)]
-    pub code: Option<String>,
-    #[serde(default)]
-    pub state: Option<String>,
 }
 
 /// 簡易 URL 編碼（不引入 url crate）。
@@ -2309,7 +2062,7 @@ fn saml_states() -> &'static std::sync::Mutex<std::collections::HashMap<String, 
 /// 產生 SAML AuthnRequest XML（base64 編碼）。
 /// 最小可運作的 AuthnRequest；多數 IdP 接受此格式。
 fn build_authn_request(entity_id: &str, acs_url: &str) -> String {
-    let id = format!("id-{}", random_state());
+    let id = format!("id-{}", super::oidc_login::secret());
     let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ");
     let xml = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -2342,7 +2095,7 @@ pub async fn saml_redirect(
         .lock()
         .unwrap()
         .retain(|_, created| chrono::Utc::now().timestamp() - *created <= 600);
-    let relay = random_state();
+    let relay = super::oidc_login::secret();
     saml_states()
         .lock()
         .unwrap()
@@ -2361,6 +2114,7 @@ pub async fn saml_redirect(
 /// 用 IdP 公鑰驗簽，取 NameID/email 找/建使用者、簽 JWT、回 Html+sessionStorage。
 pub async fn saml_acs(
     State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
     axum::Form(form): axum::Form<SamlAcsForm>,
 ) -> Result<Html<String>, ApiError> {
     let saml = crate::routes::admin_saml::SamlFull::load(&state.pool).await;
@@ -2435,6 +2189,7 @@ pub async fn saml_acs(
     if user.status == 0 {
         return Err(ApiError::forbidden("Account disabled"));
     }
+    require_login_ip(&state, &user, &ip).await?;
     let token = crate::auth::sign_token(
         &state.cfg.jwt_secret,
         user.id,

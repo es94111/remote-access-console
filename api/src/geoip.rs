@@ -100,6 +100,13 @@ impl GeoIpResolver {
         // iso_code 借用 reader 的 buffer，在釋放 guard 前先拷成 owned String。
         country.country.iso_code.map(|s| s.to_uppercase())
     }
+
+    pub async fn lookup_location(&self, ip: IpAddr) -> Option<(f64, f64)> {
+        let guard = self.inner.read().await;
+        let reader = guard.as_ref()?;
+        let city: maxminddb::geoip2::City = reader.lookup(ip).ok()?.decode().ok().flatten()?;
+        Some((city.location.latitude?, city.location.longitude?))
+    }
 }
 
 /// 下載/更新 GeoIP 庫到 `db_path`，並以 `resolver` 載入。

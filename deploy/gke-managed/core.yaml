@@ -1,0 +1,75 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rustdesk-core
+  namespace: rustdesk
+spec:
+  template:
+    spec:
+      containers:
+        - name: rustdesk-server
+          image: registry.example.com/rustdesk/managed-core:replace-me
+          workingDir: /data
+          command: ["hbbs", "-k", "_"]
+          ports:
+            - $patch: replace
+            - { name: hbbs-nat, containerPort: 21115, protocol: TCP }
+            - { name: hbbs-tcp, containerPort: 21116, protocol: TCP }
+            - { name: hbbs-udp, containerPort: 21116, protocol: UDP }
+          startupProbe:
+            $patch: replace
+            tcpSocket:
+              port: 21116
+          readinessProbe:
+            $patch: replace
+            tcpSocket:
+              port: 21116
+          livenessProbe:
+            $patch: replace
+            tcpSocket:
+              port: 21116
+          env:
+            - name: RUSTDESK_MANAGED_MODE
+              value: "1"
+            - name: RUSTDESK_CORE_API
+              value: http://api:21114
+            - name: RUSTDESK_CORE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: rustdesk-managed-secrets
+                  key: RUSTDESK_CORE_TOKEN
+        - name: hbbr
+          image: registry.example.com/rustdesk/managed-core:replace-me
+          command: ["hbbr", "-k", "$(HBBS_PUBLIC_KEY)"]
+          env:
+            - name: RUSTDESK_MANAGED_MODE
+              value: "1"
+            - name: RUSTDESK_CORE_API
+              value: http://api:21114
+            - name: RUSTDESK_CORE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: rustdesk-managed-secrets
+                  key: RUSTDESK_CORE_TOKEN
+            - name: RUSTDESK_RELAY_PUBLIC_HOST
+              valueFrom:
+                configMapKeyRef:
+                  name: rustdesk-config
+                  key: RELAY_SERVER
+            - name: HBBS_PUBLIC_KEY
+              valueFrom:
+                configMapKeyRef:
+                  name: rustdesk-config
+                  key: HBBS_PUBLIC_KEY
+          ports:
+            - name: hbbr-tcp
+              containerPort: 21117
+          readinessProbe:
+            tcpSocket:
+              port: 21117
+          livenessProbe:
+            tcpSocket:
+              port: 21117
+          resources:
+            requests: { cpu: 250m, memory: 256Mi }
+            limits: { cpu: 250m, memory: 256Mi }

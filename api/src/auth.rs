@@ -10,6 +10,8 @@ pub struct Claims {
     pub is_admin: bool,
     pub ver: i32,   // token_version，強制登出時遞增使舊 token 失效
     pub exp: usize, // 過期時間 (epoch secs)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sso_reauth_until: Option<i64>,
 }
 
 /// 密碼 hash（argon2id）。salt 由 argon2 自動產生。
@@ -35,12 +37,24 @@ pub fn sign_token(
     ver: i32,
     ttl_secs: usize,
 ) -> anyhow::Result<String> {
+    sign_session(secret, user_id, is_admin, ver, ttl_secs, None)
+}
+
+pub(crate) fn sign_session(
+    secret: &str,
+    user_id: i64,
+    is_admin: bool,
+    ver: i32,
+    ttl_secs: usize,
+    sso_reauth_until: Option<i64>,
+) -> anyhow::Result<String> {
     let exp = chrono::Utc::now().timestamp() as usize + ttl_secs;
     let claims = Claims {
         sub: user_id,
         is_admin,
         ver,
         exp,
+        sso_reauth_until,
     };
     let key = EncodingKey::from_secret(secret.as_bytes())
         .map_err(|e| anyhow::anyhow!("jwt encode: {e}"))?;

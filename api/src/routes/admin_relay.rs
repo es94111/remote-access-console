@@ -47,6 +47,7 @@ pub struct RelayConfigOut {
     pub servers: Vec<RelayServer>,
     /// 給 hbbs 的 `-r` 啟動參數（逗號分隔 host:port）
     pub hbbs_command: String,
+    health: Vec<Probe>,
 }
 
 /// 中繼伺服器設定（寫入）。
@@ -70,11 +71,32 @@ pub async fn load_relay_servers(pool: &sqlx::MySqlPool) -> Vec<RelayServer> {
 
 /// 將一台中繼轉成 `host` 或 `host:port` 字串（預設埠省略）。
 pub fn relay_host_str(s: &RelayServer) -> String {
+    let host = s.host.trim_matches(['[', ']']);
+    if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        return format!("[{host}]:{}", s.port);
+    }
     if s.port == DEFAULT_RELAY_PORT {
         s.host.clone()
     } else {
         format!("{}:{}", s.host, s.port)
     }
+}
+
+pub(crate) async fn is_live(state: &AppState, address: &str) -> bool {
+    if !live_relay_servers(state)
+        .await
+        .iter()
+        .any(|server| relay_host_str(server) == address)
+    {
+        return false;
+    }
+    state
+        .relay_health
+        .status
+        .read()
+        .await
+        .get(address)
+        .is_some_and(|probe| probe.online)
 }
 
 /// 產生 hbbs 的 `-r` 啟動參數（逗號分隔 host:port）。
@@ -174,6 +196,14 @@ pub async fn get_relay_config(
     Ok(Json(RelayConfigOut {
         hbbs_command: hbbs_command(&servers),
         servers,
+        health: state
+            .relay_health
+            .status
+            .read()
+            .await
+            .values()
+            .cloned()
+            .collect(),
     }))
 }
 
@@ -188,8 +218,8 @@ pub async fn set_relay_config(
     let mut servers = Vec::with_capacity(body.servers.len());
     for s in body.servers {
         let host = s.host.trim().to_string();
-        if host.is_empty() {
-            return Err(ApiError::bad_request("中繼伺服器主機不能為空"));
+        if !valid_host(&host) {
+            return Err(ApiError::bad_request("請輸入有效的中繼主機名稱或 IP"));
         }
         if s.port == 0 {
             return Err(ApiError::bad_request("中繼伺服器埠需在 1–65535 之間"));
@@ -214,6 +244,14 @@ pub async fn set_relay_config(
     Ok(Json(RelayConfigOut {
         hbbs_command: hbbs_command(&servers),
         servers,
+        health: state
+            .relay_health
+            .status
+            .read()
+            .await
+            .values()
+            .cloned()
+            .collect(),
     }))
 }
 
@@ -281,4 +319,187 @@ pub async fn refresh_geoip_config(
         }
         Err(e) => Err(ApiError::internal(format!("GeoIP 庫更新失敗: {e}"))),
     }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct RelayHealth {
+    status: std::sync::Arc<tokio::sync::RwLock<std::collections::HashMap<String, Probe>>>,
+    city: crate::geoip::GeoIpResolver,
+}
+
+#[derive(Clone, Serialize)]
+struct Probe {
+    address: String,
+    online: bool,
+    latency_ms: Option<u64>,
+    #[serde(skip)]
+    ip: Option<std::net::IpAddr>,
+}
+
+async fn live_relay_servers(state: &AppState) -> Vec<RelayServer> {
+    let mut configured = load_relay_servers(&state.pool).await;
+    if configured.is_empty() && !state.cfg.relay_host.is_empty() {
+        if let Ok(url) = reqwest::Url::parse(&format!("tcp://{}", state.cfg.relay_host)) {
+            if let Some(host) = url.host_str() {
+                configured.push(RelayServer {
+                    host: host.to_owned(),
+                    port: url.port().unwrap_or(21117),
+                    note: String::new(),
+                    region: String::new(),
+                });
+            }
+        }
+    }
+    configured
+}
+
+pub async fn probe_loop(state: AppState) {
+    if state.core_token.is_none() {
+        return;
+    }
+    if let Some(city_db) =
+        std::env::var_os("RUSTDESK_GEOIP_CITY_DB").filter(|path| !path.is_empty())
+    {
+        if let Err(error) = state
+            .relay_health
+            .city
+            .load(std::path::Path::new(&city_db))
+            .await
+        {
+            tracing::warn!(%error, "載入中繼城市 GeoIP 失敗");
+        }
+    }
+    let mut timer = tokio::time::interval(std::time::Duration::from_secs(5));
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        timer.tick().await;
+        let mut jobs = tokio::task::JoinSet::new();
+        for server in live_relay_servers(&state).await {
+            jobs.spawn(probe(server));
+        }
+        let mut status = std::collections::HashMap::new();
+        while let Some(result) = jobs.join_next().await {
+            if let Ok(probe) = result {
+                status.insert(probe.address.clone(), probe);
+            }
+        }
+        *state.relay_health.status.write().await = status;
+    }
+}
+
+fn valid_host(host: &str) -> bool {
+    let host = host.trim_matches(['[', ']']);
+    host.parse::<std::net::IpAddr>().is_ok()
+        || (!host.is_empty()
+            && host.len() < 254
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)))
+}
+
+async fn probe(server: RelayServer) -> Probe {
+    let address = relay_host_str(&server);
+    let host = server.host.trim_matches(['[', ']']);
+    let started = std::time::Instant::now();
+    let ip = if valid_host(host) {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            tokio::net::TcpStream::connect((host, server.port)),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .and_then(|stream| stream.peer_addr().ok())
+        .map(|addr| addr.ip())
+    } else {
+        None
+    };
+    Probe {
+        address,
+        online: ip.is_some(),
+        latency_ms: ip.map(|_| started.elapsed().as_millis() as u64),
+        ip,
+    }
+}
+
+pub(crate) async fn pick_live(
+    state: &AppState,
+    device: &str,
+    source_ip: std::net::IpAddr,
+) -> Option<String> {
+    let (group_region, target_ip): (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT dg.relay_region, md.last_ip FROM devices d
+         LEFT JOIN device_groups dg ON dg.id = d.device_group_id
+         LEFT JOIN managed_devices md ON md.device_id = d.id WHERE d.guid = ?",
+    )
+    .bind(device)
+    .fetch_optional(&state.pool)
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_default();
+    let target = target_ip.and_then(|ip| ip.parse().ok());
+    let source_point = state.relay_health.city.lookup_location(source_ip).await;
+    let target_point = match target {
+        Some(ip) => state.relay_health.city.lookup_location(ip).await,
+        None => None,
+    };
+    let (source_country, target_country) = tokio::join!(
+        async { state.geoip.lookup_country(&source_ip.to_string()).await },
+        async {
+            if let Some(ip) = target {
+                state.geoip.lookup_country(&ip.to_string()).await
+            } else {
+                None
+            }
+        }
+    );
+    let mut ranked = Vec::new();
+    let status = state.relay_health.status.read().await.clone();
+    for (index, configured) in live_relay_servers(state).await.into_iter().enumerate() {
+        let address = relay_host_str(&configured);
+        let Some(probe) = status.get(&address).filter(|probe| probe.online) else {
+            continue;
+        };
+        let in_group = group_region.as_deref().is_some_and(|region| {
+            !region.is_empty() && region.eq_ignore_ascii_case(&configured.region)
+        });
+        let point = match probe.ip {
+            Some(ip) => state.relay_health.city.lookup_location(ip).await,
+            None => None,
+        };
+        let distance = match (source_point, target_point, point) {
+            (Some(source), Some(target), Some(relay)) => {
+                distance_score(source, relay) + distance_score(target, relay)
+            }
+            (Some(endpoint), None, Some(relay)) | (None, Some(endpoint), Some(relay)) => {
+                distance_score(endpoint, relay)
+            }
+            _ => f64::INFINITY,
+        };
+        let country_matches = [source_country.as_deref(), target_country.as_deref()]
+            .into_iter()
+            .flatten()
+            .filter(|country| country.eq_ignore_ascii_case(&configured.region))
+            .count();
+        ranked.push((!in_group, distance, country_matches, index, address));
+    }
+    ranked
+        .into_iter()
+        .min_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then(a.1.total_cmp(&b.1))
+                .then(b.2.cmp(&a.2))
+                .then(a.3.cmp(&b.3))
+        })
+        .map(|item| item.4)
+}
+
+fn distance_score(a: (f64, f64), b: (f64, f64)) -> f64 {
+    let lat_a = a.0.to_radians();
+    let lat_b = b.0.to_radians();
+    let d_lat = (lat_a - lat_b) / 2.0;
+    let d_lon = (a.1 - b.1).to_radians() / 2.0;
+    let h = d_lat.sin().powi(2) + lat_a.cos() * lat_b.cos() * d_lon.sin().powi(2);
+    2.0 * h.clamp(0.0, 1.0).sqrt().asin()
 }

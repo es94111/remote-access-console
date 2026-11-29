@@ -26,7 +26,7 @@ pub async fn seed_admin(pool: &MySqlPool, cfg: &Config) -> anyhow::Result<()> {
     ensure_admin(pool, cfg).await
 }
 
-async fn run_migrations(pool: &MySqlPool) -> anyhow::Result<()> {
+pub(crate) async fn run_migrations(pool: &MySqlPool) -> anyhow::Result<()> {
     sqlx::query(
         r#"
         CREATE TABLE IF NOT EXISTS users (
@@ -81,6 +81,7 @@ async fn run_migrations(pool: &MySqlPool) -> anyhow::Result<()> {
             owner_user_id INT,
             note TEXT,
             is_shared BOOLEAN NOT NULL DEFAULT FALSE,
+            is_named_shared BOOLEAN NOT NULL DEFAULT FALSE,
             password VARCHAR(255) NOT NULL DEFAULT '',
             created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY (owner_user_id) REFERENCES users(id) ON DELETE CASCADE
@@ -90,13 +91,21 @@ async fn run_migrations(pool: &MySqlPool) -> anyhow::Result<()> {
     .execute(pool)
     .await?;
 
+    ensure_column(
+        pool,
+        "address_books",
+        "is_named_shared",
+        "ADD COLUMN is_named_shared BOOLEAN NOT NULL DEFAULT FALSE",
+    )
+    .await?;
+
     // peers 存通訊錄內容。data 以 JSON 字串儲存（對應用戶端 ab 的雙重編碼結構）
     sqlx::query(
         r#"
         CREATE TABLE IF NOT EXISTS peers (
             id INT AUTO_INCREMENT PRIMARY KEY,
             ab_id INT NOT NULL UNIQUE,
-            data TEXT NOT NULL,
+            data MEDIUMTEXT NOT NULL,
             updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
             FOREIGN KEY (ab_id) REFERENCES address_books(id) ON DELETE CASCADE
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
@@ -104,6 +113,18 @@ async fn run_migrations(pool: &MySqlPool) -> anyhow::Result<()> {
     )
     .execute(pool)
     .await?;
+
+    let peer_data_type: String = sqlx::query_scalar(
+        "SELECT DATA_TYPE FROM information_schema.COLUMNS
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'peers' AND COLUMN_NAME = 'data'",
+    )
+    .fetch_one(pool)
+    .await?;
+    if peer_data_type == "text" {
+        sqlx::query("ALTER TABLE peers MODIFY data MEDIUMTEXT NOT NULL")
+            .execute(pool)
+            .await?;
+    }
 
     sqlx::query(
         r#"
@@ -119,6 +140,84 @@ async fn run_migrations(pool: &MySqlPool) -> anyhow::Result<()> {
             UNIQUE KEY uq_audit_nonce (nonce)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
         "#,
+    )
+    .execute(pool)
+    .await?;
+
+    for (column, ddl) in [
+        ("controller_name", "ADD COLUMN controller_name VARCHAR(128)"),
+        ("source_device", "ADD COLUMN source_device VARCHAR(64)"),
+        ("target_device", "ADD COLUMN target_device VARCHAR(64)"),
+        (
+            "device_name_snapshot",
+            "ADD COLUMN device_name_snapshot VARCHAR(128)",
+        ),
+        ("target_owner_id", "ADD COLUMN target_owner_id INT"),
+        ("source_ip", "ADD COLUMN source_ip VARCHAR(45)"),
+        ("primary_auth", "ADD COLUMN primary_auth SMALLINT"),
+        ("two_factor", "ADD COLUMN two_factor SMALLINT"),
+        (
+            "connection_state",
+            "ADD COLUMN connection_state VARCHAR(24)",
+        ),
+        ("connection_ref", "ADD COLUMN connection_ref VARCHAR(64)"),
+    ] {
+        ensure_column(pool, "audit_logs", column, ddl).await?;
+    }
+
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS client_login_challenges (
+            proof_hash CHAR(64) PRIMARY KEY,
+            user_id INT NOT NULL,
+            auth_version INT NOT NULL,
+            device_hash CHAR(64) NOT NULL,
+            method VARCHAR(16) NOT NULL,
+            expires_at DATETIME NOT NULL,
+            INDEX idx_client_login_challenges_expiry (expires_at),
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS oidc_login_flows (
+            state_hash CHAR(64) PRIMARY KEY,
+            poll_hash CHAR(64) UNIQUE,
+            device_id VARCHAR(64),
+            device_uuid VARCHAR(128),
+            verifier VARCHAR(64) NOT NULL,
+            nonce VARCHAR(64) NOT NULL,
+            expires_at DATETIME NOT NULL,
+            started BOOLEAN NOT NULL DEFAULT FALSE,
+            consumed BOOLEAN NOT NULL DEFAULT FALSE,
+            user_id INT,
+            auth_version INT,
+            INDEX idx_oidc_expiry (expires_at)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+    )
+    .execute(pool)
+    .await?;
+    ensure_column(
+        pool,
+        "oidc_login_flows",
+        "mfa_hash",
+        "ADD COLUMN mfa_hash CHAR(64) UNIQUE",
+    )
+    .await?;
+    ensure_column(
+        pool,
+        "oidc_login_flows",
+        "mfa_kind",
+        "ADD COLUMN mfa_kind VARCHAR(8)",
+    )
+    .await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS oidc_accounts (
+            identity_hash CHAR(64) PRIMARY KEY,
+            user_id INT NOT NULL,
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
     )
     .execute(pool)
     .await?;
@@ -244,7 +343,16 @@ async fn run_migrations(pool: &MySqlPool) -> anyhow::Result<()> {
             "ADD COLUMN token_version INT NOT NULL DEFAULT 0",
         ),
         ("ip_whitelist", "ADD COLUMN ip_whitelist TEXT"),
+        (
+            "ldap_user_name",
+            "ADD COLUMN ldap_user_name VARCHAR(128) NOT NULL DEFAULT ''",
+        ),
         ("tfa_enabled_at", "ADD COLUMN tfa_enabled_at DATETIME"),
+        (
+            "tfa_pending_secret",
+            "ADD COLUMN tfa_pending_secret VARCHAR(64)",
+        ),
+        ("tfa_pending_until", "ADD COLUMN tfa_pending_until DATETIME"),
         (
             "timezone",
             "ADD COLUMN timezone VARCHAR(64) NOT NULL DEFAULT ''",
@@ -431,6 +539,17 @@ async fn run_migrations(pool: &MySqlPool) -> anyhow::Result<()> {
     .execute(pool)
     .await?;
 
+    for (column, ddl) in [
+        ("created_by_user_id", "ADD COLUMN created_by_user_id INT"),
+        (
+            "mail_state",
+            "ADD COLUMN mail_state VARCHAR(16) NOT NULL DEFAULT 'unsent'",
+        ),
+        ("mail_updated_at", "ADD COLUMN mail_updated_at DATETIME"),
+    ] {
+        ensure_column(pool, "invites", column, ddl).await?;
+    }
+
     // Email 驗證碼：登入驗證與通知用，單次有效
     sqlx::query(
         r#"
@@ -538,6 +657,14 @@ async fn run_migrations(pool: &MySqlPool) -> anyhow::Result<()> {
     .execute(pool)
     .await?;
 
+    ensure_column(
+        pool,
+        "control_roles",
+        "enabled",
+        "ADD COLUMN enabled BOOLEAN NOT NULL DEFAULT TRUE",
+    )
+    .await?;
+
     // 每人一個控制角色
     sqlx::query(
         r#"
@@ -559,7 +686,7 @@ async fn run_migrations(pool: &MySqlPool) -> anyhow::Result<()> {
         "clipboard": "default", "file_transfer": "default", "audio": "default",
         "camera": "default", "terminal": "default", "tcp_tunnel": "default",
         "remote_restart": "default", "record_session": "default",
-        "block_user_input": "default", "remote_config_modification": "default"
+        "block_user_input": "default", "remote_config_modification": "default", "privacy_mode": "default"
     })
     .to_string();
     for name in ["Default", "Not Logged"] {
@@ -596,6 +723,32 @@ async fn run_migrations(pool: &MySqlPool) -> anyhow::Result<()> {
     )
     .execute(pool)
     .await?;
+
+    crate::routes::managed::migrate(pool).await?;
+    for column in ["strategy_expected", "strategy_applied"] {
+        let ddl = format!("ADD COLUMN {column} CHAR(64)");
+        ensure_column(pool, "managed_devices", column, &ddl).await?;
+    }
+    crate::routes::client_builds::migrate(pool).await?;
+    if sqlx::query_scalar::<_, String>(
+        "SELECT svalue FROM settings WHERE skey = 'audit_snapshot_migration_v1'",
+    )
+    .fetch_optional(pool)
+    .await?
+    .is_none()
+    {
+        sqlx::query(
+            "UPDATE audit_logs a JOIN devices d ON d.id = a.device_id
+             SET a.target_device = COALESCE(a.target_device, d.guid),
+                 a.device_name_snapshot = COALESCE(a.device_name_snapshot, NULLIF(d.name, '')),
+                 a.target_owner_id = COALESCE(a.target_owner_id, a.user_id)
+             WHERE a.kind IN ('conn', 'file', 'alarm') AND a.target_device IS NULL",
+        )
+        .execute(pool)
+        .await?;
+        sqlx::query("INSERT IGNORE INTO settings (skey, svalue) VALUES ('audit_snapshot_migration_v1', 'true')")
+            .execute(pool).await?;
+    }
 
     Ok(())
 }

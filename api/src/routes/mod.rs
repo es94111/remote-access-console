@@ -20,6 +20,9 @@ pub mod admin_strategies;
 pub mod admin_tfa;
 pub mod admin_users;
 pub mod client;
+pub mod client_builds;
+pub mod managed;
+mod oidc_login;
 
 use axum::extract::{FromRef, FromRequestParts};
 use axum::http::request::Parts;
@@ -27,11 +30,11 @@ use axum::http::StatusCode;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::MySqlPool;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use crate::auth::{verify_token, Claims};
 use crate::config::Config;
 use crate::error::ApiError;
-use crate::models::User;
 
 /// 管理員登入（給 Web 後台用）。路徑 /api/admin/login。
 /// 2FA 續接：若使用者已啟用 TOTP，第一次登入回 type:"tfa_required"，
@@ -52,26 +55,13 @@ pub struct AdminLoginReq {
 
 pub async fn admin_login(
     axum::extract::State(state): axum::extract::State<AppState>,
+    ClientIp(ip): ClientIp,
     axum::Json(body): axum::Json<AdminLoginReq>,
 ) -> Result<axum::Json<Value>, ApiError> {
-    let user: Option<User> = sqlx::query_as("SELECT * FROM users WHERE name = ?")
-        .bind(&body.username)
-        .fetch_optional(&state.pool)
-        .await?;
-    let user = match user {
-        Some(u) => u,
-        None => {
-            // 暴力破解偵測：記錄失敗登入（與 /api/login 一致）
-            client::detect_brute_force(&state, &body.username).await;
-            return Err(ApiError::bad_request("使用者名稱或密碼錯誤"));
-        }
-    };
-
-    if !crate::auth::verify_password(&body.password, &user.password_hash) {
-        // 暴力破解偵測：記錄失敗登入（與 /api/login 一致）
+    let Some(user) = admin_ldap::authenticate(&state, &body.username, &body.password).await? else {
         client::detect_brute_force(&state, &body.username).await;
         return Err(ApiError::bad_request("使用者名稱或密碼錯誤"));
-    }
+    };
     // 登入策略：失敗次數限制（與 /api/login 一致）
     if client::check_login_locked(&state, &body.username).await {
         return Err(ApiError::forbidden(
@@ -81,13 +71,10 @@ pub async fn admin_login(
     if user.status == 0 {
         return Err(ApiError::forbidden("Account disabled"));
     }
+    client::require_login_ip(&state, &user, &ip).await?;
 
     // TOTP 強制：若管理員已啟用強制，未啟用 2FA 的使用者登入被拒（與 /api/login 一致）
-    let tfa_enforced = admin_settings::get_setting(&state.pool, "tfa_enforced")
-        .await
-        .and_then(|s| s.parse::<bool>().ok())
-        .unwrap_or(false);
-    if tfa_enforced && !user.tfa_enabled {
+    if client::tfa_enforced(&state).await && !user.tfa_enabled {
         return Err(ApiError::forbidden(
             "Two-factor authentication required, please enable 2FA first",
         ));
@@ -192,14 +179,26 @@ pub struct AppState {
     pub pool: MySqlPool,
     pub cfg: Config,
     pub geoip: crate::geoip::GeoIpResolver,
+    pub(crate) relay_health: admin_relay::RelayHealth,
+    pub(crate) core_token: Option<String>,
+    pub(crate) build_storage: Option<client_builds::BuildStorage>,
 }
 
 impl AppState {
     pub fn new(pool: MySqlPool, cfg: Config) -> Self {
+        let core_token = cfg
+            .core_token
+            .as_ref()
+            .filter(|token| token.trim() == *token && token.len() >= 32)
+            .cloned();
+        let build_storage = client_builds::BuildStorage::from_config(&cfg);
         Self {
             pool,
             cfg,
             geoip: crate::geoip::GeoIpResolver::new(),
+            relay_health: admin_relay::RelayHealth::default(),
+            core_token,
+            build_storage,
         }
     }
 }
@@ -212,12 +211,16 @@ pub fn build_router(state: AppState) -> axum::Router {
         // 管理員登入
         .route("/api/admin/login", post(admin_login))
         // 用戶端相容端點
-        .route("/api/login-options", get(client::login_options))
+        .route("/api/login-options", get(oidc_login::native_options))
+        .route("/api/admin/login-options", get(client::login_options))
         .route("/api/login", post(client::login))
         .route("/api/login/email-code", post(client::send_email_code))
         // OIDC 登入流程
-        .route("/api/oauth/redirect", get(client::oauth_redirect))
-        .route("/api/oauth/callback", get(client::oauth_callback))
+        .route("/api/oauth/redirect", get(oidc_login::browser_start))
+        .route("/api/oauth/callback", get(oidc_login::callback))
+        .route("/api/oauth/mfa", post(oidc_login::complete_mfa))
+        .route("/api/oidc/auth", post(oidc_login::native_start))
+        .route("/api/oidc/auth-query", get(oidc_login::native_query))
         .route("/api/logout", post(client::logout))
         .route("/api/currentUser", post(client::current_user))
         .route("/api/ab/get", post(client::ab_get))
@@ -234,8 +237,43 @@ pub fn build_router(state: AppState) -> axum::Router {
         .route("/api/record", post(client::record))
         .route("/api/plugin-sign", post(client::plugin_sign))
         .route("/api/client-config", get(client::client_config))
+        .route(
+            "/api/admin/client-builds",
+            get(client_builds::list).post(client_builds::create),
+        )
+        .route(
+            "/api/admin/client-builds/{id}/download",
+            get(client_builds::download),
+        )
+        .route(
+            "/api/internal/client-builds/claim",
+            post(client_builds::claim),
+        )
+        .route(
+            "/api/internal/client-builds/{id}/artifact",
+            get(client_builds::receipt).put(client_builds::upload),
+        )
+        .route(
+            "/api/internal/client-builds/{id}/failure",
+            post(client_builds::failure),
+        )
         .route("/api/devices/cli", post(client::devices_cli))
         .route("/api/devices/deploy", post(client::devices_deploy))
+        .route("/api/admin/device-enrollment", post(managed::issue_ticket))
+        .route("/api/managed/heartbeat", post(managed::heartbeat))
+        .route("/api/managed/event", post(managed::event))
+        .route("/api/admin/sessions", get(managed::list_sessions))
+        .route(
+            "/api/admin/sessions/{id}/disconnect",
+            post(managed::disconnect),
+        )
+        .route("/api/internal/core/register", post(managed::core_register))
+        .route(
+            "/api/internal/core/authorize",
+            post(managed::core_authorize),
+        )
+        .route("/api/internal/core/relay", post(managed::relay_admission))
+        .route("/api/internal/core/relay-link", post(managed::relay_link))
         .route("/api/audit/conn", post(client::audit_conn))
         .route("/api/audit/file", post(client::audit_file))
         .route("/api/audit/alarm", post(client::audit_alarm))
@@ -323,6 +361,15 @@ pub fn build_router(state: AppState) -> axum::Router {
             get(admin_ab::peers).post(admin_ab::client_peers),
         )
         .route("/api/admin/ab/all", get(admin_ab::all_profiles))
+        .route("/api/admin/ab", post(admin_ab::create_shared))
+        .route(
+            "/api/admin/ab/{guid}",
+            axum::routing::patch(admin_ab::update_shared).delete(admin_ab::delete_shared),
+        )
+        .route(
+            "/api/admin/ab/{guid}/peers/import",
+            post(admin_ab::import_devices),
+        )
         .route(
             "/api/admin/ab/{guid}/permissions",
             get(admin_ab::list_permissions),
@@ -371,6 +418,10 @@ pub fn build_router(state: AppState) -> axum::Router {
         .route(
             "/api/admin/invites/{token}",
             delete(admin_invites::revoke_invite),
+        )
+        .route(
+            "/api/admin/invites/{token}/send",
+            post(admin_invites::send_invite),
         )
         .route("/api/invite/register", post(admin_invites::register))
         // 管理角色
@@ -614,6 +665,12 @@ pub fn build_router(state: AppState) -> axum::Router {
             "/api/admin/me/timezone",
             get(admin_me::get_my_timezone).post(admin_me::set_my_timezone),
         )
+        .route(
+            "/api/admin/me/tfa",
+            get(admin_me::my_tfa).delete(admin_me::disable_my_tfa),
+        )
+        .route("/api/admin/me/tfa/prepare", post(admin_me::prepare_my_tfa))
+        .route("/api/admin/me/tfa/confirm", post(admin_me::confirm_my_tfa))
         // Health check（公開，探活用）
         .route("/api/health", get(admin_settings::health_check))
         .with_state(state)
@@ -717,23 +774,51 @@ where
     }
 }
 
-/// 用戶端 IP 萃取器。優先取 ConnectInfo（真實 socket），
-/// 若無（如測試用 oneshot 直接呼叫）則回退到預設 IP，避免 500。
+/// 由 TCP 來源和受信任的反向代理推導用戶端 IP。
 pub struct ClientIp(pub String);
 
 impl<S> FromRequestParts<S> for ClientIp
 where
+    AppState: FromRef<S>,
     S: Send + Sync,
 {
     type Rejection = ApiError;
 
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        let ip = parts
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let mut ip = parts
             .extensions
-            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-            .map(|ci| ci.0.ip().to_string())
-            .unwrap_or_else(|| "0.0.0.0".to_string());
-        Ok(Self(ip))
+            .get::<axum::extract::ConnectInfo<SocketAddr>>()
+            .map(|ci| ci.0.ip().to_canonical())
+            .unwrap_or(Ipv4Addr::UNSPECIFIED.into());
+        let app_state = AppState::from_ref(state);
+        let trusted = |address| {
+            app_state
+                .cfg
+                .trusted_proxy_cidrs
+                .iter()
+                .any(|net| net.contains(&address))
+        };
+        if trusted(ip) {
+            let headers: Vec<_> = parts.headers.get_all("x-forwarded-for").iter().collect();
+            let invalid = || ApiError::bad_request("代理提供的來源 IP 格式無效");
+            // Inspect the hops nearest to the API first. A client can supply the prefix.
+            for header in headers.into_iter().rev() {
+                if !trusted(ip) {
+                    break;
+                }
+                for hop in header.to_str().map_err(|_| invalid())?.rsplit(',') {
+                    if !trusted(ip) {
+                        return Ok(Self(ip.to_string()));
+                    }
+                    ip = hop
+                        .trim()
+                        .parse::<IpAddr>()
+                        .map_err(|_| invalid())?
+                        .to_canonical();
+                }
+            }
+        }
+        Ok(Self(ip.to_string()))
     }
 }
 
@@ -804,11 +889,24 @@ impl Session {
                 if !tp.iter().any(|p| p == perm) {
                     return Err(ApiError::forbidden("Insufficient permission"));
                 }
+                require_perm(pool, self.sub, self.is_admin, perm).await?;
                 return Ok(tp.clone());
             }
             // 空權限 token：沿用建立者權限（向後相容）。
         }
         require_perm(pool, self.sub, self.is_admin, perm).await
+    }
+
+    /// 已有 JWT 依原有權限，API token 必須針對新增的操作明示授權。
+    pub async fn require_explicit_perm(
+        &self,
+        pool: &MySqlPool,
+        perm: &str,
+    ) -> Result<Vec<String>, ApiError> {
+        if self.token_perms.as_ref().is_some_and(Vec::is_empty) {
+            return Err(ApiError::forbidden("API Token 需具備此操作的明示權限"));
+        }
+        self.require_perm(pool, perm).await
     }
 
     /// 依角色範圍檢查資源（與 `require_user_in_scope` / `require_device_in_scope` 同語意，
@@ -1036,6 +1134,46 @@ pub async fn require_user_in_scope(
     }
 }
 
+#[derive(sqlx::FromRow)]
+struct DeviceScopeTarget {
+    id: i64,
+    owner_user_id: Option<i64>,
+    device_group_id: Option<i64>,
+    owner_group_id: Option<i64>,
+}
+
+impl DeviceScopeTarget {
+    const SELECT: &str =
+        "SELECT d.id, d.owner_user_id, d.device_group_id, u.group_id AS owner_group_id
+         FROM devices d LEFT JOIN users u ON u.id = d.owner_user_id WHERE d.guid = ?";
+
+    fn require_scope(&self, scope: &ScopeInfo, actor_id: i64) -> Result<i64, ApiError> {
+        let has_explicit_scope = scope.has_individual
+            || !scope.device_group_ids.is_empty()
+            || !scope.user_group_ids.is_empty()
+            || scope.include_unassigned;
+        let own_allowed =
+            self.owner_user_id == Some(actor_id) && (scope.has_individual || !has_explicit_scope);
+        let device_group_allowed = self
+            .device_group_id
+            .is_some_and(|id| scope.device_group_ids.contains(&id));
+        let owner_group_allowed = self
+            .owner_group_id
+            .is_some_and(|id| scope.user_group_ids.contains(&id));
+        let unassigned_allowed = self.owner_user_id.is_none() && scope.include_unassigned;
+        if scope.has_global
+            || own_allowed
+            || device_group_allowed
+            || owner_group_allowed
+            || unassigned_allowed
+        {
+            Ok(self.id)
+        } else {
+            Err(ApiError::forbidden("Insufficient permission"))
+        }
+    }
+}
+
 /// 確認目標設備位於目前委派角色可管理的 scope。
 pub async fn require_device_in_scope(
     pool: &MySqlPool,
@@ -1043,41 +1181,13 @@ pub async fn require_device_in_scope(
     is_admin: bool,
     target_guid: &str,
 ) -> Result<i64, ApiError> {
-    type DeviceScopeTarget = (i64, Option<i64>, Option<i64>, Option<i64>);
-    let target: Option<DeviceScopeTarget> = sqlx::query_as(
-        "SELECT d.id, d.owner_user_id, d.device_group_id, u.group_id
-         FROM devices d
-         LEFT JOIN users u ON u.id = d.owner_user_id
-         WHERE d.guid = ?",
-    )
-    .bind(target_guid)
-    .fetch_optional(pool)
-    .await?;
-    let Some((target_id, owner_user_id, device_group_id, owner_group_id)) = target else {
-        return Err(ApiError::not_found("設備不存在"));
-    };
-    if is_admin {
-        return Ok(target_id);
-    }
-    let scope = load_scope(pool, actor_id, false).await;
-    if scope.has_global {
-        return Ok(target_id);
-    }
-    let has_explicit_scope = scope.has_individual
-        || !scope.device_group_ids.is_empty()
-        || !scope.user_group_ids.is_empty()
-        || scope.include_unassigned;
-    let own_allowed =
-        owner_user_id == Some(actor_id) && (scope.has_individual || !has_explicit_scope);
-    let device_group_allowed =
-        device_group_id.is_some_and(|id| scope.device_group_ids.contains(&id));
-    let owner_group_allowed = owner_group_id.is_some_and(|id| scope.user_group_ids.contains(&id));
-    let unassigned_allowed = owner_user_id.is_none() && scope.include_unassigned;
-    if own_allowed || device_group_allowed || owner_group_allowed || unassigned_allowed {
-        Ok(target_id)
-    } else {
-        Err(ApiError::forbidden("Insufficient permission"))
-    }
+    let target: DeviceScopeTarget = sqlx::query_as(sqlx::AssertSqlSafe(DeviceScopeTarget::SELECT))
+        .bind(target_guid)
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(|| ApiError::not_found("設備不存在"))?;
+    let scope = load_scope(pool, actor_id, is_admin).await;
+    target.require_scope(&scope, actor_id)
 }
 
 /// 檢查非管理員是否有指定權限；管理員一律通過。無權限回 Err(forbidden)。

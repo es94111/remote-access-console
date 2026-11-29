@@ -10,6 +10,7 @@ export interface AbProfile {
   name: string;
   owner_user_id: number | null;
   is_shared: boolean;
+  is_named_shared: boolean;
 }
 
 export interface AbPermission {

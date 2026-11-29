@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 
 use super::{require_perm, AppState, ConsoleUser};
 use crate::error::ApiError;
+use crate::models::User;
 use crate::routes::admin_settings::{get_setting, set_setting};
 
 const K_ENABLED: &str = "ldap_enabled";
@@ -17,6 +18,8 @@ const K_BIND_PASSWORD: &str = "ldap_bind_password";
 const K_USER_BASE: &str = "ldap_user_base";
 const K_USER_FILTER: &str = "ldap_user_filter";
 const K_DISPLAY_NAME_ATTR: &str = "ldap_display_name_attr";
+const K_STARTTLS: &str = "ldap_starttls";
+const K_SCOPE: &str = "ldap_search_scope";
 
 /// LDAP 設定（讀取；不回密碼明文）。
 #[derive(Serialize, Deserialize)]
@@ -27,6 +30,8 @@ pub struct LdapConfigOut {
     pub ldap_user_base: String,
     pub ldap_user_filter: String,
     pub ldap_display_name_attr: String,
+    pub ldap_starttls: bool,
+    pub ldap_search_scope: String,
     pub has_password: bool,
 }
 
@@ -47,6 +52,8 @@ pub struct LdapConfigSetReq {
     pub ldap_user_filter: String,
     #[serde(default)]
     pub ldap_display_name_attr: String,
+    pub ldap_starttls: Option<bool>,
+    pub ldap_search_scope: Option<String>,
 }
 
 /// 內部完整設定（含密碼），供登入流程使用。
@@ -59,6 +66,8 @@ pub struct LdapFull {
     pub user_base: String,
     pub user_filter: String,
     pub display_name_attr: String,
+    pub starttls: bool,
+    pub single_level: bool,
 }
 
 impl LdapFull {
@@ -102,11 +111,26 @@ impl LdapFull {
                         value
                     }
                 }),
+            starttls: get_setting(pool, K_STARTTLS)
+                .await
+                .unwrap_or_else(|| env("LDAP_STARTTLS"))
+                .eq_ignore_ascii_case("true"),
+            single_level: get_setting(pool, K_SCOPE)
+                .await
+                .unwrap_or_else(|| env("LDAP_SEARCH_SCOPE"))
+                == "one",
         }
     }
 
     pub fn is_configured(&self) -> bool {
         self.enabled && !self.url.is_empty() && !self.user_base.is_empty()
+    }
+
+    async fn connect(&self) -> ldap3::result::Result<(ldap3::LdapConnAsync, ldap3::Ldap)> {
+        let options = ldap3::LdapConnSettings::new()
+            .set_conn_timeout(std::time::Duration::from_secs(5))
+            .set_starttls(self.starttls);
+        ldap3::LdapConnAsync::with_settings(options, self.url.trim()).await
     }
 }
 
@@ -124,6 +148,8 @@ pub async fn get_ldap_config(
         ldap_user_base: cfg.user_base,
         ldap_user_filter: cfg.user_filter,
         ldap_display_name_attr: cfg.display_name_attr,
+        ldap_starttls: cfg.starttls,
+        ldap_search_scope: if cfg.single_level { "one" } else { "sub" }.to_owned(),
         has_password: !cfg.bind_password.is_empty(),
     }))
 }
@@ -135,6 +161,20 @@ pub async fn set_ldap_config(
     Json(body): Json<LdapConfigSetReq>,
 ) -> Result<Json<Value>, ApiError> {
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "ldap:update").await?;
+    let current = LdapFull::load(&state.pool).await;
+    let starttls = body.ldap_starttls.unwrap_or(current.starttls);
+    if starttls && !body.ldap_url.trim().starts_with("ldap://") {
+        return Err(ApiError::bad_request("LDAP StartTLS 需使用 ldap:// 位址"));
+    }
+    if let Some(scope) = body.ldap_search_scope.as_deref() {
+        if !matches!(scope, "one" | "sub") {
+            return Err(ApiError::bad_request("LDAP 搜尋範圍須為 one 或 sub"));
+        }
+        set_setting(&state.pool, K_SCOPE, scope).await?;
+    }
+    if body.ldap_starttls.is_some() {
+        set_setting(&state.pool, K_STARTTLS, &starttls.to_string()).await?;
+    }
     set_setting(&state.pool, K_ENABLED, &body.ldap_enabled.to_string()).await?;
     set_setting(&state.pool, K_URL, body.ldap_url.trim()).await?;
     set_setting(&state.pool, K_BIND_DN, body.ldap_bind_dn.trim()).await?;
@@ -176,7 +216,8 @@ pub async fn test_ldap(
     if cfg.url.trim().is_empty() {
         return Err(ApiError::bad_request("LDAP URL 尚未設定"));
     }
-    let (conn, mut ldap) = ldap3::LdapConnAsync::new(cfg.url.trim())
+    let (conn, mut ldap) = cfg
+        .connect()
         .await
         .map_err(|e| ApiError::bad_request(format!("LDAP 連線失敗: {e}")))?;
     ldap3::drive!(conn);
@@ -199,6 +240,70 @@ pub async fn test_ldap(
     }
 }
 
+pub(crate) async fn authenticate(
+    state: &AppState,
+    name: &str,
+    password: &str,
+) -> Result<Option<User>, ApiError> {
+    if name.trim().is_empty() || name.chars().count() > 128 || password.is_empty() {
+        return Ok(None);
+    }
+    let existing: Option<User> = sqlx::query_as(
+        "SELECT * FROM users WHERE name = ? OR email = ? ORDER BY (name = ?) DESC, id LIMIT 1",
+    )
+    .bind(name)
+    .bind(name)
+    .bind(name)
+    .fetch_optional(&state.pool)
+    .await?;
+    if let Some(user) = &existing {
+        if user.ldap_user_name.is_empty() {
+            return Ok(
+                crate::auth::verify_password(password, &user.password_hash).then_some(user.clone())
+            );
+        }
+    }
+
+    let ldap = LdapFull::load(&state.pool).await;
+    if !ldap.is_configured() {
+        return Ok(None);
+    }
+    let directory_name = existing
+        .as_ref()
+        .map_or(name, |user| user.ldap_user_name.as_str());
+    let Some((display, email)) = bind_verify(&ldap, directory_name, password).await else {
+        return Ok(None);
+    };
+    if existing.is_some() {
+        return Ok(existing);
+    }
+    let display: String = if display.is_empty() {
+        name.to_owned()
+    } else {
+        display.chars().take(128).collect()
+    };
+    let email: String = email.chars().take(255).collect();
+    let guid = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO users (guid, name, password_hash, email, display_name, ldap_user_name)
+                 VALUES (?, ?, '', ?, ?, ?) ON DUPLICATE KEY UPDATE id = id",
+    )
+    .bind(guid)
+    .bind(name)
+    .bind(email)
+    .bind(display)
+    .bind(directory_name)
+    .execute(&state.pool)
+    .await?;
+    Ok(
+        sqlx::query_as("SELECT * FROM users WHERE name = ? AND ldap_user_name = ?")
+            .bind(name)
+            .bind(directory_name)
+            .fetch_optional(&state.pool)
+            .await?,
+    )
+}
+
 /// 登入用：以使用者帳號 + 密碼嘗試 LDAP bind 驗證。
 /// 成功回 (display_name, email)（可能為空字串）；失敗回 None。
 /// 流程：用 service bind_dn 搜尋使用者 DN → 再用該 DN + 使用者密碼 bind。
@@ -210,7 +315,7 @@ pub async fn bind_verify(
     if !cfg.is_configured() || password.is_empty() {
         return None;
     }
-    let (conn, mut ldap) = ldap3::LdapConnAsync::new(cfg.url.trim()).await.ok()?;
+    let (conn, mut ldap) = cfg.connect().await.ok()?;
     ldap3::drive!(conn);
     // 1. service bind（若設了 bind_dn）
     if !cfg.bind_dn.is_empty() {
@@ -229,14 +334,18 @@ pub async fn bind_verify(
     let search = ldap
         .search(
             &cfg.user_base,
-            ldap3::Scope::Subtree,
+            if cfg.single_level {
+                ldap3::Scope::OneLevel
+            } else {
+                ldap3::Scope::Subtree
+            },
             &filter,
             vec![&cfg.display_name_attr, "mail"],
         )
         .await
         .ok()?;
     let (entries, _res) = search.success().ok()?;
-    if entries.is_empty() {
+    if entries.len() != 1 {
         let _ = ldap.unbind().await;
         return None;
     }

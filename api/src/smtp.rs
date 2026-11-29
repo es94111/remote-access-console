@@ -6,7 +6,7 @@
 //! 設定優先讀 `settings` 表（後台可改），缺省時用環境變數 fallback。
 
 use lettre::message::{header, Message};
-use lettre::transport::smtp::authentication::Credentials;
+use lettre::transport::smtp::authentication::{Credentials, Mechanism};
 use lettre::transport::smtp::SmtpTransport;
 use lettre::Transport;
 use serde_json::{json, Value};
@@ -25,6 +25,9 @@ pub struct SmtpConfig {
     pub zeabur_api_key: String,
     /// Zeabur 寄件人（已驗證網域位址）
     pub zeabur_from: String,
+    pub oauth_tenant: String,
+    pub oauth_client: String,
+    pub oauth_secret: String,
 }
 
 impl SmtpConfig {
@@ -32,6 +35,13 @@ impl SmtpConfig {
     pub fn is_configured(&self) -> bool {
         match self.provider.as_str() {
             "zeabur" => !self.zeabur_api_key.is_empty() && !self.zeabur_from.is_empty(),
+            "microsoft365" => {
+                !self.from.is_empty()
+                    && !self.user.is_empty()
+                    && uuid::Uuid::parse_str(&self.oauth_tenant).is_ok()
+                    && uuid::Uuid::parse_str(&self.oauth_client).is_ok()
+                    && !self.oauth_secret.is_empty()
+            }
             _ => !self.host.is_empty() && !self.from.is_empty(),
         }
     }
@@ -65,6 +75,9 @@ impl SmtpConfig {
             from,
             zeabur_api_key,
             zeabur_from,
+            oauth_tenant: get_setting_or_env(pool, "smtp_oauth_tenant", "SMTP_OAUTH_TENANT").await,
+            oauth_client: get_setting_or_env(pool, "smtp_oauth_client", "SMTP_OAUTH_CLIENT").await,
+            oauth_secret: get_setting_or_env(pool, "smtp_oauth_secret", "SMTP_OAUTH_SECRET").await,
         }
     }
 }
@@ -105,14 +118,21 @@ async fn send_smtp(cfg: &SmtpConfig, to: &str, subject: &str, body: &str) -> any
         .header(header::ContentType::TEXT_PLAIN)
         .body(body.to_string())?;
 
-    let mut builder = SmtpTransport::relay(&cfg.host)
-        .map_err(|e| anyhow::anyhow!("SMTP relay 設定失敗: {e}"))?
-        .port(cfg.port);
-
-    if !cfg.user.is_empty() {
-        builder = builder.credentials(Credentials::new(cfg.user.clone(), cfg.pass.clone()));
-    }
-    let mailer = builder.build();
+    let timeout = std::time::Duration::from_secs(15);
+    let builder = if cfg.provider == "microsoft365" {
+        let token = microsoft_access_token(cfg).await?;
+        SmtpTransport::starttls_relay("smtp.office365.com")?
+            .port(587)
+            .authentication(vec![Mechanism::Xoauth2])
+            .credentials(Credentials::new(cfg.user.clone(), token))
+    } else {
+        let mut builder = SmtpTransport::relay(&cfg.host)?.port(cfg.port);
+        if !cfg.user.is_empty() {
+            builder = builder.credentials(Credentials::new(cfg.user.clone(), cfg.pass.clone()));
+        }
+        builder
+    };
+    let mailer = builder.timeout(Some(timeout)).build();
 
     // 用 spawn_blocking 避免阻塞 tokio worker（SMTP 是阻塞 socket I/O）
     tokio::task::spawn_blocking(move || mailer.send(&email))
@@ -120,6 +140,34 @@ async fn send_smtp(cfg: &SmtpConfig, to: &str, subject: &str, body: &str) -> any
         .map_err(|e| anyhow::anyhow!("SMTP task 失敗: {e}"))?
         .map(|_| ())
         .map_err(|e| anyhow::anyhow!("SMTP 寄信失敗: {e}"))
+}
+
+async fn microsoft_access_token(cfg: &SmtpConfig) -> anyhow::Result<String> {
+    let tenant = uuid::Uuid::parse_str(&cfg.oauth_tenant)?;
+    let client_id = uuid::Uuid::parse_str(&cfg.oauth_client)?.to_string();
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let response = client
+        .post(format!(
+            "https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token"
+        ))
+        .form(&[
+            ("client_id", client_id.as_str()),
+            ("client_secret", cfg.oauth_secret.as_str()),
+            ("grant_type", "client_credentials"),
+            ("scope", "https://outlook.office365.com/.default"),
+        ])
+        .send()
+        .await?
+        .error_for_status()?;
+    let json: Value = response.json().await?;
+    json["access_token"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow::anyhow!("Microsoft 365 未回傳 access token"))
 }
 
 /// 以 Zeabur Email REST API 寄信。回傳 Zeabur 的 email_id。

@@ -4,7 +4,7 @@
 
 use axum::extract::{Path, State};
 use axum::Json;
-use chrono::Duration;
+use chrono::{Duration, Timelike};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -19,6 +19,7 @@ pub struct InviteOut {
     pub is_admin: bool,
     pub expires_at: String,
     pub used: bool,
+    pub mail_state: String,
 }
 
 #[derive(Deserialize)]
@@ -76,8 +77,8 @@ pub async fn create_invite(
     // 委派使用者可建立 is_admin=true 的邀請，受邀者註冊後即成為管理員（提權）。
     let is_admin = session.is_admin && body.is_admin;
     sqlx::query(
-        "INSERT INTO invites (token, name, email, role_id, group_id, is_admin, expires_at, used)
-         VALUES (?, ?, ?, ?, ?, ?, ?, FALSE)",
+        "INSERT INTO invites (token, name, email, role_id, group_id, is_admin, expires_at, used, created_by_user_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, FALSE, ?)",
     )
     .bind(&token)
     .bind(body.name.trim())
@@ -86,6 +87,7 @@ pub async fn create_invite(
     .bind(group_id)
     .bind(is_admin)
     .bind(expires_at)
+    .bind(session.sub)
     .execute(&state.pool)
     .await?;
 
@@ -110,25 +112,89 @@ pub async fn list_invites(
     session: Session,
 ) -> Result<Json<Vec<InviteOut>>, ApiError> {
     let _ = session.require_perm(&state.pool, "users:invite").await?;
-    let rows = sqlx::query_as::<_, (String, String, String, bool, chrono::NaiveDateTime, bool)>(
-        "SELECT token, name, email, is_admin, expires_at, used FROM invites ORDER BY id DESC",
+    let rows = sqlx::query_as::<_, (String, String, String, bool, chrono::NaiveDateTime, bool, String)>(
+        "SELECT token, name, email, is_admin, expires_at, used, mail_state FROM invites ORDER BY id DESC",
     )
     .fetch_all(&state.pool)
     .await?;
     Ok(Json(
         rows.into_iter()
             .map(
-                |(token, name, email, is_admin, expires_at, used)| InviteOut {
+                |(token, name, email, is_admin, expires_at, used, mail_state)| InviteOut {
                     token,
                     name,
                     email,
                     is_admin,
                     expires_at: expires_at.to_string(),
                     used,
+                    mail_state,
                 },
             )
             .collect(),
     ))
+}
+
+pub async fn send_invite(
+    State(state): State<AppState>,
+    session: Session,
+    Path(token): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    session
+        .require_explicit_perm(&state.pool, "users:invite")
+        .await?;
+    let (name, recipient): (String, String) = sqlx::query_as(
+        "SELECT name, email FROM invites WHERE token = ? AND NOT used AND expires_at > UTC_TIMESTAMP()
+         AND (? OR created_by_user_id = ?)",
+    ).bind(&token).bind(session.is_admin).bind(session.sub).fetch_optional(&state.pool).await?
+        .ok_or_else(|| ApiError::not_found("找不到可寄送的邀請"))?;
+    recipient
+        .parse::<lettre::Address>()
+        .map_err(|_| ApiError::bad_request("邀請缺少有效的 Email 位址"))?;
+    let root = std::env::var("INVITE_BASE_URL")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| state.cfg.api_server.clone());
+    let mut url = reqwest::Url::parse(&root)
+        .and_then(|root| root.join("/register"))
+        .map_err(|_| ApiError::bad_request("請設定邀請用的主控台 HTTPS 網址"))?;
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return Err(ApiError::bad_request("請設定邀請用的主控台 HTTPS 網址"));
+    }
+    url.query_pairs_mut().append_pair("token", &token);
+    let cfg = crate::smtp::SmtpConfig::load(&state.pool).await;
+    if !cfg.is_configured() {
+        return Err(ApiError::bad_request("尚未設定寄信服務"));
+    }
+    let now = chrono::Utc::now()
+        .with_nanosecond(0)
+        .expect("zero nanoseconds")
+        .naive_utc();
+    let reserved = sqlx::query("UPDATE invites SET mail_state = 'sending', mail_updated_at = ?
+         WHERE token = ? AND NOT used AND expires_at > UTC_TIMESTAMP() AND (? OR created_by_user_id = ?)
+         AND (mail_state = 'unsent' OR mail_updated_at < TIMESTAMPADD(SECOND, -60, UTC_TIMESTAMP()))")
+        .bind(now).bind(&token).bind(session.is_admin).bind(session.sub).execute(&state.pool).await?;
+    if reserved.rows_affected() != 1 {
+        return Err(ApiError::bad_request("請在上次寄送嘗試 60 秒後再試"));
+    }
+
+    let subject = "RustDesk 帳號邀請";
+    let message = format!("{name}，你好。\n\n請使用以下連結建立 RustDesk 帳號。\n{url}");
+    let result = crate::smtp::send_email(&cfg, &recipient, subject, &message).await;
+    let status = if result.is_ok() { "sent" } else { "failed" };
+    sqlx::query("UPDATE invites SET mail_state = ? WHERE token = ? AND mail_updated_at = ?")
+        .bind(status)
+        .bind(&token)
+        .bind(now)
+        .execute(&state.pool)
+        .await?;
+    super::log_console(&state.pool, session.sub, "invite_send", status).await;
+    if let Err(error) = result {
+        tracing::warn!(%error, "使用者邀請寄送失敗");
+        return Err(ApiError::bad_request(
+            "寄送失敗，請檢查寄信設定後使用同一份邀請重試",
+        ));
+    }
+    Ok(Json(json!({ "mail_state": status })))
 }
 
 /// 撤銷邀請（刪除）。

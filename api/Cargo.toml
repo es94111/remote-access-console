@@ -9,14 +9,17 @@ path = "src/main.rs"
 
 [dependencies]
 axum = "0.8"
+http-body-util = "0.1"
 tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["io"] }
+tempfile = "3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sqlx = { version = "0.9", features = ["runtime-tokio", "mysql", "macros", "migrate", "chrono"] }
+sqlx = { version = "0.9", features = ["runtime-tokio", "mysql", "mysql-rsa", "tls-rustls-ring", "macros", "migrate", "chrono"] }
 jsonwebtoken = { version = "12", features = ["rust_crypto"] }
 argon2 = "0.6"
 rand = "0.10"
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v4", "serde"] }
 tower-http = { version = "0.7", features = ["cors", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -24,6 +27,8 @@ anyhow = "1"
 chrono = { version = "0.4", features = ["serde"] }
 totp-rs = { version = "6", features = ["otpauth", "gen_secret"] }
 data-encoding = "2"
+ed25519-dalek = "3"
+subtle = "2"
 ipnet = "2"
 lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "builder", "tokio1", "rustls-tls", "tokio1-rustls-tls", "pool"] }
 # OIDC：用 reqwest 向 IdP 換 token / 取 userinfo
@@ -52,7 +57,6 @@ oxixml-dom = "0.1.2"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
-http-body-util = "0.1"
 totp-rs = { version = "6", features = ["otpauth", "gen_secret"] }
 data-encoding = "2"
 base64 = "0.23"

@@ -155,6 +155,9 @@ pub struct SmtpConfigOut {
     pub zeabur_from: String,
     /// 是否已設定 Zeabur API Key（不回傳明文）
     pub has_zeabur_key: bool,
+    pub smtp_oauth_tenant: String,
+    pub smtp_oauth_client: String,
+    pub has_smtp_oauth_secret: bool,
     /// 是否已設定（代表寄信可用）
     pub configured: bool,
 }
@@ -175,6 +178,9 @@ pub async fn get_smtp_config(
         smtp_from: cfg.from,
         zeabur_from: cfg.zeabur_from,
         has_zeabur_key: !cfg.zeabur_api_key.is_empty(),
+        smtp_oauth_tenant: cfg.oauth_tenant,
+        smtp_oauth_client: cfg.oauth_client,
+        has_smtp_oauth_secret: !cfg.oauth_secret.is_empty(),
         configured,
     }))
 }
@@ -197,6 +203,9 @@ pub struct SmtpConfigSetReq {
     pub zeabur_api_key: String,
     #[serde(default)]
     pub zeabur_from: String,
+    pub smtp_oauth_tenant: Option<String>,
+    pub smtp_oauth_client: Option<String>,
+    pub smtp_oauth_secret: Option<String>,
 }
 
 /// 設定 SMTP。
@@ -206,11 +215,40 @@ pub async fn set_smtp_config(
     Json(body): Json<SmtpConfigSetReq>,
 ) -> Result<Json<Value>, ApiError> {
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "settings:update").await?;
-    let provider = if body.provider == "zeabur" {
-        "zeabur"
-    } else {
-        "smtp"
+    let provider = match body.provider.as_str() {
+        "zeabur" => "zeabur",
+        "microsoft365" => "microsoft365",
+        _ => "smtp",
     };
+    if provider == "microsoft365" {
+        let current = crate::smtp::SmtpConfig::load(&state.pool).await;
+        let tenant = body
+            .smtp_oauth_tenant
+            .as_deref()
+            .unwrap_or(&current.oauth_tenant);
+        let client = body
+            .smtp_oauth_client
+            .as_deref()
+            .unwrap_or(&current.oauth_client);
+        let secret = body
+            .smtp_oauth_secret
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&current.oauth_secret);
+        if uuid::Uuid::parse_str(tenant.trim()).is_err()
+            || uuid::Uuid::parse_str(client.trim()).is_err()
+            || secret.trim().is_empty()
+            || body.smtp_user.trim().is_empty()
+            || body.smtp_from.trim().is_empty()
+        {
+            return Err(ApiError::bad_request(
+                "Microsoft 365 需要 Tenant ID、Client ID、Client Secret、寄信帳號與寄件人",
+            ));
+        }
+        set_setting(&state.pool, "smtp_oauth_tenant", tenant.trim()).await?;
+        set_setting(&state.pool, "smtp_oauth_client", client.trim()).await?;
+        set_setting(&state.pool, "smtp_oauth_secret", secret).await?;
+    }
     set_setting(&state.pool, "smtp_provider", provider).await?;
     set_setting(&state.pool, "smtp_host", &body.smtp_host).await?;
     set_setting(&state.pool, "smtp_port", &body.smtp_port.to_string()).await?;

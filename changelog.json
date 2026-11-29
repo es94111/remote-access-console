@@ -1,6 +1,30 @@
 {
-  "currentVersion": "0.15.6",
+  "currentVersion": "0.16.0",
   "releases": [
+    {
+      "version": "0.16.0",
+      "date": "2026-11-29",
+      "title": "受管連線與 Apple 安裝檔建置",
+      "type": "new",
+      "changes": [
+        {
+          "tag": "new",
+          "text": "新增受管設備的一次性部署票證、連線授權、策略同步、活動連線中斷與中繼健康選擇。"
+        },
+        {
+          "tag": "new",
+          "text": "新增 Windows x64 MSI、Apple Silicon DMG 與 iPhone TestFlight IPA 的建置流程。Mac 受控端支援 macOS 27.2 以上。"
+        },
+        {
+          "tag": "improved",
+          "text": "補強 OIDC、LDAP／AD、Microsoft 365 SMTP OAuth2 與有權限範圍及效期的 API 權杖。"
+        },
+        {
+          "tag": "fixed",
+          "text": "保護設備歸屬與部署票證，修正 OIDC 帳號綁定及停用帳號時的連線判斷，並支援可信任反向代理的 IP 白名單和 iPhone 用戶端的 TOTP 續接。"
+        }
+      ]
+    },
     {
       "version": "0.15.6",
       "date": "2026-11-24",

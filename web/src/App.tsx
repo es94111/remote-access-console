@@ -21,13 +21,17 @@ import ControlRolesPage from './pages/ControlRoles';
 import SettingsPage from './pages/Settings';
 import InvitesPage from './pages/Invites';
 import AlarmRulesPage from './pages/AlarmRules';
+import ManagedSessionsPage from './pages/ManagedSessions';
+import AccountSecurityPage from './pages/AccountSecurity';
+import ClientBuildsPage from './pages/ClientBuilds';
 
-interface NavItem { to: string; label: string; icon: IconName; perm: string }
+interface NavItem { to: string; label: string; icon: IconName; perm: string | string[] }
 
 const NAV: NavItem[] = [
   { to: '/', label: '總覽', icon: 'gauge', perm: 'dashboard:view' },
   { to: '/users', label: '使用者', icon: 'users', perm: 'users:list' },
   { to: '/devices', label: '設備', icon: 'monitor', perm: 'devices:list' },
+  { to: '/sessions', label: '活動連線', icon: 'monitor', perm: ['logs:view', 'devices:enroll'] },
   { to: '/audits', label: '審計日誌', icon: 'logs', perm: 'logs:view' },
   { to: '/addressbooks', label: '通訊錄', icon: 'book', perm: 'ab:list' },
   { to: '/groups', label: '群組', icon: 'layers', perm: 'groups:list' },
@@ -36,6 +40,8 @@ const NAV: NavItem[] = [
   { to: '/control-roles', label: '控制角色', icon: 'shield', perm: 'control-roles:list' },
   { to: '/alarm-rules', label: '告警規則', icon: 'alert', perm: 'alerts:manage' },
   { to: '/invites', label: '邀請', icon: 'mail', perm: 'users:invite' },
+  { to: '/account-security', label: '帳號安全', icon: 'shield', perm: '' },
+  { to: '/client-builds', label: '原生安裝檔', icon: 'system', perm: 'client-builds:manage' },
   { to: '/settings', label: '設定', icon: 'settings', perm: 'settings:view' },
 ];
 
@@ -48,7 +54,7 @@ function Layout() {
   const userName = getUserName();
   const { branding } = useBranding();
   const brandName = branding.app_name.trim() || 'RustDesk Server';
-  const items = NAV.filter((n) => isAdmin || perms.includes(n.perm));
+  const items = NAV.filter(({ perm }) => isAdmin || [perm].flat().some((key) => !key || perms.includes(key)));
   const current = items.find((n) => n.to === pathname);
 
   // 換頁時關閉抽屜，並把焦點移到主要內容，讓讀屏使用者知道位置已改變
@@ -141,6 +147,7 @@ function Layout() {
             <Route path="/" element={<DashboardPage />} />
             <Route path="/users" element={<UsersPage />} />
             <Route path="/devices" element={<DevicesPage />} />
+            <Route path="/sessions" element={<ManagedSessionsPage />} />
             <Route path="/audits" element={<AuditsPage />} />
             <Route path="/addressbooks" element={<AddressBooksPage />} />
             <Route path="/groups" element={<GroupsPage />} />
@@ -149,6 +156,8 @@ function Layout() {
             <Route path="/control-roles" element={<ControlRolesPage />} />
             <Route path="/alarm-rules" element={<AlarmRulesPage />} />
             <Route path="/invites" element={<InvitesPage />} />
+            <Route path="/account-security" element={<AccountSecurityPage />} />
+            <Route path="/client-builds" element={<ClientBuildsPage />} />
             <Route path="/settings" element={<SettingsPage />} />
           </Routes>
         </main>

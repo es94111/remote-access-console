@@ -1,14 +1,11 @@
-//! 管理端點 — 控制角色（Control Role）。
-//! 決定「連線後」控制端可執行哪些操作（12 權限 × 3 態）。
-//! 注意：實際同步需 Pro 版 hbbs；OSS hbbs 無此通道，
-//! 故此管理介面可完整建立/編輯/指派控制角色資料，但不會推送給用戶端。
+//! 管理控制角色。受管連線核心依操作者的角色簽發工作階段權限。
 
 use axum::extract::{Path, State};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::{require_perm, AppState, ConsoleUser};
+use super::{AppState, Session};
 use crate::error::ApiError;
 
 #[derive(Serialize, sqlx::FromRow)]
@@ -16,30 +13,28 @@ pub struct ControlRole {
     pub guid: String,
     pub name: String,
     pub perms: String,
+    pub enabled: bool,
 }
 
 #[derive(Deserialize)]
 pub struct CreateControlRoleReq {
     pub name: String,
-    /// JSON：12 權限鍵 → "default"|"enabled"|"disabled"
+    /// JSON：控制權限鍵 → "default"|"enabled"|"disabled"
     #[serde(default)]
     pub perms: String,
+    pub enabled: Option<bool>,
 }
 
 /// 列出所有控制角色。
 pub async fn list_control_roles(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
 ) -> Result<Json<Vec<ControlRole>>, ApiError> {
-    let _ = require_perm(
-        &state.pool,
-        user.0.sub,
-        user.0.is_admin,
-        "control-roles:list",
-    )
-    .await?;
+    session
+        .require_explicit_perm(&state.pool, "control-roles:list")
+        .await?;
     let rows: Vec<ControlRole> =
-        sqlx::query_as("SELECT guid, name, perms FROM control_roles ORDER BY id")
+        sqlx::query_as("SELECT guid, name, perms, enabled FROM control_roles ORDER BY id")
             .fetch_all(&state.pool)
             .await?;
     Ok(Json(rows))
@@ -48,19 +43,13 @@ pub async fn list_control_roles(
 /// 建立控制角色。
 pub async fn create_control_role(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Json(body): Json<CreateControlRoleReq>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(
-        &state.pool,
-        user.0.sub,
-        user.0.is_admin,
-        "control-roles:edit",
-    )
-    .await?;
-    if body.name.trim().is_empty() {
-        return Err(ApiError::bad_request("name 不能為空"));
-    }
+    session
+        .require_explicit_perm(&state.pool, "control-roles:edit")
+        .await?;
+    validate_name(&body.name, None)?;
     let perms = if body.perms.trim().is_empty() {
         default_perms_json()
     } else {
@@ -69,15 +58,16 @@ pub async fn create_control_role(
         body.perms
     };
     let guid = uuid::Uuid::new_v4().to_string();
-    sqlx::query("INSERT INTO control_roles (guid, name, perms) VALUES (?, ?, ?)")
+    sqlx::query("INSERT INTO control_roles (guid, name, perms, enabled) VALUES (?, ?, ?, ?)")
         .bind(&guid)
         .bind(body.name.trim())
         .bind(&perms)
+        .bind(body.enabled.unwrap_or(true))
         .execute(&state.pool)
         .await?;
     super::log_console(
         &state.pool,
-        user.0.sub,
+        session.sub,
         "control_role_create",
         &format!("建立控制角色 {}", body.name.trim()),
     )
@@ -88,17 +78,19 @@ pub async fn create_control_role(
 /// 更新控制角色。
 pub async fn update_control_role(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Path(guid): Path<String>,
     Json(body): Json<CreateControlRoleReq>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(
-        &state.pool,
-        user.0.sub,
-        user.0.is_admin,
-        "control-roles:edit",
-    )
-    .await?;
+    session
+        .require_explicit_perm(&state.pool, "control-roles:edit")
+        .await?;
+    let current: String = sqlx::query_scalar("SELECT name FROM control_roles WHERE guid = ?")
+        .bind(&guid)
+        .fetch_optional(&state.pool)
+        .await?
+        .ok_or_else(|| ApiError::not_found("控制角色不存在"))?;
+    validate_name(&body.name, Some(&current))?;
     let perms = if body.perms.trim().is_empty() {
         default_perms_json()
     } else {
@@ -106,9 +98,10 @@ pub async fn update_control_role(
             .map_err(|e| ApiError::bad_request(format!("perms 非合法 JSON: {e}")))?;
         body.perms
     };
-    let res = sqlx::query("UPDATE control_roles SET name = ?, perms = ? WHERE guid = ?")
+    let res = sqlx::query("UPDATE control_roles SET name = ?, perms = ?, enabled = COALESCE(?, enabled) WHERE guid = ?")
         .bind(body.name.trim())
         .bind(&perms)
+        .bind(body.enabled)
         .bind(&guid)
         .execute(&state.pool)
         .await?;
@@ -117,7 +110,7 @@ pub async fn update_control_role(
     }
     super::log_console(
         &state.pool,
-        user.0.sub,
+        session.sub,
         "control_role_update",
         &format!("更新控制角色 {}", body.name.trim()),
     )
@@ -128,26 +121,24 @@ pub async fn update_control_role(
 /// 刪除控制角色。
 pub async fn delete_control_role(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Path(guid): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(
-        &state.pool,
-        user.0.sub,
-        user.0.is_admin,
-        "control-roles:edit",
-    )
-    .await?;
-    let res = sqlx::query("DELETE FROM control_roles WHERE guid = ?")
-        .bind(&guid)
-        .execute(&state.pool)
+    session
+        .require_explicit_perm(&state.pool, "control-roles:edit")
         .await?;
+    let res = sqlx::query(
+        "DELETE FROM control_roles WHERE guid = ? AND name NOT IN ('Default', 'Not Logged')",
+    )
+    .bind(&guid)
+    .execute(&state.pool)
+    .await?;
     if res.rows_affected() == 0 {
         return Err(ApiError::not_found("控制角色不存在"));
     }
     super::log_console(
         &state.pool,
-        user.0.sub,
+        session.sub,
         "control_role_delete",
         &format!("刪除控制角色 {guid}"),
     )
@@ -165,52 +156,47 @@ pub struct AssignControlRoleReq {
 /// 指派控制角色給使用者（每人一個）。
 pub async fn assign_user_control_role(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Path(user_guid): Path<String>,
     Json(body): Json<AssignControlRoleReq>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(
-        &state.pool,
-        user.0.sub,
-        user.0.is_admin,
-        "users:assign_control_role",
-    )
-    .await?;
-    let uid: (i64,) = sqlx::query_as("SELECT id FROM users WHERE guid = ?")
-        .bind(&user_guid)
-        .fetch_optional(&state.pool)
-        .await?
-        .ok_or_else(|| ApiError::not_found("使用者不存在"))?;
+    session
+        .require_explicit_perm(&state.pool, "users:assign_control_role")
+        .await?;
+    let uid = session
+        .require_user_in_scope(&state.pool, &user_guid)
+        .await?;
     if body.control_role_guid.trim().is_empty() {
         sqlx::query("DELETE FROM user_control_roles WHERE user_id = ?")
-            .bind(uid.0)
+            .bind(uid)
             .execute(&state.pool)
             .await?;
         super::log_console(
             &state.pool,
-            user.0.sub,
+            session.sub,
             "control_role_assign",
             &format!("移除使用者 {user_guid} 的控制角色"),
         )
         .await;
         return Ok(Json(json!({})));
     }
-    let crid: (i64,) = sqlx::query_as("SELECT id FROM control_roles WHERE guid = ?")
-        .bind(&body.control_role_guid)
-        .fetch_optional(&state.pool)
-        .await?
-        .ok_or_else(|| ApiError::not_found("控制角色不存在"))?;
+    let crid: (i64,) =
+        sqlx::query_as("SELECT id FROM control_roles WHERE guid = ? AND name <> 'Not Logged'")
+            .bind(&body.control_role_guid)
+            .fetch_optional(&state.pool)
+            .await?
+            .ok_or_else(|| ApiError::not_found("控制角色不存在"))?;
     sqlx::query(
         "INSERT INTO user_control_roles (user_id, control_role_id) VALUES (?, ?)
          ON DUPLICATE KEY UPDATE control_role_id = VALUES(control_role_id)",
     )
-    .bind(uid.0)
+    .bind(uid)
     .bind(crid.0)
     .execute(&state.pool)
     .await?;
     super::log_console(
         &state.pool,
-        user.0.sub,
+        session.sub,
         "control_role_assign",
         &format!("指派控制角色給使用者 {user_guid}"),
     )
@@ -221,16 +207,15 @@ pub async fn assign_user_control_role(
 /// 查詢某使用者的控制角色。
 pub async fn get_user_control_role(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Path(user_guid): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(
-        &state.pool,
-        user.0.sub,
-        user.0.is_admin,
-        "control-roles:list",
-    )
-    .await?;
+    session
+        .require_explicit_perm(&state.pool, "control-roles:list")
+        .await?;
+    session
+        .require_user_in_scope(&state.pool, &user_guid)
+        .await?;
     let row: Option<(String, String)> = sqlx::query_as(
         "SELECT cr.guid, cr.name FROM user_control_roles ucr
          JOIN control_roles cr ON cr.id = ucr.control_role_id
@@ -245,18 +230,14 @@ pub async fn get_user_control_role(
     })))
 }
 
-/// 12 權限 × 3 態的目錄（供前端勾選 UI）。
+/// 控制權限與三種狀態的目錄（供前端勾選 UI）。
 pub async fn catalog(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(
-        &state.pool,
-        user.0.sub,
-        user.0.is_admin,
-        "control-roles:list",
-    )
-    .await?;
+    session
+        .require_explicit_perm(&state.pool, "control-roles:list")
+        .await?;
     let perms: Vec<Value> = CONTROL_PERMS
         .iter()
         .map(|(k, label)| json!({ "key": k, "label": label }))
@@ -271,7 +252,7 @@ pub async fn catalog(
     })))
 }
 
-/// 12 個控制權限鍵與標籤。
+/// 控制權限鍵與標籤。
 const CONTROL_PERMS: &[(&str, &str)] = &[
     ("keyboard", "鍵盤/滑鼠"),
     ("printer", "遠端印表機"),
@@ -285,6 +266,7 @@ const CONTROL_PERMS: &[(&str, &str)] = &[
     ("record_session", "錄製工作階段"),
     ("block_user_input", "封鎖使用者輸入"),
     ("remote_config_modification", "遠端配置修改"),
+    ("privacy_mode", "隱私模式"),
 ];
 
 /// 預設 perms：全部 default（用戶端設定）。
@@ -294,4 +276,20 @@ fn default_perms_json() -> String {
         map.insert(k.to_string(), Value::String("default".into()));
     }
     Value::Object(map).to_string()
+}
+
+fn validate_name(input: &str, current: Option<&str>) -> Result<(), ApiError> {
+    let name = input.trim();
+    let reserved = |name: &str| {
+        ["Default", "Not Logged"]
+            .iter()
+            .any(|builtin| name.eq_ignore_ascii_case(builtin))
+    };
+    if name.is_empty() || name.chars().count() > 128 {
+        return Err(ApiError::bad_request("控制角色名稱須為 1 至 128 個字"));
+    }
+    if (reserved(name) || current.is_some_and(reserved)) && current != Some(name) {
+        return Err(ApiError::bad_request("內建控制角色名稱無法使用或更改"));
+    }
+    Ok(())
 }

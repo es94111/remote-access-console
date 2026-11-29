@@ -7,7 +7,7 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::{require_perm, AppState, ConsoleUser};
+use super::{AppState, Session};
 use crate::error::ApiError;
 use crate::models::AdminRole;
 
@@ -96,6 +96,10 @@ pub(crate) fn perm_catalog() -> Vec<PermGroup> {
                 Perm {
                     key: "devices:update_strategy",
                     label: "指派策略",
+                },
+                Perm {
+                    key: "devices:enroll",
+                    label: "核准受控設備",
                 },
             ],
         },
@@ -191,6 +195,10 @@ pub(crate) fn perm_catalog() -> Vec<PermGroup> {
                     key: "ab:share",
                     label: "共享/權限",
                 },
+                Perm {
+                    key: "ab:edit",
+                    label: "建立通訊錄與編輯內容",
+                },
             ],
         },
         PermGroup {
@@ -202,10 +210,22 @@ pub(crate) fn perm_catalog() -> Vec<PermGroup> {
                     label: "檢視",
                 },
                 Perm {
+                    key: "sessions:disconnect",
+                    label: "中斷遠端工作階段",
+                },
+                Perm {
                     key: "audits:export",
                     label: "匯出 CSV",
                 },
             ],
+        },
+        PermGroup {
+            key: "client-builds",
+            label: "原生安裝檔",
+            perms: vec![Perm {
+                key: "client-builds:manage",
+                label: "申請建置與下載簽署安裝檔",
+            }],
         },
         PermGroup {
             key: "api-tokens",
@@ -302,9 +322,11 @@ pub(crate) struct PermGroup {
 /// 回傳可用權限鍵的目錄，供前端勾選 UI 渲染。
 pub async fn permissions_catalog(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "roles:list").await?;
+    session
+        .require_explicit_perm(&state.pool, "roles:list")
+        .await?;
     Ok(Json(json!({ "groups": perm_catalog() })))
 }
 
@@ -366,9 +388,11 @@ impl From<AdminRole> for RoleOut {
 
 pub async fn list_roles(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
 ) -> Result<Json<Vec<RoleOut>>, ApiError> {
-    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "roles:list").await?;
+    session
+        .require_explicit_perm(&state.pool, "roles:list")
+        .await?;
     let roles: Vec<AdminRole> = sqlx::query_as("SELECT * FROM admin_roles ORDER BY id")
         .fetch_all(&state.pool)
         .await?;
@@ -377,11 +401,13 @@ pub async fn list_roles(
 
 pub async fn create_role(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Json(body): Json<CreateRoleReq>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "roles:create").await?;
-    if !user.0.is_admin {
+    session
+        .require_explicit_perm(&state.pool, "roles:create")
+        .await?;
+    if !session.is_admin {
         return Err(ApiError::forbidden("Admin permission required"));
     }
     if body.name.is_empty() {
@@ -409,7 +435,7 @@ pub async fn create_role(
     .await?;
     super::log_console(
         &state.pool,
-        user.0.sub,
+        session.sub,
         "role_create",
         &format!("建立管理角色 {}", body.name),
     )
@@ -419,11 +445,13 @@ pub async fn create_role(
 
 pub async fn delete_role(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Path(guid): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "roles:delete").await?;
-    if !user.0.is_admin {
+    session
+        .require_explicit_perm(&state.pool, "roles:delete")
+        .await?;
+    if !session.is_admin {
         return Err(ApiError::forbidden("Admin permission required"));
     }
     let res = sqlx::query("DELETE FROM admin_roles WHERE guid = ?")
@@ -435,7 +463,7 @@ pub async fn delete_role(
     }
     super::log_console(
         &state.pool,
-        user.0.sub,
+        session.sub,
         "role_delete",
         &format!("刪除管理角色 {guid}"),
     )
@@ -445,12 +473,14 @@ pub async fn delete_role(
 
 pub async fn update_role(
     State(state): State<AppState>,
-    user: ConsoleUser,
+    session: Session,
     Path(guid): Path<String>,
     Json(body): Json<CreateRoleReq>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "roles:update").await?;
-    if !user.0.is_admin {
+    session
+        .require_explicit_perm(&state.pool, "roles:update")
+        .await?;
+    if !session.is_admin {
         return Err(ApiError::forbidden("Admin permission required"));
     }
     if !matches!(
@@ -477,7 +507,7 @@ pub async fn update_role(
     }
     super::log_console(
         &state.pool,
-        user.0.sub,
+        session.sub,
         "role_update",
         &format!("更新管理角色 {}", body.name),
     )

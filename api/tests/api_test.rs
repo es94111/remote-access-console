@@ -2,6 +2,7 @@
 //! 需要環境變數 TEST_DATABASE_URL 指向一個空的 MySQL 測試庫。
 
 use axum::body::Body;
+use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
@@ -13,15 +14,25 @@ use rustdesk_api::routes::{build_router, AppState};
 
 /// 建立測試 app。每次呼叫前清空所有資料表，確保冪等（需串行執行，見測試檔案底部）。
 async fn test_app() -> axum::Router {
+    test_app_with(|_| {}).await
+}
+
+fn with_client_ip(app: &axum::Router, address: &str) -> axum::Router {
+    let address: std::net::SocketAddr = address.parse().unwrap();
+    app.clone().layer(axum::Extension(ConnectInfo(address)))
+}
+
+async fn test_app_with(configure: impl FnOnce(&mut Config)) -> axum::Router {
     let url =
         std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL 未設定，請指向測試 MySQL 庫");
-    let cfg = Config {
+    let mut cfg = Config {
         listen_addr: "0.0.0.0:21114".into(),
         database_url: url.clone(),
         jwt_secret: "test-secret".into(),
         admin_user: "admin".into(),
         admin_pass: "adminpass".into(),
         cors_origin: "*".into(),
+        trusted_proxy_cidrs: Vec::new(),
         relay_host: "".into(),
         id_server: "".into(),
         api_server: "".into(),
@@ -30,7 +41,11 @@ async fn test_app() -> axum::Router {
         maxmind_license_key: "".into(),
         geoip_source: "auto".into(),
         saml_redirect_uri: "/api/saml/acs".into(),
+        core_token: None,
+        build_token: None,
+        artifact_dir: None,
     };
+    configure(&mut cfg);
     let pool = db::init_pool(&cfg).await.expect("初始化測試資料庫失敗");
     reset_tables(&pool).await;
     db::seed_admin(&pool, &cfg).await.expect("種子管理員失敗");
@@ -43,6 +58,14 @@ async fn reset_tables(pool: &sqlx::MySqlPool) {
     for t in [
         "settings",
         "api_tokens",
+        "oidc_login_flows",
+        "oidc_accounts",
+        "client_login_challenges",
+        "managed_sessions",
+        "managed_client_builds",
+        "managed_nonces",
+        "managed_enrollments",
+        "managed_devices",
         "user_control_roles",
         "device_group_strategies",
         "device_strategies",
@@ -425,7 +448,7 @@ async fn login_options_returns_capabilities() {
     // GET 請求
     let req = Request::builder()
         .method("GET")
-        .uri("/api/login-options")
+        .uri("/api/admin/login-options")
         .body(Body::empty())
         .unwrap();
     let resp = app.clone().oneshot(req).await.unwrap();
@@ -769,6 +792,14 @@ async fn ip_whitelist_blocks_login() {
     )
     .await;
     assert_eq!(s2, StatusCode::FORBIDDEN, "{v2}");
+    let (status, response) = post_json(
+        &app,
+        "/api/admin/login",
+        None,
+        json!({"username":"frank","password":"password123"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{response}");
 
     // 清除白名單後可登入
     let (s3, _) = post_json(
@@ -787,6 +818,132 @@ async fn ip_whitelist_blocks_login() {
     )
     .await;
     assert_eq!(s4, StatusCode::OK, "{v4}");
+}
+
+#[tokio::test]
+async fn ip_whitelist_accepts_forwarding_only_from_trusted_proxies() {
+    let app = test_app_with(|cfg| {
+        cfg.trusted_proxy_cidrs = vec![
+            "192.0.2.10/32".parse().unwrap(),
+            "192.0.2.11/32".parse().unwrap(),
+        ];
+    })
+    .await;
+    let admin = get_admin_token(&app).await;
+    let guid = create_user(&app, &admin, "reverse-proxy-ip", "password123").await;
+    let (status, response) = post_json(
+        &app,
+        &format!("/api/users/{guid}/ip-whitelist"),
+        Some(&admin),
+        json!({"whitelist":"10.0.0.0/8"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    for (peer, forwarded, expected) in [
+        ("192.0.2.10:9876", "10.0.0.42, 192.0.2.11", StatusCode::OK),
+        (
+            "192.0.2.10:9876",
+            "10.0.0.42, 203.0.113.4, 192.0.2.11",
+            StatusCode::FORBIDDEN,
+        ),
+        ("203.0.113.4:9876", "10.0.0.42", StatusCode::FORBIDDEN),
+    ] {
+        let response = with_client_ip(&app, peer)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/login")
+                    .header("content-type", "application/json")
+                    .header("x-forwarded-for", forwarded)
+                    .body(Body::from(
+                        json!({"username":"reverse-proxy-ip","password":"password123"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            expected,
+            "peer {peer}, forwarded {forwarded}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn email_login_checks_ip_before_consuming_code() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+    let guid = create_user(&app, &admin, "email-login-ip", "password123").await;
+    let pool = sqlx::mysql::MySqlPoolOptions::new()
+        .connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    let email = "email-login-ip@example.com";
+    let otp = "172460";
+    sqlx::query("UPDATE users SET email = ?, email_verified = TRUE, ip_whitelist = '10.0.0.0/8' WHERE guid = ?")
+        .bind(email).bind(guid).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO email_codes (email, purpose, code_hash, expires_at) VALUES (?, 'login', ?, NOW() + INTERVAL 5 MINUTE)")
+        .bind(email).bind(rustdesk_api::tfa::hash_code(otp).unwrap()).execute(&pool).await.unwrap();
+
+    let request = json!({"username":email,"type":"email_code","verificationCode":otp});
+    let (status, response) = post_json(&app, "/api/login", None, request.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{response}");
+    let allowed = with_client_ip(&app, "10.0.0.42:4096");
+    let (status, response) = post_json(&allowed, "/api/login", None, request.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["type"], "access_token");
+    let (status, response) = post_json(&allowed, "/api/login", None, request).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+}
+
+#[tokio::test]
+async fn email_only_login_cannot_skip_account_or_site_mfa() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+    let guid = create_user(&app, &admin, "email-mfa-account", "password123").await;
+    let pool = sqlx::mysql::MySqlPoolOptions::new()
+        .connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    let email = "email-mfa-account@example.com";
+    let otp = "271146";
+    sqlx::query("UPDATE users SET email = ?, email_verified = TRUE WHERE guid = ?")
+        .bind(email)
+        .bind(&guid)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO email_codes (email, purpose, code_hash, expires_at) VALUES (?, 'login', ?, NOW() + INTERVAL 5 MINUTE)")
+        .bind(email).bind(rustdesk_api::tfa::hash_code(otp).unwrap()).execute(&pool).await.unwrap();
+
+    let request = json!({"username":email,"type":"email_code","verificationCode":otp});
+    for (totp, mail, site) in [
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        sqlx::query("UPDATE users SET tfa_enabled = ?, email_2fa_enabled = ? WHERE guid = ?")
+            .bind(totp)
+            .bind(mail)
+            .bind(&guid)
+            .execute(&pool)
+            .await
+            .unwrap();
+        if site {
+            let (status, response) = post_json(
+                &app,
+                "/api/admin/settings/tfa-enforced",
+                Some(&admin),
+                json!({"tfa_enforced":true}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{response}");
+        }
+        let (status, response) = post_json(&app, "/api/login", None, request.clone()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{response}");
+        assert!(response.get("access_token").is_none());
+    }
 }
 
 /// 角色權限強制：非管理員無權限被拒。
@@ -3011,7 +3168,7 @@ async fn client_login_requires_email_check_flow_when_tfa_enabled() {
     .await;
     assert_eq!(s1, StatusCode::OK, "{v1}");
 
-    // 第一次 type:"account" 登入 → 回 email_check + tfa_type:"totp"，且不給 token
+    // Flutter（含 iPhone）及桌面端使用相同的 MFA challenge。
     let (s2, v2) = post_json(
         &app,
         "/api/login",
@@ -3021,16 +3178,17 @@ async fn client_login_requires_email_check_flow_when_tfa_enabled() {
     .await;
     assert_eq!(s2, StatusCode::OK, "{v2}");
     assert_eq!(v2["type"], "email_check");
-    assert_eq!(v2["tfa_type"], "totp");
+    assert_eq!(v2["tfa_type"], "tfa_check");
     assert!(v2["access_token"].is_null());
     assert_eq!(v2["user"]["name"], "tfa-client-user");
+    let challenge = v2["secret"].as_str().unwrap();
 
     // 續接：type:"email_code" + 錯誤 tfaCode → 400 驗證碼錯誤
     let (s3, v3) = post_json(
         &app,
         "/api/login",
         None,
-        json!({"username":"tfa-client-user","id":"c","uuid":"u","type":"email_code","verificationCode":"000000","tfaCode":"000000"}),
+        json!({"username":"tfa-client-user","id":"c","uuid":"u","type":"email_code","verificationCode":"000000","tfaCode":"000000","secret":challenge}),
     )
     .await;
     assert_eq!(s3, StatusCode::BAD_REQUEST, "{v3}");
@@ -3041,7 +3199,7 @@ async fn client_login_requires_email_check_flow_when_tfa_enabled() {
         &app,
         "/api/login",
         None,
-        json!({"username":"tfa-client-user","id":"c","uuid":"u","type":"email_code","verificationCode": code, "tfaCode": code}),
+        json!({"username":"tfa-client-user","id":"c","uuid":"u","type":"email_code","verificationCode":code,"tfaCode":code,"secret":challenge}),
     )
     .await;
     assert_eq!(s4, StatusCode::OK, "{v4}");
@@ -3378,7 +3536,27 @@ async fn tfa_continuation_requires_recent_password_challenge() {
     .await;
     assert_eq!(s_first, StatusCode::OK, "{first}");
     assert_eq!(first["type"], "email_check");
+    let proof = first["secret"].as_str().unwrap();
+    let pool = sqlx::MySqlPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    let persisted: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM client_login_challenges WHERE proof_hash = SHA2(?, 256))",
+    )
+    .bind(proof)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(persisted);
 
+    let (status, response) = post_json(
+        &app,
+        &format!("/api/users/{guid}/ip-whitelist"),
+        Some(&admin),
+        json!({"whitelist":"10.0.0.0/8"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
     let code2 = totp
         .generate(
             std::time::SystemTime::now()
@@ -3387,20 +3565,24 @@ async fn tfa_continuation_requires_recent_password_challenge() {
                 .as_secs(),
         )
         .to_string();
-    let (s_second, second) = post_json(
-        &app,
-        "/api/login",
-        None,
-        json!({
-            "username":"tfa-challenge-sec","type":"email_code",
-            "id":"tfa-dev","uuid":"tfa-dev",
-            "tfaCode":code2,"verificationCode":code2
-        }),
-    )
-    .await;
+    let continuation = json!({
+        "username":"tfa-challenge-sec","type":"email_code",
+        "id":"tfa-dev","uuid":"tfa-dev",
+        "tfaCode":code2,"verificationCode":code2,"secret":first["secret"]
+    });
+    let (status, denied) = post_json(&app, "/api/login", None, continuation.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    let allowed = with_client_ip(&app, "10.0.0.42:4096");
+    let mut wrong_device = continuation.clone();
+    wrong_device["uuid"] = json!("different-device");
+    let (status, response) = post_json(&allowed, "/api/login", None, wrong_device).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+    let (s_second, second) = post_json(&allowed, "/api/login", None, continuation.clone()).await;
     assert_eq!(s_second, StatusCode::OK, "{second}");
     assert_eq!(second["type"], "access_token");
     assert!(second["access_token"].is_string());
+    let (status, response) = post_json(&allowed, "/api/login", None, continuation).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
 }
 
 /// API Token 資源範圍：指定 permissions 的 token 只能存取所授權資源；空權限 token 沿用建立者權限。
@@ -3650,4 +3832,856 @@ async fn disabled_device_heartbeat_does_not_revive() {
         revived["last_online"], last_online_1,
         "啟用後 heartbeat 應更新 last_online"
     );
+}
+
+#[tokio::test]
+async fn named_shared_book_import_preserves_personal_book_and_peer_metadata() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+    let (status, book) = post_json(
+        &app,
+        "/api/admin/ab",
+        Some(&admin),
+        json!({"name":"技術支援"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{book}");
+    let guid = book["guid"].as_str().unwrap();
+    let (status, personal) = post_json(&app, "/api/ab/personal", Some(&admin), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{personal}");
+    assert_ne!(personal["guid"], guid);
+
+    for id in ["import-one", "import-two"] {
+        let (status, body) = post_json(
+            &app,
+            "/api/heartbeat",
+            None,
+            json!({"id": id, "name":"Example"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let (status, body) = post_json(&app, &format!("/api/ab/peer/add/{guid}"), Some(&admin),
+        json!({"id":"import-one","alias":"我的名稱","tags":["特別"],"note":"保留備註","password":"keep"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let path = format!("/api/admin/ab/{guid}/peers/import");
+    let (status, first) = post_json(
+        &app,
+        &path,
+        Some(&admin),
+        json!({"device_ids":["import-one","import-two","import-two"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first, json!({"imported":1,"skipped":1}));
+    let (_, second) = post_json(
+        &app,
+        &path,
+        Some(&admin),
+        json!({"device_ids":["import-one","import-two"]}),
+    )
+    .await;
+    assert_eq!(second, json!({"imported":0,"skipped":2}));
+    let (_, value) = get_json(&app, &format!("/api/ab/peers/{guid}"), Some(&admin)).await;
+    let peers = value["peers"].as_array().unwrap();
+    assert_eq!(peers.len(), 2);
+    assert_eq!(peers[0]["alias"], "我的名稱");
+    assert_eq!(peers[0]["tags"], json!(["特別"]));
+    assert_eq!(peers[0]["note"], "保留備註");
+    assert_eq!(peers[0]["password"], "keep");
+
+    let (_, token) = post_json(
+        &app,
+        "/api/admin/api-tokens",
+        Some(&admin),
+        json!({"name":"CLI","permissions":["ab:list"]}),
+    )
+    .await;
+    let token = token["token"].as_str().unwrap();
+    let (status, _) = get_json(&app, &format!("/api/ab/peers/{guid}"), Some(token)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = delete_json(&app, &format!("/api/admin/ab/{guid}"), Some(token)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = delete_json(&app, &format!("/api/admin/ab/{guid}"), Some(&admin)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn audit_connection_search_survives_target_deletion() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+    let (status, body) = post_json(
+        &app,
+        "/api/heartbeat",
+        None,
+        json!({"id":"retired-pc","name":"Retired PC"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _) = post_json(&app, "/api/audit/conn", None,
+        json!({"id":"retired-pc", "peer":["controller-pc","Controller"], "ip":"192.0.2.11", "primary_auth":3, "two_factor":1})).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = delete_json(&app, "/api/devices/retired-pc", Some(&admin)).await;
+    assert_eq!(status, StatusCode::OK);
+    let query = "device=retired-pc&source_ip=192.0.2.11&primary_auth=3";
+    let (status, reply) = get_json(&app, &format!("/api/audits/conn?{query}"), Some(&admin)).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let records = reply["logs"].as_array().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["device_name"], "Retired PC");
+    assert_eq!(records[0]["source_device"], "controller-pc");
+    assert_eq!(records[0]["connection_state"], "authorized");
+    let req = Request::builder()
+        .uri(format!("/api/audits/export/conn?{query}"))
+        .header("authorization", format!("Bearer {admin}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let csv = response.into_body().collect().await.unwrap().to_bytes();
+    assert!(std::str::from_utf8(&csv)
+        .unwrap()
+        .contains("controller-pc,retired-pc,192.0.2.11,3,1,authorized"));
+}
+
+#[tokio::test]
+async fn self_service_tfa_requires_proof_and_revokes_previous_session() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+    let (status, _) = post_json(
+        &app,
+        "/api/admin/me/tfa/prepare",
+        Some(&admin),
+        json!({"proof":"wrong"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, pending) = post_json(
+        &app,
+        "/api/admin/me/tfa/prepare",
+        Some(&admin),
+        json!({"proof":"adminpass"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{pending}");
+    let raw = data_encoding::BASE32_NOPAD
+        .decode(pending["secret"].as_str().unwrap().as_bytes())
+        .unwrap();
+    let totp = totp_rs::Builder::new()
+        .with_algorithm(totp_rs::Algorithm::SHA1)
+        .with_digits(6)
+        .with_step_duration(30)
+        .with_secret(raw)
+        .build()
+        .unwrap();
+    let now = chrono::Utc::now().timestamp() as u64;
+    let (status, result) = post_json(
+        &app,
+        "/api/admin/me/tfa/confirm",
+        Some(&admin),
+        json!({"code":totp.generate(now).to_string()}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["codes"].as_array().unwrap().len(), 8);
+    let (status, _) = get_json(&app, "/api/admin/me/tfa", Some(&admin)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+fn managed_envelope(
+    key: &ed25519_dalek::SigningKey,
+    id: &str,
+    purpose: &str,
+    payload: Value,
+) -> Value {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use ed25519_dalek::Signer;
+    let nonce = uuid::Uuid::new_v4().to_string();
+    let timestamp = chrono::Utc::now().timestamp();
+    let payload = STANDARD.encode(payload.to_string());
+    let signed = format!("rustdesk-managed-v1\n{purpose}\n{id}\n{timestamp}\n{nonce}\n{payload}");
+    let signature = STANDARD.encode(key.sign(signed.as_bytes()).to_bytes());
+    json!({"id": id, "timestamp": timestamp, "nonce": nonce, "payload": payload, "signature": signature})
+}
+
+#[tokio::test]
+async fn managed_enrollment_strategy_and_disconnect() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    const CORE: &str = "test-only-managed-core-token-long-enough";
+    let app = test_app_with(|config| config.core_token = Some(CORE.into())).await;
+    let admin = get_admin_token(&app).await;
+    let user_guid = create_user(&app, &admin, "unrelated", "password123").await;
+    let (_, user) = post_json(
+        &app,
+        "/api/login",
+        None,
+        json!({"username":"unrelated","password":"password123"}),
+    )
+    .await;
+    let unauthorized = user["access_token"].as_str().unwrap();
+
+    let key = ed25519_dalek::SigningKey::from_bytes(&[21; 32]);
+    let id = "managed-test-device";
+    let public_key = STANDARD.encode(key.verifying_key().as_bytes());
+    let registration =
+        json!({"id":id,"uuid":"test-machine","public_key":public_key,"source_ip":"192.0.2.2"});
+    let (status, ordinary) = post_json(
+        &app,
+        "/api/internal/core/register",
+        Some(CORE),
+        registration.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{ordinary}");
+    assert_eq!(ordinary["managed"], false);
+
+    let (status, ticket) = post_json(
+        &app,
+        "/api/admin/device-enrollment",
+        Some(&admin),
+        json!({"device_id":id}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{ticket}");
+    let ticket = ticket["token"].as_str().unwrap();
+    let untrusted_login = json!({
+        "username":"unrelated","password":"password123","id":id,
+        "deviceInfo":{"name":"untrusted-client"}
+    });
+    assert_eq!(
+        post_json(&app, "/api/login", None, untrusted_login.clone())
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let deployment = json!({"id":id,"uuid":"test-machine","pk":public_key});
+    assert_eq!(
+        post_json(
+            &app,
+            "/api/devices/deploy",
+            Some(ticket),
+            deployment.clone()
+        )
+        .await
+        .1["result"],
+        "OK"
+    );
+    assert_eq!(
+        post_json(&app, "/api/devices/deploy", Some(ticket), deployment)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        post_json(&app, "/api/login", None, untrusted_login).await.0,
+        StatusCode::OK
+    );
+
+    assert_eq!(
+        post_json(
+            &app,
+            "/api/internal/core/register",
+            Some(CORE),
+            registration.clone()
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    let mut signed_registration = registration;
+    signed_registration["proof"] =
+        managed_envelope(&key, id, "register", json!({"uuid":"test-machine"}));
+    assert_eq!(
+        post_json(
+            &app,
+            "/api/internal/core/register",
+            Some(CORE),
+            signed_registration.clone()
+        )
+        .await
+        .1["managed"],
+        true
+    );
+    assert_eq!(
+        post_json(
+            &app,
+            "/api/internal/core/register",
+            Some(CORE),
+            signed_registration
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    for token in ["", unauthorized] {
+        let (status, _) = post_json(
+            &app,
+            "/api/internal/core/authorize",
+            Some(CORE),
+            json!({"target":id,"token":token,"source_ip":"192.0.2.1"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    let (_, role) = post_json(
+        &app,
+        "/api/admin/control-roles",
+        Some(&admin),
+        json!({"name":"GuestClipboardDenied","perms":"{\"clipboard\":\"disabled\"}"}),
+    )
+    .await;
+    let role = role["guid"].as_str().unwrap();
+    let (status, _) = post_json(
+        &app,
+        &format!("/api/admin/users/{user_guid}/control-role"),
+        Some(&admin),
+        json!({"control_role_guid":role}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = post_json(
+        &app,
+        &format!("/api/users/{user_guid}/assign-devices"),
+        Some(&admin),
+        json!({"device_guids":[id]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, permit) = post_json(
+        &app,
+        "/api/internal/core/authorize",
+        Some(CORE),
+        json!({"target":id,"token":unauthorized,"source_ip":"192.0.2.1"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{permit}");
+    assert_eq!(permit["permissions"]["clipboard"], "disabled");
+
+    let (status, strategy) = post_json(&app, "/api/admin/strategies", Some(&admin),
+        json!({"name":"ManagedClipboard","settings":"{\"allow-clipboard\":false,\"enable-record-session\":false,\"api-server\":\"ignored\"}","enabled":true})).await;
+    assert_eq!(status, StatusCode::OK, "{strategy}");
+    let strategy = strategy["guid"].as_str().unwrap();
+    assert_eq!(
+        post_json(
+            &app,
+            &format!("/api/admin/strategies/{strategy}/assign"),
+            Some(&admin),
+            json!({"target_type":"device","target_guid":id})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+
+    let session = permit["session_id"].as_str().unwrap();
+    let active = json!({"id":session,"local_id":10,"state":"authorized","source_device":"operator-test","transport":"p2p","primary_auth":1,"two_factor":1});
+    assert_eq!(
+        post_json(
+            &app,
+            "/api/managed/event",
+            None,
+            managed_envelope(&key, id, "event", active)
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+
+    let unknown = uuid::Uuid::new_v4().to_string();
+    let live = json!({"sessions":[{"id":session,"local_id":10},{"id":unknown,"local_id":20}]});
+    let (status, heartbeat) = post_json(
+        &app,
+        "/api/managed/heartbeat",
+        None,
+        managed_envelope(&key, id, "heartbeat", live.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{heartbeat}");
+    assert_eq!(
+        heartbeat["strategy"],
+        json!({"enable-clipboard":"N","enable-record-session":"N"})
+    );
+    assert_eq!(heartbeat["disconnect"], json!([20]));
+    let versioned = json!({"modified_at": heartbeat["modified_at"], "sessions": live["sessions"]});
+    let (_, synced) = post_json(
+        &app,
+        "/api/managed/heartbeat",
+        None,
+        managed_envelope(&key, id, "heartbeat", versioned),
+    )
+    .await;
+    assert!(synced["strategy"].is_null());
+    let (_, devices) = get_json(&app, "/api/devices", Some(&admin)).await;
+    assert_eq!(devices["devices"][0]["managed_strategy_applied"], true);
+    let (status, sessions) = get_json(&app, "/api/admin/sessions", Some(&admin)).await;
+    assert_eq!(status, StatusCode::OK, "{sessions}");
+    assert_eq!(sessions[0]["state"], "active");
+    assert_eq!(sessions[0]["controller_name"], "unrelated");
+    assert_eq!(
+        post_json(
+            &app,
+            &format!("/api/admin/sessions/{session}/disconnect"),
+            Some(&admin),
+            json!({})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+
+    let (_, heartbeat) = post_json(
+        &app,
+        "/api/managed/heartbeat",
+        None,
+        managed_envelope(&key, id, "heartbeat", live),
+    )
+    .await;
+    assert_eq!(heartbeat["disconnect"], json!([10, 20]));
+    let ended = json!({"id":session,"local_id":10,"state":"ended","transport":"p2p"});
+    assert_eq!(
+        post_json(
+            &app,
+            "/api/managed/event",
+            None,
+            managed_envelope(&key, id, "event", ended)
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    let (_, sessions) = get_json(&app, "/api/admin/sessions", Some(&admin)).await;
+    assert_eq!(sessions[0]["state"], "disconnected");
+}
+
+#[tokio::test]
+async fn managed_heartbeat_rejects_session_when_target_owner_is_disabled() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    const CORE: &str = "test-only-managed-core-token-long-enough";
+    let app = test_app_with(|config| config.core_token = Some(CORE.into())).await;
+    let admin = get_admin_token(&app).await;
+    let id = "managed-owner-disabled";
+    let key = ed25519_dalek::SigningKey::from_bytes(&[57; 32]);
+    let (_, ticket) = post_json(
+        &app,
+        "/api/admin/device-enrollment",
+        Some(&admin),
+        json!({"device_id":id,"allow_guest":true}),
+    )
+    .await;
+    let (_, result) = post_json(
+        &app,
+        "/api/devices/deploy",
+        ticket["token"].as_str(),
+        json!({"id":id,"uuid":"test-machine","pk":STANDARD.encode(key.verifying_key().as_bytes())}),
+    )
+    .await;
+    assert_eq!(result["result"], "OK");
+
+    let (status, permit) = post_json(
+        &app,
+        "/api/internal/core/authorize",
+        Some(CORE),
+        json!({"target":id,"source_ip":"192.0.2.1"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{permit}");
+    let session = &permit["session_id"];
+    let active = json!({"id":session,"local_id":28,"state":"authorized","transport":"p2p"});
+    let (status, body) = post_json(
+        &app,
+        "/api/managed/event",
+        None,
+        managed_envelope(&key, id, "event", active),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    // Heartbeat must see the disabled owner before any separate session update.
+    let pool = sqlx::mysql::MySqlPoolOptions::new()
+        .connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE users u JOIN devices d ON d.owner_user_id = u.id SET u.status = 0 WHERE d.guid = ?",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let live = json!({"sessions":[{"id":session,"local_id":28}]});
+    let (status, heartbeat) = post_json(
+        &app,
+        "/api/managed/heartbeat",
+        None,
+        managed_envelope(&key, id, "heartbeat", live),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{heartbeat}");
+    assert_eq!(heartbeat["disconnect"], json!([28]));
+    let (status, body) = post_json(
+        &app,
+        "/api/internal/core/authorize",
+        Some(CORE),
+        json!({"target":id,"source_ip":"192.0.2.1"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+}
+
+#[tokio::test]
+async fn client_build_queue_claim_upload_and_download() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use sha2::{Digest, Sha256};
+    const WORKER: &str = "test-only-client-builder-token-long-enough";
+    let dir = tempfile::tempdir().unwrap();
+    let mut build_settings = None;
+    let app = test_app_with(|config| {
+        config.build_token = Some(WORKER.into());
+        config.artifact_dir = Some(dir.path().to_owned());
+        config.id_server = "id.example.invalid:21116".into();
+        config.api_server = "https://desk.example.invalid".into();
+        config.hbbs_public_key = STANDARD.encode(
+            ed25519_dalek::SigningKey::from_bytes(&[23; 32])
+                .verifying_key()
+                .as_bytes(),
+        );
+        build_settings = Some(config.clone());
+    })
+    .await;
+    let admin = get_admin_token(&app).await;
+    let (status, created) = post_json(
+        &app,
+        "/api/admin/client-builds",
+        Some(&admin),
+        json!({"platform":"windows-x64"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{created}");
+    assert_eq!(
+        post_json(
+            &app,
+            "/api/internal/client-builds/claim",
+            Some("wrong"),
+            json!({"platform":"windows-x64"})
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        post_json(
+            &app,
+            "/api/internal/client-builds/claim",
+            Some(WORKER),
+            json!({"platform":"macos-arm64","minimum_macos":"27.2"})
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    let (status, job) = post_json(
+        &app,
+        "/api/internal/client-builds/claim",
+        Some(WORKER),
+        json!({"platform":"windows-x64"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{job}");
+    assert_eq!(job["id"], created["id"]);
+    assert_eq!(job["config"]["api_server"], "https://desk.example.invalid");
+    let id = job["id"].as_str().unwrap();
+    let lease = job["lease"].as_str().unwrap();
+
+    use std::io::Write;
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    zip.start_file("README", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    zip.write_all(b"test artifact").unwrap();
+    let artifact = zip.finish().unwrap().into_inner();
+    let digest = data_encoding::HEXLOWER.encode(&Sha256::digest(&artifact));
+    let request = |id: &str, method: &str, lease: &str, checksum: &str| {
+        Request::builder()
+            .method(method)
+            .uri(format!("/api/internal/client-builds/{id}/artifact"))
+            .header("authorization", format!("Bearer {WORKER}"))
+            .header("x-build-lease", lease)
+            .header("x-build-sha256", checksum)
+            .body(if method == "PUT" {
+                Body::from(artifact.clone())
+            } else {
+                Body::empty()
+            })
+            .unwrap()
+    };
+    let invalid = app
+        .clone()
+        .oneshot(request(
+            id,
+            "PUT",
+            &uuid::Uuid::new_v4().to_string(),
+            &digest,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), StatusCode::FORBIDDEN);
+    for method in ["PUT", "GET", "PUT"] {
+        let uploaded = app
+            .clone()
+            .oneshot(request(id, method, lease, &digest))
+            .await
+            .unwrap();
+        assert_eq!(uploaded.status(), StatusCode::OK);
+        let bytes = uploaded.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap()["sha256"],
+            digest
+        );
+    }
+    let (status, list) = get_json(&app, "/api/admin/client-builds", Some(&admin)).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list["builds"][0]["status"], "ready");
+    assert_eq!(list["builds"][0]["size_bytes"], artifact.len());
+    let path = format!("/api/admin/client-builds/{id}/download");
+    assert_eq!(
+        get_response(&app, &path, None).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let downloaded = get_response(&app, &path, Some(&admin)).await;
+    assert_eq!(downloaded.status(), StatusCode::OK);
+    assert_eq!(
+        downloaded
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .as_ref(),
+        artifact
+    );
+
+    assert_eq!(
+        post_json(
+            &app,
+            "/api/admin/client-builds",
+            Some(&admin),
+            json!({"platform":"macos-x64"})
+        )
+        .await
+        .0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let (status, mac) = post_json(
+        &app,
+        "/api/admin/client-builds",
+        Some(&admin),
+        json!({"platform":"macos-arm64"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    for request in [
+        json!({"platform":"macos-arm64"}),
+        json!({"platform":"macos-arm64","minimum_macos":"12.3"}),
+    ] {
+        assert_eq!(
+            post_json(
+                &app,
+                "/api/internal/client-builds/claim",
+                Some(WORKER),
+                request
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let (status, claimed) = post_json(
+        &app,
+        "/api/internal/client-builds/claim",
+        Some(WORKER),
+        json!({"platform":"macos-arm64","minimum_macos":"27.2"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{claimed}");
+    assert_eq!(claimed["id"], mac["id"]);
+    assert_eq!(claimed["config"]["minimum_macos"], "27.2");
+    let mac_id = claimed["id"].as_str().unwrap();
+    let mac_lease = claimed["lease"].as_str().unwrap();
+    assert_eq!(
+        app.clone()
+            .oneshot(request(mac_id, "PUT", mac_lease, &digest))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let path = format!("/api/admin/client-builds/{mac_id}/download");
+    let response = get_response(&app, &path, Some(&admin)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()["content-disposition"],
+        format!("attachment; filename=rustdesk-macos-arm64-{mac_id}.zip")
+    );
+
+    let build_settings = build_settings.unwrap();
+    let pool = db::init_pool(&build_settings).await.unwrap();
+    let queue: String =
+        sqlx::query_scalar("SELECT platform FROM managed_client_builds WHERE id = ?")
+            .bind(mac_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(queue, "macos-arm64-27.2");
+    let old_lease = uuid::Uuid::new_v4();
+    let intel_ready = uuid::Uuid::new_v4();
+    let arm_ready = uuid::Uuid::new_v4();
+    let arm_building = uuid::Uuid::new_v4();
+    let mut old_config = claimed["config"].clone();
+    old_config.as_object_mut().unwrap().remove("minimum_macos");
+    for (id, platform, status) in [
+        (intel_ready, "macos-x64", "ready"),
+        (arm_ready, "macos-arm64", "ready"),
+        (arm_building, "macos-arm64", "building"),
+    ] {
+        sqlx::query("INSERT INTO managed_client_builds
+            (id, requested_by, platform, status, config, lease, lease_until, attempts, sha256, size_bytes)
+            VALUES (?, 1, ?, ?, ?, ?, TIMESTAMPADD(HOUR, 8, UTC_TIMESTAMP()), 1, ?, ?)")
+            .bind(id.to_string())
+            .bind(platform)
+            .bind(status)
+            .bind(old_config.to_string())
+            .bind(old_lease.to_string())
+            .bind(&digest)
+            .bind(artifact.len() as i64)
+            .execute(&pool)
+            .await
+            .unwrap();
+        if status == "ready" {
+            std::fs::write(dir.path().join(format!("{id}-{old_lease}.zip")), &artifact).unwrap();
+        }
+    }
+    db::init_pool(&build_settings).await.unwrap();
+    sqlx::query(
+        "UPDATE managed_client_builds SET status = 'ready', lease = ?, failure = NULL WHERE id = ?",
+    )
+    .bind(old_lease.to_string())
+    .bind(arm_ready.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (_, list) = get_json(&app, "/api/admin/client-builds", Some(&admin)).await;
+    assert!(list["builds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["id"] == mac_id
+            && row["platform"] == "macos-arm64"
+            && row["status"] == "ready"));
+    for (id, failure) in [
+        (intel_ready, "platform_retired"),
+        (arm_ready, "minimum_macos_changed"),
+    ] {
+        let row = list["builds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == id.to_string())
+            .unwrap();
+        assert_eq!(row["status"], "failed");
+        assert_eq!(row["failure"], failure);
+        assert_eq!(row["sha256"], digest);
+        let path = format!("/api/admin/client-builds/{id}/download");
+        assert_eq!(
+            get_response(&app, &path, Some(&admin)).await.status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    let (status, rebuilt) = post_json(
+        &app,
+        "/api/internal/client-builds/claim",
+        Some(WORKER),
+        json!({"platform":"macos-arm64","minimum_macos":"27.2"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rebuilt}");
+    assert_eq!(rebuilt["id"], arm_building.to_string());
+    assert_eq!(rebuilt["config"]["minimum_macos"], "27.2");
+    assert_ne!(rebuilt["lease"], old_lease.to_string());
+}
+
+#[tokio::test]
+async fn native_oidc_polls_only_after_browser_second_factor() {
+    use sha2::{Digest, Sha256};
+
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+    let user = create_user(&app, &admin, "oidc-fixture", "password123").await;
+    let pool = sqlx::mysql::MySqlPoolOptions::new()
+        .connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    let (secret, _) = rustdesk_api::tfa::generate_secret("oidc-fixture", "RustDesk").unwrap();
+    sqlx::query("UPDATE users SET tfa_secret = ?, tfa_enabled = TRUE, ip_whitelist = '10.0.0.0/8' WHERE guid = ?")
+        .bind(&secret)
+        .bind(&user)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let proof = "A".repeat(43);
+    let code = "B".repeat(43);
+    let hash = |text: &str| data_encoding::HEXLOWER.encode(&Sha256::digest(text.as_bytes()));
+    sqlx::query(
+        "INSERT INTO oidc_login_flows (state_hash, poll_hash, device_id, device_uuid,
+           verifier, nonce, expires_at, started, user_id, auth_version, mfa_hash, mfa_kind)
+        SELECT ?, ?, 'native-oidc-test', 'test-machine', 'unused', 'unused',
+           TIMESTAMPADD(MINUTE, 5, UTC_TIMESTAMP()), TRUE, id, token_version, ?, 'totp'
+        FROM users WHERE guid = ?",
+    )
+    .bind(hash("test state"))
+    .bind(hash(&code))
+    .bind(hash(&proof))
+    .bind(user)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let poll = format!("/api/oidc/auth-query?code={code}&id=native-oidc-test");
+    let matching = format!("{poll}&uuid=test-machine");
+    let (_, before) = get_json(&app, &matching, None).await;
+    assert_eq!(before["error"], "No authed oidc is found");
+
+    let raw = data_encoding::BASE32_NOPAD
+        .decode(secret.as_bytes())
+        .unwrap();
+    let totp = totp_rs::Builder::new()
+        .with_algorithm(totp_rs::Algorithm::SHA1)
+        .with_digits(6)
+        .with_step_duration(30)
+        .with_secret(raw)
+        .build()
+        .unwrap();
+    let otp = totp.generate(chrono::Utc::now().timestamp() as u64);
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/oauth/mfa")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .header("cookie", format!("rd_oidc_mfa={proof}"))
+                .body(Body::from(format!("proof={proof}&code={otp}")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let (_, wrong_device) = get_json(&app, &format!("{poll}&uuid=another-device"), None).await;
+    assert_eq!(wrong_device["error"], "No authed oidc is found");
+    let (status, denied) = get_json(&app, &matching, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    let allowed = with_client_ip(&app, "10.0.0.42:4096");
+    let (_, after) = get_json(&allowed, &matching, None).await;
+    assert_eq!(after["type"], "access_token");
+    assert_eq!(after["user"]["name"], "oidc-fixture");
+    let (_, reused) = get_json(&allowed, &matching, None).await;
+    assert_eq!(reused["error"], "No authed oidc is found");
 }

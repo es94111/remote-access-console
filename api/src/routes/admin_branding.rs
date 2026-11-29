@@ -168,3 +168,7 @@ pub async fn app_name(pool: &sqlx::MySqlPool) -> String {
         n
     }
 }
+
+pub(crate) async fn logo_data(pool: &sqlx::MySqlPool) -> String {
+    get_setting(pool, K_LOGO_DATA).await.unwrap_or_default()
+}

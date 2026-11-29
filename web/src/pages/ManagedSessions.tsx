@@ -1,0 +1,115 @@
+import { useEffect, useState, type FormEvent } from 'react';
+import { api, getIsAdmin, getPerms, type ManagedSession } from '../api';
+import { Alert } from '../components/Feedback';
+import { CheckField, Field } from '../components/Form';
+import { Card, PageHeader, StatusBadge } from '../components/Page';
+import { formatDateTime, useTimezone } from '../timezone';
+
+const STATES: Record<string, string> = {
+  active: '進行中', disconnecting: '等待中斷確認', disconnected: '已中斷',
+  timeout: '中斷確認逾時', ended: '已結束', offline: '受控端未回報',
+};
+
+export default function ManagedSessions() {
+  const timezone = useTimezone();
+  const [items, setItems] = useState<ManagedSession[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [actionError, setActionError] = useState('');
+  const [device, setDevice] = useState('');
+  const [guest, setGuest] = useState(false);
+  const [ticket, setTicket] = useState('');
+  const [busy, setBusy] = useState('');
+  const admin = getIsAdmin();
+  const perms = getPerms();
+  const canList = admin || perms.includes('logs:view');
+  const canEnroll = admin || perms.includes('devices:enroll');
+  const canDisconnect = admin || perms.includes('sessions:disconnect');
+
+  useEffect(() => {
+    if (!canList) return;
+    let active = true;
+    let timer: number | undefined;
+    async function poll() {
+      try {
+        const sessions = await api.listManagedSessions();
+        if (active) { setItems(sessions); setError(''); }
+      } catch (err) {
+        if (active) setError(err instanceof Error ? err.message : '無法取得工作階段');
+      } finally {
+        if (active) {
+          setLoading(false);
+          timer = window.setTimeout(poll, 3000);
+        }
+      }
+    }
+    void poll();
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [canList]);
+
+  async function enroll(event: FormEvent) {
+    event.preventDefault();
+    if (busy) return;
+    setActionError('');
+    setTicket('');
+    setBusy('enroll');
+    try {
+      const reply = await api.issueEnrollment(device.trim(), guest);
+      setTicket(reply.token);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : '無法核發部署票證');
+    } finally {
+      setBusy('');
+    }
+  }
+
+  async function disconnect(item: ManagedSession) {
+    if (!window.confirm('確定中斷這個遠端工作階段？')) return;
+    setBusy(item.id);
+    setActionError('');
+    try {
+      await api.disconnectManagedSession(item.id);
+      setItems((rows) => rows.map((row) => row.id === item.id ? { ...row, state: 'disconnecting' } : row));
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : '無法中斷連線');
+    } finally {
+      setBusy('');
+    }
+  }
+
+  return <>
+    <PageHeader title="活動連線" />
+    {(error || actionError) && <Alert tone="error">{actionError || error}</Alert>}
+    <div className="stack">
+      {canEnroll && <Card title="受控設備部署">
+        <form className="stack" onSubmit={enroll}>
+          <Field label="RustDesk 設備 ID" value={device} required maxLength={64} onChange={(event) => setDevice(event.target.value)} />
+          <CheckField label="允許未登入的操作者連線" checked={guest} onChange={(event) => setGuest(event.target.checked)} />
+          <button type="submit" className="btn btn--primary" disabled={!!busy || !device.trim()}>核發一次性票證</button>
+        </form>
+        {ticket && <div className="stack">
+          <p>票證有效 10 分鐘。在受控設備執行以下指令完成登記。</p>
+          <code>rustdesk --deploy --token {ticket}</code>
+        </div>}
+      </Card>}
+      {canList && <Card title="工作階段" flush>
+        {loading ? <p role="status">載入中…</p> : items.length === 0 ? <p>目前沒有受控端回報的工作階段。</p> : (
+          <div className="table-wrap"><table className="table">
+            <thead><tr>
+              <th scope="col">受控設備</th><th scope="col">操作者</th><th scope="col">來源 IP</th>
+              <th scope="col">連線方式</th><th scope="col">開始時間</th><th scope="col">狀態</th><th scope="col">操作</th>
+            </tr></thead>
+            <tbody>{items.map((item) => <tr key={item.id}>
+              <td>{item.target_name}（{item.target_device}）</td><td>{item.controller_name ?? '訪客'}</td>
+              <td>{item.source_ip}</td><td>{item.transport === 'relay' ? '中繼' : item.transport === 'p2p' ? 'P2P' : '—'}</td>
+              <td>{formatDateTime(item.created_at, timezone)}</td>
+              <td><StatusBadge tone={item.state === 'active' ? 'success' : 'neutral'}>{STATES[item.state] ?? item.state}</StatusBadge></td>
+              <td>{canDisconnect && ['active', 'offline', 'timeout'].includes(item.state) &&
+                <button type="button" className="btn btn--sm btn--danger" onClick={() => disconnect(item)} disabled={!!busy}>中斷</button>}</td>
+            </tr>)}</tbody>
+          </table></div>
+        )}
+      </Card>}
+    </div>
+  </>;
+}

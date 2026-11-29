@@ -2150,6 +2150,7 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "data-encoding",
+ "ed25519-dalek",
  "flate2",
  "http-body-util",
  "ipnet",
@@ -2167,8 +2168,11 @@ dependencies = [
  "serde_json",
  "sha2",
  "sqlx",
+ "subtle",
  "tar",
+ "tempfile",
  "tokio",
+ "tokio-util",
  "totp-rs",
  "tower",
  "tower-http 0.7.1",
@@ -2605,6 +2609,7 @@ dependencies = [
  "log",
  "memchr",
  "percent-encoding",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",
@@ -2614,6 +2619,7 @@ dependencies = [
  "tokio-stream",
  "tracing",
  "url",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -2674,6 +2680,8 @@ dependencies = [
  "generic-array",
  "log",
  "percent-encoding",
+ "rand",
+ "rsa",
  "serde",
  "sha1",
  "sha2",
@@ -2828,6 +2836,19 @@ dependencies = [
  "filetime",
  "libc",
  "xattr",
+]
+
+[[package]]
+name = "tempfile"
+version = "3.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
+dependencies = [
+ "fastrand",
+ "getrandom 0.4.3",
+ "once_cell",
+ "rustix",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3197,6 +3218,7 @@ checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
 dependencies = [
  "getrandom 0.4.3",
  "js-sys",
+ "serde_core",
  "wasm-bindgen",
 ]
 

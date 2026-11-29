@@ -63,6 +63,10 @@ services:
       SMTP_USER: ${SMTP_USER:-}
       SMTP_PASS: ${SMTP_PASS:-}
       SMTP_FROM: ${SMTP_FROM:-}
+      SMTP_OAUTH_TENANT: ${SMTP_OAUTH_TENANT:-}
+      SMTP_OAUTH_CLIENT: ${SMTP_OAUTH_CLIENT:-}
+      SMTP_OAUTH_SECRET: ${SMTP_OAUTH_SECRET:-}
+      INVITE_BASE_URL: ${INVITE_BASE_URL:-}
       ZEABUR_API_KEY: ${ZEABUR_API_KEY:-}
       ZEABUR_FROM: ${ZEABUR_FROM:-}
       # 用戶端可見的 ID（hbbs）、Relay（hbbr）、API 端點；三者可分開部署。
@@ -72,6 +76,7 @@ services:
       RELAY_SERVERS: ${RELAY_SERVERS:-}
       # hbbs 公開金鑰（data/hbbs/id_ed25519.pub 內容，選填；寫入 config.json 與配置字串）
       HBBS_PUBLIC_KEY: ${HBBS_PUBLIC_KEY:-}
+      RUSTDESK_TRUSTED_PROXY_CIDRS: ${RUSTDESK_TRUSTED_PROXY_CIDRS:-}
       # 地理位置 relay 自動選擇（OSS 相容）
       MAXMIND_LICENSE_KEY: ${MAXMIND_LICENSE_KEY:-}
       GEOIP_DB_PATH: ${GEOIP_DB_PATH:-/data/geoip/GeoLite2-Country.mmdb}
@@ -84,6 +89,8 @@ services:
       LDAP_USER_BASE: ${LDAP_USER_BASE:-}
       LDAP_USER_FILTER: ${LDAP_USER_FILTER:-(uid={})}
       LDAP_DISPLAY_NAME_ATTR: ${LDAP_DISPLAY_NAME_ATTR:-cn}
+      LDAP_STARTTLS: ${LDAP_STARTTLS:-false}
+      LDAP_SEARCH_SCOPE: ${LDAP_SEARCH_SCOPE:-sub}
     ports:
       - "21114:21114"
     volumes:

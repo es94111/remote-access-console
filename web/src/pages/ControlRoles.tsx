@@ -3,7 +3,7 @@ import { api, ControlRole } from '../api';
 import Icon from '../components/Icon';
 import Modal from '../components/Modal';
 import { Alert, AsyncSection, EmptyState } from '../components/Feedback';
-import { Field, SubmitButton } from '../components/Form';
+import { CheckField, Field, SubmitButton } from '../components/Form';
 import { Card, PageHeader, StatusBadge } from '../components/Page';
 
 interface Catalog {
@@ -31,6 +31,7 @@ export default function ControlRoles() {
   const [editing, setEditing] = useState<ControlRole | null>(null);
   const [saving, setSaving] = useState(false);
   const [name, setName] = useState('');
+  const [enabled, setEnabled] = useState(true);
   const [permsMap, setPermsMap] = useState<Record<string, string>>({});
 
   const load = useCallback(async () => {
@@ -52,6 +53,7 @@ export default function ControlRoles() {
   function openCreate() {
     setEditing(null);
     setName('');
+    setEnabled(true);
     setPermsMap({});
     setShowForm(true);
     setActionError('');
@@ -60,6 +62,7 @@ export default function ControlRoles() {
   function openEdit(r: ControlRole) {
     setEditing(r);
     setName(r.name);
+    setEnabled(r.enabled);
     setPermsMap(parsePerms(r.perms));
     setShowForm(true);
     setActionError('');
@@ -82,9 +85,9 @@ export default function ControlRoles() {
     const perms = JSON.stringify(full);
     try {
       if (editing) {
-        await api.updateControlRole(editing.guid, { name: name.trim(), perms });
+        await api.updateControlRole(editing.guid, { name: name.trim(), perms, enabled });
       } else {
-        await api.createControlRole({ name: name.trim(), perms });
+        await api.createControlRole({ name: name.trim(), perms, enabled });
       }
       setShowForm(false);
       await load();
@@ -96,10 +99,6 @@ export default function ControlRoles() {
   }
 
   async function remove(r: ControlRole) {
-    if (r.name === 'Default') {
-      alert('「Default」為內建角色，無法刪除。');
-      return;
-    }
     if (!confirm(`確定刪除控制角色「${r.name}」？`)) return;
     setActionError('');
     try {
@@ -161,12 +160,12 @@ export default function ControlRoles() {
                     <tr key={r.guid}>
                       <td>
                         {r.name}
-                        {r.name === 'Default' && (
+                        {['Default', 'Not Logged'].includes(r.name) && (
                           <span className="badge" style={{ marginLeft: 'var(--space-2)' }}>內建</span>
                         )}
                       </td>
                       <td>
-                        {set === 0 ? (
+                        {!r.enabled ? <StatusBadge tone="neutral">停用</StatusBadge> : set === 0 ? (
                           <span className="text-muted">全部使用用戶端設定</span>
                         ) : (
                           <StatusBadge tone="info" dot={false}>{set} 項覆蓋</StatusBadge>
@@ -176,7 +175,7 @@ export default function ControlRoles() {
                         <button type="button" className="btn btn--sm" onClick={() => openEdit(r)}>
                           <Icon name="settings" size={14} />編輯
                         </button>
-                        {r.name !== 'Default' && (
+                        {!['Default', 'Not Logged'].includes(r.name) && (
                           <button type="button" className="btn btn--sm btn--danger" onClick={() => remove(r)}>
                             <Icon name="trash" size={14} />刪除
                           </button>
@@ -207,7 +206,8 @@ export default function ControlRoles() {
           }
         >
           <form id="cr-form" className="stack" onSubmit={submit}>
-            <Field label="名稱" value={name} onChange={(e) => setName(e.target.value)} required />
+            <Field label="名稱" value={name} readOnly={!!editing && ['Default', 'Not Logged'].includes(editing.name)} onChange={(e) => setName(e.target.value)} required />
+            <CheckField label="啟用控制角色" checked={enabled} onChange={(event) => setEnabled(event.target.checked)} />
             <div className="cr-grid">
               <div className="cr-grid__head">
                 <span>權限</span>
