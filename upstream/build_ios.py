@@ -190,8 +190,8 @@ def build_ios(config, mode, output, *, allow_provisioning_updates=False):
         raise RuntimeError("Use a native Apple Silicon Mac with Xcode")
     env = os.environ.copy()
     env.pop("MACOSX_DEPLOYMENT_TARGET", None)
+    env.pop("IPHONEOS_DEPLOYMENT_TARGET", None)
     env.update({
-        "IPHONEOS_DEPLOYMENT_TARGET": IOS_MINIMUM_VERSION,
         "RUSTDESK_IOS_ID_SERVER": config["id_server"],
         "RUSTDESK_IOS_API_SERVER": config["api_server"],
         "RUSTDESK_IOS_PUBLIC_KEY": config["public_key"],
@@ -212,6 +212,8 @@ def build_ios(config, mode, output, *, allow_provisioning_updates=False):
         env["CARGO_TARGET_DIR"] = str(source / "target")
         install_apple_dependencies(source, env, "arm64-ios", IOS_MINIMUM_VERSION)
         generate_bridge(source, env, "flutter/ios/Runner/bridge_generated.h")
+        # vcpkg and the bridge generator also build tools for the macOS host.
+        env["IPHONEOS_DEPLOYMENT_TARGET"] = IOS_MINIMUM_VERSION
         tool("cargo", "build", "--locked", "--features", "flutter,hwcodec", "--release",
              "--target", "aarch64-apple-ios", "--lib", cwd=source, env=env)
 

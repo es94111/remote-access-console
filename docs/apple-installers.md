@@ -16,11 +16,16 @@ cargo install --locked flutter_rust_bridge_codegen --version 1.80.1 --features u
 
 1. 依[受管模式部署指南](managed-deployment.md#原生簽署工作站)設定測試站、私有工作站 HTTPS 入口和建置 token。從同一測試站取得 iPhone 用的三項公開連線設定。
 2. 在工作站安裝 **Developer ID Application** 憑證及私鑰，並在鑰匙圈配置 `notarytool` 憑證設定檔。以 `RUSTDESK_MACOS_SIGN_IDENTITY` 指定完整簽署身分，將設定檔名稱填入 `RUSTDESK_MACOS_NOTARY_PROFILE`。[Apple Developer ID](https://developer.apple.com/developer-id/)
-   用個人 Apple 開發者會員設定公證時，在 Apple 帳號產生 App 專用密碼，再於終端機提示中輸入。確認下列查詢成功後，將 `RUSTDESK_MACOS_NOTARY_PROFILE` 設為 `rustdesk-notary`。[Apple 公證設定指南](https://developer.apple.com/documentation/technotes/tn3147-migrating-to-the-latest-notarization-tool)
+   用個人 Apple 開發者會員設定公證時，在 Apple 帳號產生 App 專用密碼，再於終端機提示中輸入。把設定檔存進登入鑰匙圈時，工作站使用同一個 `RUSTDESK_MACOS_NOTARY_KEYCHAIN` 路徑查詢及送件。[Apple 公證設定指南](https://developer.apple.com/documentation/technotes/tn3147-migrating-to-the-latest-notarization-tool)
 
    ```sh
-   xcrun notarytool store-credentials rustdesk-notary --apple-id '你的 Apple 帳號' --team-id '你的 Team ID'
-   xcrun notarytool history --keychain-profile rustdesk-notary
+   export RUSTDESK_MACOS_NOTARY_PROFILE=rustdesk-notary
+   export RUSTDESK_MACOS_NOTARY_KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
+   xcrun notarytool store-credentials "$RUSTDESK_MACOS_NOTARY_PROFILE" \
+     --apple-id '你的 Apple 帳號' --team-id '你的 Team ID' \
+     --keychain "$RUSTDESK_MACOS_NOTARY_KEYCHAIN"
+   xcrun notarytool history --keychain-profile "$RUSTDESK_MACOS_NOTARY_PROFILE" \
+     --keychain "$RUSTDESK_MACOS_NOTARY_KEYCHAIN"
    ```
 
 3. 在測試站管理後台的「原生安裝檔」排定 Apple Silicon 建置。確認可送公證後，工作站執行 `python3 upstream/build_worker.py --once`，會用 vcpkg 安裝以 macOS 27.2 為目標的 Apple Silicon 相依套件並將 DMG 送公證。從同一頁下載 ZIP，可取得 DMG、`SHA256SUMS`、建置紀錄與對應原始碼。

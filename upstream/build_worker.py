@@ -267,6 +267,10 @@ def build_macos(source, app_name, env):
     notary_profile = env.get("RUSTDESK_MACOS_NOTARY_PROFILE", "")
     if not identity.startswith("Developer ID Application:") or not notary_profile:
         raise ValueError("macOS requires a Developer ID Application certificate and notarization profile")
+    notary_args = ["--keychain-profile", notary_profile]
+    notary_keychain = env.get("RUSTDESK_MACOS_NOTARY_KEYCHAIN")
+    if notary_keychain:
+        notary_args.extend(("--keychain", notary_keychain))
     app = build_macos_app(source, env)
     metadata = verify_macos_app(app, env)
     metadata["CFBundleDisplayName"] = app_name
@@ -281,7 +285,7 @@ def build_macos(source, app_name, env):
          output, contents, cwd=source, env=env)
     tool("codesign", "--force", "--timestamp", "--sign", identity, output, cwd=source, env=env)
     result = json.loads(tool("xcrun", "notarytool", "submit", output, "--wait", "--output-format", "json",
-                             "--keychain-profile", notary_profile, cwd=source, env=env, capture=True))
+                             *notary_args, cwd=source, env=env, capture=True))
     if result.get("status") != "Accepted":
         raise RuntimeError(f"Apple notarization status: {result.get('status')}, submission: {result.get('id')}")
     tool("xcrun", "stapler", "staple", output, cwd=source, env=env)
