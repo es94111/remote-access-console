@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::env;
 
 /// 應用程式設定，全部從環境變數讀取。
@@ -15,6 +15,8 @@ pub struct Config {
     pub admin_pass: String,
     /// CORS 允許的來源 (e.g. "*" 或特定網域)
     pub cors_origin: String,
+    /// 允許提供 X-Forwarded-For 的反向代理 CIDR。
+    pub trusted_proxy_cidrs: Vec<ipnet::IpNet>,
     /// Relay 伺服器主機（舊版 `RELAY_HOST` fallback，供用戶端設定下載使用）
     pub relay_host: String,
     /// ID / rendezvous 伺服器（hbbs）主機；未設定時沿用 relay_host 以相容單機部署。
@@ -54,6 +56,17 @@ impl Config {
         }
         let relay_host = env::var("RELAY_HOST").unwrap_or_default();
         let id_server = env::var("ID_SERVER").unwrap_or_else(|_| relay_host.clone());
+        let trusted_proxy_cidrs = env::var("RUSTDESK_TRUSTED_PROXY_CIDRS")
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|cidr| !cidr.is_empty())
+            .map(|cidr| {
+                cidr.parse::<ipnet::IpNet>()
+                    .or_else(|_| cidr.parse::<std::net::IpAddr>().map(ipnet::IpNet::from))
+                    .with_context(|| format!("RUSTDESK_TRUSTED_PROXY_CIDRS 格式無效：{cidr}"))
+            })
+            .collect::<Result<_>>()?;
         Ok(Self {
             listen_addr: env::var("LISTEN_ADDR").unwrap_or_else(|_| "0.0.0.0:21114".into()),
             database_url: env::var("DATABASE_URL")
@@ -62,6 +75,7 @@ impl Config {
             admin_user: env::var("ADMIN_USER").unwrap_or_else(|_| "admin".into()),
             admin_pass,
             cors_origin: env::var("CORS_ORIGIN").unwrap_or_else(|_| "*".into()),
+            trusted_proxy_cidrs,
             relay_host,
             id_server,
             api_server: env::var("API_SERVER").unwrap_or_default(),

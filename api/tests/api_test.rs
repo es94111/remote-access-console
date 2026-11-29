@@ -2,6 +2,7 @@
 //! 需要環境變數 TEST_DATABASE_URL 指向一個空的 MySQL 測試庫。
 
 use axum::body::Body;
+use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
@@ -16,6 +17,11 @@ async fn test_app() -> axum::Router {
     test_app_with(|_| {}).await
 }
 
+fn with_client_ip(app: &axum::Router, address: &str) -> axum::Router {
+    let address: std::net::SocketAddr = address.parse().unwrap();
+    app.clone().layer(axum::Extension(ConnectInfo(address)))
+}
+
 async fn test_app_with(configure: impl FnOnce(&mut Config)) -> axum::Router {
     let url =
         std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL 未設定，請指向測試 MySQL 庫");
@@ -26,6 +32,7 @@ async fn test_app_with(configure: impl FnOnce(&mut Config)) -> axum::Router {
         admin_user: "admin".into(),
         admin_pass: "adminpass".into(),
         cors_origin: "*".into(),
+        trusted_proxy_cidrs: Vec::new(),
         relay_host: "".into(),
         id_server: "".into(),
         api_server: "".into(),
@@ -53,6 +60,7 @@ async fn reset_tables(pool: &sqlx::MySqlPool) {
         "api_tokens",
         "oidc_login_flows",
         "oidc_accounts",
+        "client_login_challenges",
         "managed_sessions",
         "managed_client_builds",
         "managed_nonces",
@@ -784,6 +792,14 @@ async fn ip_whitelist_blocks_login() {
     )
     .await;
     assert_eq!(s2, StatusCode::FORBIDDEN, "{v2}");
+    let (status, response) = post_json(
+        &app,
+        "/api/admin/login",
+        None,
+        json!({"username":"frank","password":"password123"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{response}");
 
     // 清除白名單後可登入
     let (s3, _) = post_json(
@@ -802,6 +818,132 @@ async fn ip_whitelist_blocks_login() {
     )
     .await;
     assert_eq!(s4, StatusCode::OK, "{v4}");
+}
+
+#[tokio::test]
+async fn ip_whitelist_accepts_forwarding_only_from_trusted_proxies() {
+    let app = test_app_with(|cfg| {
+        cfg.trusted_proxy_cidrs = vec![
+            "192.0.2.10/32".parse().unwrap(),
+            "192.0.2.11/32".parse().unwrap(),
+        ];
+    })
+    .await;
+    let admin = get_admin_token(&app).await;
+    let guid = create_user(&app, &admin, "reverse-proxy-ip", "password123").await;
+    let (status, response) = post_json(
+        &app,
+        &format!("/api/users/{guid}/ip-whitelist"),
+        Some(&admin),
+        json!({"whitelist":"10.0.0.0/8"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    for (peer, forwarded, expected) in [
+        ("192.0.2.10:9876", "10.0.0.42, 192.0.2.11", StatusCode::OK),
+        (
+            "192.0.2.10:9876",
+            "10.0.0.42, 203.0.113.4, 192.0.2.11",
+            StatusCode::FORBIDDEN,
+        ),
+        ("203.0.113.4:9876", "10.0.0.42", StatusCode::FORBIDDEN),
+    ] {
+        let response = with_client_ip(&app, peer)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/login")
+                    .header("content-type", "application/json")
+                    .header("x-forwarded-for", forwarded)
+                    .body(Body::from(
+                        json!({"username":"reverse-proxy-ip","password":"password123"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            expected,
+            "peer {peer}, forwarded {forwarded}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn email_login_checks_ip_before_consuming_code() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+    let guid = create_user(&app, &admin, "email-login-ip", "password123").await;
+    let pool = sqlx::mysql::MySqlPoolOptions::new()
+        .connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    let email = "email-login-ip@example.com";
+    let otp = "172460";
+    sqlx::query("UPDATE users SET email = ?, email_verified = TRUE, ip_whitelist = '10.0.0.0/8' WHERE guid = ?")
+        .bind(email).bind(guid).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO email_codes (email, purpose, code_hash, expires_at) VALUES (?, 'login', ?, NOW() + INTERVAL 5 MINUTE)")
+        .bind(email).bind(rustdesk_api::tfa::hash_code(otp).unwrap()).execute(&pool).await.unwrap();
+
+    let request = json!({"username":email,"type":"email_code","verificationCode":otp});
+    let (status, response) = post_json(&app, "/api/login", None, request.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{response}");
+    let allowed = with_client_ip(&app, "10.0.0.42:4096");
+    let (status, response) = post_json(&allowed, "/api/login", None, request.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["type"], "access_token");
+    let (status, response) = post_json(&allowed, "/api/login", None, request).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+}
+
+#[tokio::test]
+async fn email_only_login_cannot_skip_account_or_site_mfa() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+    let guid = create_user(&app, &admin, "email-mfa-account", "password123").await;
+    let pool = sqlx::mysql::MySqlPoolOptions::new()
+        .connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    let email = "email-mfa-account@example.com";
+    let otp = "271146";
+    sqlx::query("UPDATE users SET email = ?, email_verified = TRUE WHERE guid = ?")
+        .bind(email)
+        .bind(&guid)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO email_codes (email, purpose, code_hash, expires_at) VALUES (?, 'login', ?, NOW() + INTERVAL 5 MINUTE)")
+        .bind(email).bind(rustdesk_api::tfa::hash_code(otp).unwrap()).execute(&pool).await.unwrap();
+
+    let request = json!({"username":email,"type":"email_code","verificationCode":otp});
+    for (totp, mail, site) in [
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        sqlx::query("UPDATE users SET tfa_enabled = ?, email_2fa_enabled = ? WHERE guid = ?")
+            .bind(totp)
+            .bind(mail)
+            .bind(&guid)
+            .execute(&pool)
+            .await
+            .unwrap();
+        if site {
+            let (status, response) = post_json(
+                &app,
+                "/api/admin/settings/tfa-enforced",
+                Some(&admin),
+                json!({"tfa_enforced":true}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{response}");
+        }
+        let (status, response) = post_json(&app, "/api/login", None, request.clone()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{response}");
+        assert!(response.get("access_token").is_none());
+    }
 }
 
 /// 角色權限強制：非管理員無權限被拒。
@@ -3026,7 +3168,7 @@ async fn client_login_requires_email_check_flow_when_tfa_enabled() {
     .await;
     assert_eq!(s1, StatusCode::OK, "{v1}");
 
-    // 第一次 type:"account" 登入 → 回 email_check + tfa_type:"totp"，且不給 token
+    // Flutter（含 iPhone）及桌面端使用相同的 MFA challenge。
     let (s2, v2) = post_json(
         &app,
         "/api/login",
@@ -3036,16 +3178,17 @@ async fn client_login_requires_email_check_flow_when_tfa_enabled() {
     .await;
     assert_eq!(s2, StatusCode::OK, "{v2}");
     assert_eq!(v2["type"], "email_check");
-    assert_eq!(v2["tfa_type"], "totp");
+    assert_eq!(v2["tfa_type"], "tfa_check");
     assert!(v2["access_token"].is_null());
     assert_eq!(v2["user"]["name"], "tfa-client-user");
+    let challenge = v2["secret"].as_str().unwrap();
 
     // 續接：type:"email_code" + 錯誤 tfaCode → 400 驗證碼錯誤
     let (s3, v3) = post_json(
         &app,
         "/api/login",
         None,
-        json!({"username":"tfa-client-user","id":"c","uuid":"u","type":"email_code","verificationCode":"000000","tfaCode":"000000"}),
+        json!({"username":"tfa-client-user","id":"c","uuid":"u","type":"email_code","verificationCode":"000000","tfaCode":"000000","secret":challenge}),
     )
     .await;
     assert_eq!(s3, StatusCode::BAD_REQUEST, "{v3}");
@@ -3056,7 +3199,7 @@ async fn client_login_requires_email_check_flow_when_tfa_enabled() {
         &app,
         "/api/login",
         None,
-        json!({"username":"tfa-client-user","id":"c","uuid":"u","type":"email_code","verificationCode": code, "tfaCode": code}),
+        json!({"username":"tfa-client-user","id":"c","uuid":"u","type":"email_code","verificationCode":code,"tfaCode":code,"secret":challenge}),
     )
     .await;
     assert_eq!(s4, StatusCode::OK, "{v4}");
@@ -3393,7 +3536,27 @@ async fn tfa_continuation_requires_recent_password_challenge() {
     .await;
     assert_eq!(s_first, StatusCode::OK, "{first}");
     assert_eq!(first["type"], "email_check");
+    let proof = first["secret"].as_str().unwrap();
+    let pool = sqlx::MySqlPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    let persisted: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM client_login_challenges WHERE proof_hash = SHA2(?, 256))",
+    )
+    .bind(proof)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(persisted);
 
+    let (status, response) = post_json(
+        &app,
+        &format!("/api/users/{guid}/ip-whitelist"),
+        Some(&admin),
+        json!({"whitelist":"10.0.0.0/8"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
     let code2 = totp
         .generate(
             std::time::SystemTime::now()
@@ -3402,20 +3565,24 @@ async fn tfa_continuation_requires_recent_password_challenge() {
                 .as_secs(),
         )
         .to_string();
-    let (s_second, second) = post_json(
-        &app,
-        "/api/login",
-        None,
-        json!({
-            "username":"tfa-challenge-sec","type":"email_code",
-            "id":"tfa-dev","uuid":"tfa-dev",
-            "tfaCode":code2,"verificationCode":code2
-        }),
-    )
-    .await;
+    let continuation = json!({
+        "username":"tfa-challenge-sec","type":"email_code",
+        "id":"tfa-dev","uuid":"tfa-dev",
+        "tfaCode":code2,"verificationCode":code2,"secret":first["secret"]
+    });
+    let (status, denied) = post_json(&app, "/api/login", None, continuation.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    let allowed = with_client_ip(&app, "10.0.0.42:4096");
+    let mut wrong_device = continuation.clone();
+    wrong_device["uuid"] = json!("different-device");
+    let (status, response) = post_json(&allowed, "/api/login", None, wrong_device).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+    let (s_second, second) = post_json(&allowed, "/api/login", None, continuation.clone()).await;
     assert_eq!(s_second, StatusCode::OK, "{second}");
     assert_eq!(second["type"], "access_token");
     assert!(second["access_token"].is_string());
+    let (status, response) = post_json(&allowed, "/api/login", None, continuation).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
 }
 
 /// API Token 資源範圍：指定 permissions 的 token 只能存取所授權資源；空權限 token 沿用建立者權限。
@@ -3877,6 +4044,16 @@ async fn managed_enrollment_strategy_and_disconnect() {
     .await;
     assert_eq!(status, StatusCode::OK, "{ticket}");
     let ticket = ticket["token"].as_str().unwrap();
+    let untrusted_login = json!({
+        "username":"unrelated","password":"password123","id":id,
+        "deviceInfo":{"name":"untrusted-client"}
+    });
+    assert_eq!(
+        post_json(&app, "/api/login", None, untrusted_login.clone())
+            .await
+            .0,
+        StatusCode::OK
+    );
     let deployment = json!({"id":id,"uuid":"test-machine","pk":public_key});
     assert_eq!(
         post_json(
@@ -3894,6 +4071,10 @@ async fn managed_enrollment_strategy_and_disconnect() {
             .await
             .0,
         StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        post_json(&app, "/api/login", None, untrusted_login).await.0,
+        StatusCode::OK
     );
 
     assert_eq!(
@@ -4071,6 +4252,81 @@ async fn managed_enrollment_strategy_and_disconnect() {
     );
     let (_, sessions) = get_json(&app, "/api/admin/sessions", Some(&admin)).await;
     assert_eq!(sessions[0]["state"], "disconnected");
+}
+
+#[tokio::test]
+async fn managed_heartbeat_rejects_session_when_target_owner_is_disabled() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    const CORE: &str = "test-only-managed-core-token-long-enough";
+    let app = test_app_with(|config| config.core_token = Some(CORE.into())).await;
+    let admin = get_admin_token(&app).await;
+    let id = "managed-owner-disabled";
+    let key = ed25519_dalek::SigningKey::from_bytes(&[57; 32]);
+    let (_, ticket) = post_json(
+        &app,
+        "/api/admin/device-enrollment",
+        Some(&admin),
+        json!({"device_id":id,"allow_guest":true}),
+    )
+    .await;
+    let (_, result) = post_json(
+        &app,
+        "/api/devices/deploy",
+        ticket["token"].as_str(),
+        json!({"id":id,"uuid":"test-machine","pk":STANDARD.encode(key.verifying_key().as_bytes())}),
+    )
+    .await;
+    assert_eq!(result["result"], "OK");
+
+    let (status, permit) = post_json(
+        &app,
+        "/api/internal/core/authorize",
+        Some(CORE),
+        json!({"target":id,"source_ip":"192.0.2.1"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{permit}");
+    let session = &permit["session_id"];
+    let active = json!({"id":session,"local_id":28,"state":"authorized","transport":"p2p"});
+    let (status, body) = post_json(
+        &app,
+        "/api/managed/event",
+        None,
+        managed_envelope(&key, id, "event", active),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    // Heartbeat must see the disabled owner before any separate session update.
+    let pool = sqlx::mysql::MySqlPoolOptions::new()
+        .connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE users u JOIN devices d ON d.owner_user_id = u.id SET u.status = 0 WHERE d.guid = ?",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let live = json!({"sessions":[{"id":session,"local_id":28}]});
+    let (status, heartbeat) = post_json(
+        &app,
+        "/api/managed/heartbeat",
+        None,
+        managed_envelope(&key, id, "heartbeat", live),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{heartbeat}");
+    assert_eq!(heartbeat["disconnect"], json!([28]));
+    let (status, body) = post_json(
+        &app,
+        "/api/internal/core/authorize",
+        Some(CORE),
+        json!({"target":id,"source_ip":"192.0.2.1"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
 }
 
 #[tokio::test]
@@ -4365,7 +4621,7 @@ async fn native_oidc_polls_only_after_browser_second_factor() {
         .await
         .unwrap();
     let (secret, _) = rustdesk_api::tfa::generate_secret("oidc-fixture", "RustDesk").unwrap();
-    sqlx::query("UPDATE users SET tfa_secret = ?, tfa_enabled = TRUE WHERE guid = ?")
+    sqlx::query("UPDATE users SET tfa_secret = ?, tfa_enabled = TRUE, ip_whitelist = '10.0.0.0/8' WHERE guid = ?")
         .bind(&secret)
         .bind(&user)
         .execute(&pool)
@@ -4420,9 +4676,12 @@ async fn native_oidc_polls_only_after_browser_second_factor() {
     assert_eq!(response.status(), StatusCode::OK);
     let (_, wrong_device) = get_json(&app, &format!("{poll}&uuid=another-device"), None).await;
     assert_eq!(wrong_device["error"], "No authed oidc is found");
-    let (_, after) = get_json(&app, &matching, None).await;
+    let (status, denied) = get_json(&app, &matching, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    let allowed = with_client_ip(&app, "10.0.0.42:4096");
+    let (_, after) = get_json(&allowed, &matching, None).await;
     assert_eq!(after["type"], "access_token");
     assert_eq!(after["user"]["name"], "oidc-fixture");
-    let (_, reused) = get_json(&app, &matching, None).await;
+    let (_, reused) = get_json(&allowed, &matching, None).await;
     assert_eq!(reused["error"], "No authed oidc is found");
 }

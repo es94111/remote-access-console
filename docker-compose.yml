@@ -76,6 +76,7 @@ services:
       RELAY_SERVERS: ${RELAY_SERVERS:-}
       # hbbs 公開金鑰（data/hbbs/id_ed25519.pub 內容，選填；寫入 config.json 與配置字串）
       HBBS_PUBLIC_KEY: ${HBBS_PUBLIC_KEY:-}
+      RUSTDESK_TRUSTED_PROXY_CIDRS: ${RUSTDESK_TRUSTED_PROXY_CIDRS:-}
       # 地理位置 relay 自動選擇（OSS 相容）
       MAXMIND_LICENSE_KEY: ${MAXMIND_LICENSE_KEY:-}
       GEOIP_DB_PATH: ${GEOIP_DB_PATH:-/data/geoip/GeoLite2-Country.mmdb}

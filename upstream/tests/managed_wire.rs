@@ -2,12 +2,12 @@ use std::time::Duration;
 
 use hbb_common::protobuf::{Message, UnknownValueRef};
 use hbb_common::rendezvous_proto::{
-    rendezvous_message::Union, FetchLocalAddr, KeyExchange, PunchHoleRequest, RegisterPk,
-    RelayResponse, RendezvousMessage, RequestRelay,
+    rendezvous_message::Union, FetchLocalAddr, KeyExchange, NatType, PunchHoleRequest,
+    PunchHoleSent, RegisterPk, RelayResponse, RendezvousMessage, RequestRelay,
 };
-use hbb_common::tcp::FramedStream;
+use hbb_common::tcp::{new_listener, FramedStream};
 use hbb_common::tokio;
-use hbb_common::ResultType;
+use hbb_common::{AddrMangle, ResultType};
 use serde_json::{json, Value};
 use sodiumoxide::crypto::{box_, secretbox, sign};
 use tokio::net::{TcpStream, UdpSocket};
@@ -15,6 +15,7 @@ use tokio::net::{TcpStream, UdpSocket};
 const TARGET: &str = "wire-target-001";
 const FIELD: u32 = 120;
 const API: &str = "http://api:21114";
+const RENDEZVOUS: &str = "hbbs-wire:21116";
 
 async fn connect(host: &str) -> ResultType<FramedStream> {
     let socket = TcpStream::connect(host).await?;
@@ -31,8 +32,8 @@ async fn read(socket: &mut FramedStream) -> ResultType<RendezvousMessage> {
 }
 
 // Same signed rendezvous key exchange as the pinned official controlling client.
-async fn secured(server_key: &sign::PublicKey) -> ResultType<FramedStream> {
-    let mut socket = connect("hbbs:21116").await?;
+async fn secured(server_key: &sign::PublicKey, rendezvous: &str) -> ResultType<FramedStream> {
+    let mut socket = FramedStream::new(rendezvous, None, 8_000).await?;
     let Some(Union::KeyExchange(offer)) = read(&mut socket).await?.union else {
         hbb_common::bail!("expected signed key exchange");
     };
@@ -85,6 +86,84 @@ async fn udp_reply(socket: &UdpSocket) -> ResultType<RendezvousMessage> {
     let mut bytes = [0; 65535];
     let size = tokio::time::timeout(Duration::from_secs(8), socket.recv(&mut bytes)).await??;
     Ok(RendezvousMessage::parse_from_bytes(&bytes[..size])?)
+}
+
+async fn check_direct_tcp(
+    server_key: &sign::PublicKey,
+    registered: &UdpSocket,
+    operator: &str,
+    license: &str,
+) -> ResultType<()> {
+    let mut controller = secured(server_key, "hbbs-direct:21116").await?;
+    let mut request = PunchHoleRequest {
+        id: TARGET.to_owned(),
+        token: operator.to_owned(),
+        licence_key: license.to_owned(),
+        nat_type: NatType::ASYMMETRIC.into(),
+        ..Default::default()
+    };
+    // The official 1.5.3 controller advertises UDP via field 7.
+    request
+        .mut_unknown_fields()
+        .add_varint(7, registered.local_addr()?.port().into());
+    let mut packet = RendezvousMessage::new();
+    packet.set_punch_hole_request(request);
+    controller.send(&packet).await?;
+
+    let Some(Union::PunchHole(punch)) = udp_reply(registered).await?.union else {
+        hbb_common::bail!("expected a non-LAN punch");
+    };
+    assert_eq!(permit(&punch, server_key)["kind"], "punch");
+    assert!(
+        punch.unknown_fields().get(4).is_none(),
+        "no UDP port selected"
+    );
+    assert_eq!(
+        AddrMangle::decode(&punch.socket_addr),
+        controller.local_addr()
+    );
+
+    let mut target = secured(server_key, RENDEZVOUS).await?;
+    let target_addr = target.local_addr();
+    assert_eq!(target_addr.ip(), registered.local_addr()?.ip());
+    assert_ne!(controller.local_addr().ip(), target_addr.ip());
+    let listener = new_listener(target_addr, true).await?;
+    packet.set_punch_hole_sent(PunchHoleSent {
+        socket_addr: punch.socket_addr,
+        id: TARGET.to_owned(),
+        relay_server: punch.relay_server,
+        nat_type: NatType::ASYMMETRIC.into(),
+        ..Default::default()
+    });
+    target.send(&packet).await?;
+
+    let Some(Union::PunchHoleResponse(response)) = read(&mut controller).await?.union else {
+        hbb_common::bail!("expected a TCP punch response");
+    };
+    assert!(!response.is_local());
+    assert!(
+        response.unknown_fields().get(9).is_none(),
+        "response must use TCP"
+    );
+    assert_eq!(AddrMangle::decode(&response.socket_addr), target_addr);
+
+    let controller_addr = controller.local_addr();
+    let mut direct = FramedStream::new(target_addr, Some(controller_addr), 8_000).await?;
+    let (accepted, source) =
+        tokio::time::timeout(Duration::from_secs(8), listener.accept()).await??;
+    assert_eq!(source, controller_addr);
+    let mut accepted = FramedStream::from(accepted, target_addr);
+    direct.send_raw(b"controller data".to_vec()).await?;
+    assert_eq!(
+        accepted.next_timeout(8_000).await.unwrap()?.as_ref(),
+        b"controller data"
+    );
+    accepted.send_raw(b"target data".to_vec()).await?;
+    assert_eq!(
+        direct.next_timeout(8_000).await.unwrap()?.as_ref(),
+        b"target data"
+    );
+    Ok(())
 }
 
 async fn post(
@@ -146,7 +225,7 @@ async fn main() -> ResultType<()> {
     assert_eq!(enrolled["result"], "OK");
 
     let udp = UdpSocket::bind("0.0.0.0:0").await?;
-    udp.connect("hbbs:21116").await?;
+    udp.connect(RENDEZVOUS).await?;
     let mut packet = RendezvousMessage::new();
     let mut registration = RegisterPk {
         id: TARGET.to_owned(),
@@ -167,7 +246,7 @@ async fn main() -> ResultType<()> {
     );
     println!("enrollment and signed UDP registration passed");
 
-    let mut controller = secured(&server_key).await?;
+    let mut controller = secured(&server_key, RENDEZVOUS).await?;
     packet.set_punch_hole_request(PunchHoleRequest {
         id: TARGET.to_owned(),
         token: operator.to_owned(),
@@ -182,9 +261,11 @@ async fn main() -> ResultType<()> {
     assert_eq!(local_permit["kind"], "intranet");
     assert_eq!(local_permit["relay_host"], "hbbr");
     println!("official-style key exchange and signed P2P permit passed");
+    check_direct_tcp(&server_key, &udp, operator, &license).await?;
+    println!("non-LAN rendezvous negotiation and two-address TCP transfer passed");
 
     let relay_id = uuid::Uuid::new_v4().to_string();
-    let mut controller = secured(&server_key).await?;
+    let mut controller = secured(&server_key, RENDEZVOUS).await?;
     packet.set_request_relay(RequestRelay {
         id: TARGET.to_owned(),
         token: operator.to_owned(),
@@ -198,7 +279,7 @@ async fn main() -> ResultType<()> {
     let relay_permit = permit(relay_request, &server_key);
     assert_eq!(relay_permit["relay_uuid"], relay_id);
 
-    let mut target = secured(&server_key).await?;
+    let mut target = secured(&server_key, RENDEZVOUS).await?;
     let mut reply = RelayResponse {
         socket_addr: relay_request.socket_addr.clone(),
         ..Default::default()

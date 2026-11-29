@@ -30,6 +30,7 @@ use axum::http::StatusCode;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::MySqlPool;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use crate::auth::{verify_token, Claims};
 use crate::config::Config;
@@ -54,6 +55,7 @@ pub struct AdminLoginReq {
 
 pub async fn admin_login(
     axum::extract::State(state): axum::extract::State<AppState>,
+    ClientIp(ip): ClientIp,
     axum::Json(body): axum::Json<AdminLoginReq>,
 ) -> Result<axum::Json<Value>, ApiError> {
     let Some(user) = admin_ldap::authenticate(&state, &body.username, &body.password).await? else {
@@ -69,13 +71,10 @@ pub async fn admin_login(
     if user.status == 0 {
         return Err(ApiError::forbidden("Account disabled"));
     }
+    client::require_login_ip(&state, &user, &ip).await?;
 
     // TOTP 強制：若管理員已啟用強制，未啟用 2FA 的使用者登入被拒（與 /api/login 一致）
-    let tfa_enforced = admin_settings::get_setting(&state.pool, "tfa_enforced")
-        .await
-        .and_then(|s| s.parse::<bool>().ok())
-        .unwrap_or(false);
-    if tfa_enforced && !user.tfa_enabled {
+    if client::tfa_enforced(&state).await && !user.tfa_enabled {
         return Err(ApiError::forbidden(
             "Two-factor authentication required, please enable 2FA first",
         ));
@@ -775,23 +774,51 @@ where
     }
 }
 
-/// 用戶端 IP 萃取器。優先取 ConnectInfo（真實 socket），
-/// 若無（如測試用 oneshot 直接呼叫）則回退到預設 IP，避免 500。
+/// 由 TCP 來源和受信任的反向代理推導用戶端 IP。
 pub struct ClientIp(pub String);
 
 impl<S> FromRequestParts<S> for ClientIp
 where
+    AppState: FromRef<S>,
     S: Send + Sync,
 {
     type Rejection = ApiError;
 
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        let ip = parts
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let mut ip = parts
             .extensions
-            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-            .map(|ci| ci.0.ip().to_string())
-            .unwrap_or_else(|| "0.0.0.0".to_string());
-        Ok(Self(ip))
+            .get::<axum::extract::ConnectInfo<SocketAddr>>()
+            .map(|ci| ci.0.ip().to_canonical())
+            .unwrap_or(Ipv4Addr::UNSPECIFIED.into());
+        let app_state = AppState::from_ref(state);
+        let trusted = |address| {
+            app_state
+                .cfg
+                .trusted_proxy_cidrs
+                .iter()
+                .any(|net| net.contains(&address))
+        };
+        if trusted(ip) {
+            let headers: Vec<_> = parts.headers.get_all("x-forwarded-for").iter().collect();
+            let invalid = || ApiError::bad_request("代理提供的來源 IP 格式無效");
+            // Inspect the hops nearest to the API first. A client can supply the prefix.
+            for header in headers.into_iter().rev() {
+                if !trusted(ip) {
+                    break;
+                }
+                for hop in header.to_str().map_err(|_| invalid())?.rsplit(',') {
+                    if !trusted(ip) {
+                        return Ok(Self(ip.to_string()));
+                    }
+                    ip = hop
+                        .trim()
+                        .parse::<IpAddr>()
+                        .map_err(|_| invalid())?
+                        .to_canonical();
+                }
+            }
+        }
+        Ok(Self(ip.to_string()))
     }
 }
 
@@ -1107,6 +1134,46 @@ pub async fn require_user_in_scope(
     }
 }
 
+#[derive(sqlx::FromRow)]
+struct DeviceScopeTarget {
+    id: i64,
+    owner_user_id: Option<i64>,
+    device_group_id: Option<i64>,
+    owner_group_id: Option<i64>,
+}
+
+impl DeviceScopeTarget {
+    const SELECT: &str =
+        "SELECT d.id, d.owner_user_id, d.device_group_id, u.group_id AS owner_group_id
+         FROM devices d LEFT JOIN users u ON u.id = d.owner_user_id WHERE d.guid = ?";
+
+    fn require_scope(&self, scope: &ScopeInfo, actor_id: i64) -> Result<i64, ApiError> {
+        let has_explicit_scope = scope.has_individual
+            || !scope.device_group_ids.is_empty()
+            || !scope.user_group_ids.is_empty()
+            || scope.include_unassigned;
+        let own_allowed =
+            self.owner_user_id == Some(actor_id) && (scope.has_individual || !has_explicit_scope);
+        let device_group_allowed = self
+            .device_group_id
+            .is_some_and(|id| scope.device_group_ids.contains(&id));
+        let owner_group_allowed = self
+            .owner_group_id
+            .is_some_and(|id| scope.user_group_ids.contains(&id));
+        let unassigned_allowed = self.owner_user_id.is_none() && scope.include_unassigned;
+        if scope.has_global
+            || own_allowed
+            || device_group_allowed
+            || owner_group_allowed
+            || unassigned_allowed
+        {
+            Ok(self.id)
+        } else {
+            Err(ApiError::forbidden("Insufficient permission"))
+        }
+    }
+}
+
 /// 確認目標設備位於目前委派角色可管理的 scope。
 pub async fn require_device_in_scope(
     pool: &MySqlPool,
@@ -1114,41 +1181,13 @@ pub async fn require_device_in_scope(
     is_admin: bool,
     target_guid: &str,
 ) -> Result<i64, ApiError> {
-    type DeviceScopeTarget = (i64, Option<i64>, Option<i64>, Option<i64>);
-    let target: Option<DeviceScopeTarget> = sqlx::query_as(
-        "SELECT d.id, d.owner_user_id, d.device_group_id, u.group_id
-         FROM devices d
-         LEFT JOIN users u ON u.id = d.owner_user_id
-         WHERE d.guid = ?",
-    )
-    .bind(target_guid)
-    .fetch_optional(pool)
-    .await?;
-    let Some((target_id, owner_user_id, device_group_id, owner_group_id)) = target else {
-        return Err(ApiError::not_found("設備不存在"));
-    };
-    if is_admin {
-        return Ok(target_id);
-    }
-    let scope = load_scope(pool, actor_id, false).await;
-    if scope.has_global {
-        return Ok(target_id);
-    }
-    let has_explicit_scope = scope.has_individual
-        || !scope.device_group_ids.is_empty()
-        || !scope.user_group_ids.is_empty()
-        || scope.include_unassigned;
-    let own_allowed =
-        owner_user_id == Some(actor_id) && (scope.has_individual || !has_explicit_scope);
-    let device_group_allowed =
-        device_group_id.is_some_and(|id| scope.device_group_ids.contains(&id));
-    let owner_group_allowed = owner_group_id.is_some_and(|id| scope.user_group_ids.contains(&id));
-    let unassigned_allowed = owner_user_id.is_none() && scope.include_unassigned;
-    if own_allowed || device_group_allowed || owner_group_allowed || unassigned_allowed {
-        Ok(target_id)
-    } else {
-        Err(ApiError::forbidden("Insufficient permission"))
-    }
+    let target: DeviceScopeTarget = sqlx::query_as(sqlx::AssertSqlSafe(DeviceScopeTarget::SELECT))
+        .bind(target_guid)
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(|| ApiError::not_found("設備不存在"))?;
+    let scope = load_scope(pool, actor_id, is_admin).await;
+    target.require_scope(&scope, actor_id)
 }
 
 /// 檢查非管理員是否有指定權限；管理員一律通過。無權限回 Err(forbidden)。

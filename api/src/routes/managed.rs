@@ -8,10 +8,10 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use sqlx::MySqlPool;
+use sqlx::{MySqlConnection, MySqlPool};
 use subtle::ConstantTimeEq;
 
-use super::{AppState, Session};
+use super::{AppState, DeviceScopeTarget, Session};
 use crate::error::ApiError;
 
 pub(crate) async fn migrate(pool: &MySqlPool) -> anyhow::Result<()> {
@@ -71,14 +71,9 @@ pub async fn issue_ticket(
     {
         return Err(ApiError::bad_request("設備 ID 格式無效"));
     }
-    let known: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM devices WHERE guid = ?)")
-        .bind(id)
-        .fetch_one(&state.pool)
-        .await?;
-    if !known {
-        if !session.is_admin {
-            return Err(ApiError::forbidden("只有管理員可核准全新的設備"));
-        }
+    let scope = super::load_scope(&state.pool, session.sub, session.is_admin).await;
+    let mut tx = state.pool.begin().await?;
+    if session.is_admin {
         sqlx::query(
             "INSERT INTO devices (guid, name, owner_user_id) VALUES (?, ?, ?)
                      ON DUPLICATE KEY UPDATE guid = guid",
@@ -86,15 +81,24 @@ pub async fn issue_ticket(
         .bind(id)
         .bind(id)
         .bind(session.sub)
-        .execute(&state.pool)
+        .execute(&mut *tx)
         .await?;
     }
-    let target = session.require_device_in_scope(&state.pool, id).await?;
+    let device: DeviceScopeTarget = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "{} FOR UPDATE",
+        DeviceScopeTarget::SELECT
+    )))
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| ApiError::forbidden("只有管理員可核准全新的設備"))?;
+    let target = device.require_scope(&scope, session.sub)?;
     let token = format!("rdm-{}", super::oidc_login::secret());
     sqlx::query("INSERT INTO managed_enrollments (device_id, token_hash, allow_guest, expires_at)
         VALUES (?, ?, ?, TIMESTAMPADD(MINUTE, 10, UTC_TIMESTAMP()))
         ON DUPLICATE KEY UPDATE token_hash = VALUES(token_hash), allow_guest = VALUES(allow_guest), expires_at = VALUES(expires_at)")
-        .bind(target).bind(hash(token.as_bytes())).bind(body.allow_guest).execute(&state.pool).await?;
+        .bind(target).bind(hash(token.as_bytes())).bind(body.allow_guest).execute(&mut *tx).await?;
+    tx.commit().await?;
     super::log_console(&state.pool, session.sub, "device_enrollment_issue", id).await;
     Ok(Json(
         json!({ "token": token, "device_id": id, "expires_in": 600 }),
@@ -336,6 +340,7 @@ struct Operator {
 
 async fn lookup_operator(
     state: &AppState,
+    conn: &mut MySqlConnection,
     token: &str,
     ip: std::net::IpAddr,
 ) -> Result<Option<Operator>, ApiError> {
@@ -346,17 +351,15 @@ async fn lookup_operator(
     let claims =
         crate::auth::verify_token(&state.cfg.jwt_secret, token).map_err(|_| unauthorized())?;
     let operator: Operator = sqlx::query_as(
-        "SELECT id, name, status, token_version, ip_whitelist FROM users WHERE id = ?",
+        "SELECT id, name, status, token_version, ip_whitelist FROM users WHERE id = ? FOR SHARE",
     )
     .bind(claims.sub)
-    .fetch_optional(&state.pool)
+    .fetch_optional(conn)
     .await?
     .ok_or_else(unauthorized)?;
     if operator.status != 1
         || operator.token_version != claims.ver
-        || operator.ip_whitelist.as_deref().is_some_and(|list| {
-            !list.trim().is_empty() && !super::client::ip_allowed(&ip.to_string(), list)
-        })
+        || !super::client::login_ip_allowed(&ip.to_string(), operator.ip_whitelist.as_deref())
     {
         return Err(unauthorized());
     }
@@ -364,7 +367,7 @@ async fn lookup_operator(
 }
 
 async fn eligible(
-    state: &AppState,
+    conn: &mut MySqlConnection,
     operator: Option<&Operator>,
     device: &Device,
 ) -> Result<bool, ApiError> {
@@ -372,12 +375,12 @@ async fn eligible(
         return Ok(false);
     }
     if let Some(owner) = device.owner_user_id {
-        let disabled: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id = ? AND status = 0)")
+        let status: Option<i8> =
+            sqlx::query_scalar("SELECT status FROM users WHERE id = ? FOR SHARE")
                 .bind(owner)
-                .fetch_one(&state.pool)
+                .fetch_optional(&mut *conn)
                 .await?;
-        if disabled {
+        if status.is_none_or(|status| status == 0) {
             return Ok(false);
         }
     }
@@ -395,12 +398,12 @@ async fn eligible(
             OR EXISTS(SELECT 1 FROM device_group_access WHERE device_group_id = ?
                AND ((target_type = 'user' AND target_id = u.id) OR (target_type = 'group' AND target_id = u.group_id)))
         ))")
-        .bind(device.owner_user_id).bind(operator.id).bind(device.device_group_id).fetch_one(&state.pool).await?;
+        .bind(device.owner_user_id).bind(operator.id).bind(device.device_group_id).fetch_one(conn).await?;
     Ok(allowed)
 }
 
 async fn control_permissions(
-    state: &AppState,
+    conn: &mut MySqlConnection,
     operator: Option<&Operator>,
 ) -> Result<Value, ApiError> {
     let role: Option<String> = match operator {
@@ -408,8 +411,8 @@ async fn control_permissions(
                 (SELECT IF(cr.enabled, cr.perms, '{}') FROM user_control_roles ucr
                  JOIN control_roles cr ON cr.id = ucr.control_role_id WHERE ucr.user_id = ? AND cr.name <> 'Not Logged'),
                 (SELECT perms FROM control_roles WHERE name = 'Default' AND enabled))")
-            .bind(user.id).fetch_one(&state.pool).await?,
-        None => sqlx::query_scalar::<_, String>("SELECT perms FROM control_roles WHERE name = 'Not Logged' AND enabled").fetch_optional(&state.pool).await?,
+            .bind(user.id).fetch_one(conn).await?,
+        None => sqlx::query_scalar::<_, String>("SELECT perms FROM control_roles WHERE name = 'Not Logged' AND enabled").fetch_optional(conn).await?,
     };
     Ok(role
         .and_then(|raw| serde_json::from_str(&raw).ok())
@@ -422,24 +425,30 @@ pub async fn core_authorize(
     Json(body): Json<Authorize>,
 ) -> Result<Json<Value>, ApiError> {
     require_core(&state, &headers)?;
-    let device = find_device(&state, &body.target)
-        .await?
-        .ok_or_else(|| ApiError::forbidden("受控設備尚未部署"))?;
-    let operator = lookup_operator(&state, &body.token, body.source_ip).await?;
-    if !eligible(&state, operator.as_ref(), &device).await? {
-        return Err(ApiError::forbidden("此使用者無法連線到指定設備"));
-    }
-    let permissions = control_permissions(&state, operator.as_ref()).await?;
     let relay_host = if let Some(requested) = &body.relay_host {
         super::admin_relay::is_live(&state, requested)
             .await
             .then(|| requested.clone())
     } else {
-        super::admin_relay::pick_live(&state, &device.guid, body.source_ip).await
+        super::admin_relay::pick_live(&state, &body.target, body.source_ip).await
     };
+    // Keep the device and account status stable until the pending session is committed.
+    let mut tx = state.pool.begin().await?;
+    let device =
+        sqlx::query_as::<_, Device>(sqlx::AssertSqlSafe(format!("{DEVICE_SELECT} FOR SHARE")))
+            .bind(&body.target)
+            .bind(&body.target)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| ApiError::forbidden("受控設備尚未部署"))?;
+    let operator = lookup_operator(&state, &mut tx, &body.token, body.source_ip).await?;
+    if !eligible(&mut tx, operator.as_ref(), &device).await? {
+        return Err(ApiError::forbidden("此使用者無法連線到指定設備"));
+    }
     if body.relay_required && relay_host.is_none() {
         return Err(ApiError::bad_gateway("中繼不可用"));
     }
+    let permissions = control_permissions(&mut tx, operator.as_ref()).await?;
     let id = uuid::Uuid::new_v4().to_string();
     sqlx::query("INSERT INTO managed_sessions (id, target_device, target_id, target_owner_id, target_name,
             controller_id, controller_name, token_version, source_ip, target_ip, relay_uuid, relay_host)
@@ -448,7 +457,8 @@ pub async fn core_authorize(
         .bind(operator.as_ref().map(|user| user.id)).bind(operator.as_ref().map(|user| &user.name))
         .bind(operator.as_ref().map(|user| user.token_version)).bind(body.source_ip.to_string())
         .bind(device.last_ip).bind(body.relay_uuid.map(|id| id.to_string())).bind(&relay_host)
-        .execute(&state.pool).await?;
+        .execute(&mut *tx).await?;
+    tx.commit().await?;
     Ok(Json(
         json!({ "session_id": id, "target": device.guid, "permissions": permissions, "relay_host": relay_host,
                     "relay_uuid": body.relay_uuid,
@@ -553,10 +563,14 @@ pub async fn heartbeat(
         let id = connection.id.to_string();
         let row: Option<(String, Option<i32>, bool, bool)> = sqlx::query_as(
             "SELECT s.state, s.local_id,
-            (s.disconnect_at IS NOT NULL OR (s.controller_id IS NOT NULL AND
+            (s.disconnect_at IS NOT NULL OR d.status = 0 OR NOT (d.owner_user_id <=> s.target_owner_id)
+               OR (d.owner_user_id IS NOT NULL AND (owner.id IS NULL OR owner.status = 0))
+               OR (s.controller_id IS NOT NULL AND
                   (u.id IS NULL OR u.status <> 1 OR u.token_version <> s.token_version))),
             s.created_at >= TIMESTAMPADD(SECOND, -45, UTC_TIMESTAMP())
-             FROM managed_sessions s LEFT JOIN users u ON u.id = s.controller_id
+             FROM managed_sessions s JOIN devices d ON d.id = s.target_id
+             LEFT JOIN users owner ON owner.id = d.owner_user_id
+             LEFT JOIN users u ON u.id = s.controller_id
              WHERE s.id = ? AND s.target_id = ?",
         )
         .bind(&id)

@@ -1,12 +1,12 @@
 # 受管連線與原生安裝檔
 
-受控端使用本專案建置的 RustDesk 1.5.3。控制端可沿用官方 RustDesk 1.5.3，設定同一組 ID Server、HTTPS API Server 和 hbbs 公開金鑰後登入。受管模式使用原生 TCP／UDP，涵蓋 P2P 和受管 hbbr。未登入的操作者僅能連到明確勾選訪客存取的設備。
+受控端使用本專案建置的 RustDesk 1.5.3。控制端可沿用官方 RustDesk 1.5.3，設定同一組 ID Server、HTTPS API Server 和 hbbs 公開金鑰後登入。受管模式使用 UDP 向 hbbs 註冊並傳送心跳，遠端連線使用 TCP P2P 或受管 hbbr 的 TCP 中繼。未登入的操作者僅能連到明確勾選訪客存取的設備。
 
 ## Docker Compose 測試環境
 
 1. 完成 MySQL 和 hbbs 資料目錄的備份。既有 Compose 部署使用 `data/mysql/` 與 `data/hbbs/`，升級時沿用同一組 MySQL 資料目錄和 `id_ed25519`、`id_ed25519.pub`。在新的隔離環境，可先用一般 Compose 啟動 hbbs 取得這個環境自己的公開金鑰。
 2. 在該環境的 `.env` 設定 `ID_SERVER`、`API_SERVER` 和 `HBBS_PUBLIC_KEY`。API Server 使用受控端和控制端都能連到的 HTTPS 網址，TLS 在反向代理終止。將 `RUSTDESK_CORE_TOKEN` 設為獨立隨機值，例如用 `openssl rand -hex 32` 產生。中繼需設定相同的 token 及其實際對外名稱 `RUSTDESK_RELAY_PUBLIC_HOST`。預設 21117 的 DNS 名稱省略埠號，自訂埠使用 `host:port`。
-3. 主控台「設定 → 伺服器與部署」填入所有受管 hbbr 的對外位址。單台可用 `RELAY_HOST` 作為預設。API 每 5 秒做 TCP 健康檢查，依序考量設備群組優先區域、兩端地理距離、國別和設定順序。城市定位需自行提供 `RUSTDESK_GEOIP_CITY_DB`，例如映射到 `/data/geoip/GeoLite2-City.mmdb`。
+3. 主控台「設定 → 伺服器與部署」填入所有受管 hbbr 的對外位址。單台可用 `RELAY_HOST` 作為預設。API 每 5 秒做 TCP 健康檢查，依序考量設備群組優先區域、兩端地理距離、國別和設定順序。使用城市定位時，將自行取得的資料庫存入主機的 `./data/geoip/GeoLite2-City.mmdb`，再把 `RUSTDESK_GEOIP_CITY_DB` 設為容器內的 `/data/geoip/GeoLite2-City.mmdb`。
 4. 在隔離環境啟動新版服務，確認原有管理資料和公開金鑰一致。
 
    ```sh
@@ -27,7 +27,7 @@
 
 受管模式負責登入、ACL 和工作階段權限。操作者仍須通過受控端原有的連線核准或密碼驗證。設備角色在登入工作階段時確定，套用新角色時重新連線。設備策略會在策略版本變更時同步設定。參考 [RustDesk 存取控制](https://rustdesk.com/docs/en/self-host/rustdesk-server-pro/permissions/) 及 [控制角色](https://rustdesk.com/docs/en/self-host/rustdesk-server-pro/control-role/)。
 
-可用獨立的 Docker 測試重跑部署、簽署的 P2P 許可、中繼資料轉送及中斷指令。測試專案使用臨時資料庫與金鑰，且沒有公開連接埠。Windows 和 macOS 桌面端還需執行兩台實機的遠端連線驗收。
+可用獨立的 Docker 測試重跑部署、P2P 許可驗簽、中繼資料轉送及中斷指令。測試使用兩個內部網路的位址觸發 hbbs 的非區網打洞分支，再於同一測試容器內驗證兩端可用 TCP 雙向傳輸。Windows 和 macOS 桌面端還需執行兩台實機的遠端連線驗收。
 
 ```sh
 docker compose -p rustdesk-wire-check -f upstream/tests/compose.yaml up --build --exit-code-from wire-check
@@ -59,6 +59,7 @@ Mac 受控端和 iPhone 控制端的首版建置與實機驗收步驟見 [Apple 
 
 ## 身分與寄信
 
+- 啟用 IP 白名單並透過反向代理提供登入時，請在 API 的 `RUSTDESK_TRUSTED_PROXY_CIDRS` 填入轉送鏈中受信任的代理位址或 CIDR，以逗號分隔。代理須以實際連線來源設定或附加 `X-Forwarded-For`。未設定時，API 使用直接連線的來源位址。
 - OIDC 需要 HTTPS discovery、IdP 簽發的 ID token 和回呼 `/api/oauth/callback`。原生用戶端會在瀏覽器完成驗證後取得登入結果。若需要第二因素，可使用 IdP 提供的 MFA 聲明，或帳號已設定的驗證方式。
 - LDAP 的 TLS 可用 `ldaps://`，或對 `ldap://` 啟用 StartTLS。搜尋範圍支援整個子樹與單一層級。
 - 在主控台「設定 → 通知」選擇 Microsoft 365 SMTP OAuth2，填入租用戶 ID、應用程式 ID、用戶端密碼、寄件地址與 SMTP 帳號。邀請郵件的網址取自 `INVITE_BASE_URL`，預設沿用 `API_SERVER`。Microsoft 365 帳號需要 Exchange Online 的應用程式 SMTP 權限及信箱授權。參考 [RustDesk 的 Microsoft 365 設定](https://rustdesk.com/docs/en/self-host/rustdesk-server-pro/smtp/microsoft-365/)。

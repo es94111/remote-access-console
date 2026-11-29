@@ -26,7 +26,7 @@ pub async fn seed_admin(pool: &MySqlPool, cfg: &Config) -> anyhow::Result<()> {
     ensure_admin(pool, cfg).await
 }
 
-async fn run_migrations(pool: &MySqlPool) -> anyhow::Result<()> {
+pub(crate) async fn run_migrations(pool: &MySqlPool) -> anyhow::Result<()> {
     sqlx::query(
         r#"
         CREATE TABLE IF NOT EXISTS users (
@@ -164,6 +164,21 @@ async fn run_migrations(pool: &MySqlPool) -> anyhow::Result<()> {
     ] {
         ensure_column(pool, "audit_logs", column, ddl).await?;
     }
+
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS client_login_challenges (
+            proof_hash CHAR(64) PRIMARY KEY,
+            user_id INT NOT NULL,
+            auth_version INT NOT NULL,
+            device_hash CHAR(64) NOT NULL,
+            method VARCHAR(16) NOT NULL,
+            expires_at DATETIME NOT NULL,
+            INDEX idx_client_login_challenges_expiry (expires_at),
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+    )
+    .execute(pool)
+    .await?;
 
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS oidc_login_flows (

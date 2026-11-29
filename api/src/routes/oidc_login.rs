@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use super::{admin_oidc::OidcFull, AppState};
+use super::{admin_oidc::OidcFull, client, AppState, ClientIp};
 use crate::{error::ApiError, models::User};
 
 const BROWSER_COOKIE: &str = "rd_oidc_state";
@@ -196,6 +196,7 @@ struct Flow {
 
 pub async fn callback(
     State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
     headers: HeaderMap,
     Query(query): Query<CallbackQuery>,
 ) -> Result<Response, ApiError> {
@@ -232,7 +233,10 @@ pub async fn callback(
 
     let cfg = load_config(&state).await?;
     let claims = exchange(&state, &cfg, &flow, &code).await?;
-    let user = resolve_user(&state, &claims).await?;
+    let user = resolve_user(&state.pool, &claims).await?;
+    if flow.poll_hash.is_none() {
+        client::require_login_ip(&state, &user, &ip).await?;
+    }
     if let Some(kind) = account_challenge(&state, &user, &claims).await? {
         let proof = secret();
         if kind == "email" {
@@ -386,13 +390,12 @@ async fn exchange(
     Ok(claims)
 }
 
-async fn resolve_user(state: &AppState, claims: &Claims) -> Result<User, ApiError> {
+async fn resolve_user(pool: &sqlx::MySqlPool, claims: &Claims) -> Result<User, ApiError> {
     let identity = hash(&format!("{}\n{}", claims.iss, claims.sub));
-    let mut tx = state.pool.begin().await?;
     let lookup = "SELECT u.* FROM users u JOIN oidc_accounts o ON o.user_id = u.id WHERE o.identity_hash = ?";
     if let Some(user) = sqlx::query_as(lookup)
         .bind(&identity)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(pool)
         .await?
     {
         return Ok(user);
@@ -404,20 +407,42 @@ async fn resolve_user(state: &AppState, claims: &Claims) -> Result<User, ApiErro
         .unwrap_or_default();
     let verified = !email.is_empty()
         && (claims.email_verified == true || claims.email_verified.as_str() == Some("true"));
-    let existing: Option<(i64,)> = if verified {
-        sqlx::query_as(
+    let candidate: Option<i64> = if verified {
+        sqlx::query_scalar(
             "SELECT id FROM users WHERE email = ? AND email_verified AND NOT is_admin
                         AND NOT EXISTS (SELECT 1 FROM oidc_accounts WHERE user_id = users.id)
-                        AND (SELECT COUNT(*) FROM users WHERE email = ?) = 1 FOR UPDATE",
+                        AND (SELECT COUNT(*) FROM users WHERE email = ?) = 1",
         )
         .bind(email)
         .bind(email)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(pool)
         .await?
     } else {
         None
     };
-    let user_id = if let Some((id,)) = existing {
+    let mut tx = pool.begin().await?;
+    let existing = if let Some(id) = candidate {
+        // Serialize competing links to the same local user and recheck its current binding.
+        let user: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM users WHERE id = ? AND email = ? AND email_verified AND NOT is_admin FOR UPDATE",
+        )
+        .bind(id)
+        .bind(email)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let available: bool = sqlx::query_scalar(
+            "SELECT (SELECT COUNT(*) FROM users WHERE email = ?) = 1
+                AND NOT EXISTS (SELECT 1 FROM oidc_accounts WHERE user_id = ?)",
+        )
+        .bind(email)
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+        user.filter(|_| available)
+    } else {
+        None
+    };
+    let user_id = if let Some(id) = existing {
         id
     } else {
         let display: String = claims
@@ -429,12 +454,13 @@ async fn resolve_user(state: &AppState, claims: &Claims) -> Result<User, ApiErro
             .chars()
             .take(128)
             .collect();
-        let name = format!("oidc-{}", &identity[..32]);
+        let guid = uuid::Uuid::new_v4().to_string();
+        let name = format!("oidc-{guid}");
         sqlx::query(
             "INSERT INTO users (guid, name, password_hash, email, display_name, email_verified)
-                     VALUES (?, ?, '', ?, ?, ?) ON DUPLICATE KEY UPDATE id = LAST_INSERT_ID(id)",
+                     VALUES (?, ?, '', ?, ?, ?)",
         )
-        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(guid)
         .bind(name)
         .bind(if verified { email } else { "" })
         .bind(display)
@@ -443,12 +469,22 @@ async fn resolve_user(state: &AppState, claims: &Claims) -> Result<User, ApiErro
         .await?
         .last_insert_id() as i64
     };
-    sqlx::query("INSERT INTO oidc_accounts (identity_hash, user_id) VALUES (?, ?) ON DUPLICATE KEY UPDATE user_id = user_id")
-        .bind(&identity).bind(user_id).execute(&mut *tx).await?;
-    tx.commit().await?;
+    let result = sqlx::query("INSERT INTO oidc_accounts (identity_hash, user_id) VALUES (?, ?)")
+        .bind(&identity)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await;
+    match result {
+        Ok(_) => tx.commit().await?,
+        Err(sqlx::Error::Database(error)) if error.is_unique_violation() => {
+            // A concurrent login linked this identity. Roll back any newly created user.
+            tx.rollback().await?;
+        }
+        Err(error) => return Err(error.into()),
+    }
     Ok(sqlx::query_as(lookup)
         .bind(identity)
-        .fetch_one(&state.pool)
+        .fetch_one(pool)
         .await?)
 }
 
@@ -460,10 +496,7 @@ async fn account_challenge(
     if user.status == 0 {
         return Err(ApiError::forbidden("帳號已停用"));
     }
-    let enforce = super::admin_settings::get_setting(&state.pool, "tfa_enforced")
-        .await
-        .as_deref()
-        == Some("true");
+    let enforce = client::tfa_enforced(state).await;
     if claims.amr.iter().any(|method| method == "mfa") {
         return Ok(None);
     }
@@ -511,6 +544,7 @@ pub struct MfaForm {
 
 pub async fn complete_mfa(
     State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
     headers: HeaderMap,
     Form(body): Form<MfaForm>,
 ) -> Result<Response, ApiError> {
@@ -535,6 +569,9 @@ pub async fn complete_mfa(
         .bind(user_id)
         .fetch_one(&state.pool)
         .await?;
+    if !native {
+        client::require_login_ip(&state, &user, &ip).await?;
+    }
     if super::client::check_login_locked(&state, &user.name).await {
         return Err(ApiError::forbidden("驗證嘗試過多，請稍候再試"));
     }
@@ -582,6 +619,7 @@ pub struct NativeQuery {
 
 pub async fn native_query(
     State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
     Query(query): Query<NativeQuery>,
 ) -> Result<Response, ApiError> {
     if query.code.len() != 43 || !valid_device(&query.id, &query.uuid) {
@@ -607,6 +645,10 @@ pub async fn native_query(
             Json(json!({ "error": "No authed oidc is found" })),
         )));
     };
+    if !client::login_ip_allowed(&ip, user.ip_whitelist.as_deref()) {
+        tx.rollback().await?;
+        return Err(client::deny_login_ip(&state, &user, &ip).await);
+    }
     sqlx::query("UPDATE oidc_login_flows SET consumed = TRUE WHERE poll_hash = ?")
         .bind(code)
         .execute(&mut *tx)
@@ -650,7 +692,7 @@ pub(crate) fn secret() -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
-fn hash(value: &str) -> String {
+pub(super) fn hash(value: &str) -> String {
     data_encoding::HEXLOWER.encode(&Sha256::digest(value.as_bytes()))
 }
 
@@ -674,4 +716,50 @@ fn private_response(body: impl IntoResponse) -> Response {
         HeaderValue::from_static("no-referrer"),
     );
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires an isolated MySQL database in TEST_DATABASE_URL"]
+    async fn new_oidc_subject_creates_one_account_even_with_a_similar_local_name() {
+        let pool = sqlx::MySqlPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        crate::db::run_migrations(&pool).await.unwrap();
+        let subject = uuid::Uuid::new_v4().to_string();
+        let claims: Claims = serde_json::from_value(json!({
+            "iss": "https://idp.example.test",
+            "sub": subject,
+            "aud": "test-client",
+            "nonce": "test",
+            "name": subject,
+        }))
+        .unwrap();
+        let identity = hash(&format!("{}\n{}", claims.iss, claims.sub));
+        let previous_name = format!("oidc-{}", &identity[..32]);
+        sqlx::query(
+            "INSERT INTO users (guid, name, password_hash, is_admin) VALUES (?, ?, '', TRUE)",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(&previous_name)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let (first, second) =
+            tokio::join!(resolve_user(&pool, &claims), resolve_user(&pool, &claims));
+        let first = first.map_err(|error| error.message).unwrap();
+        assert_eq!(first.id, second.map_err(|error| error.message).unwrap().id);
+        assert_ne!(first.name, previous_name);
+        assert!(!first.is_admin);
+        let created: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE display_name = ?")
+            .bind(subject)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(created, 1);
+    }
 }
