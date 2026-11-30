@@ -121,14 +121,23 @@ jobs:
         run: cd web && npm audit --audit-level=high
 
   docker:
-    name: Docker build (${{ matrix.component }})
+    name: ${{ matrix.check }}
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        component: [api, web]
+        include:
+          - component: api
+            check: Docker build (api)
+            image: rustdesk-api:ci
+          - component: web
+            check: Docker build (web)
+            image: rustdesk-web:ci
+          - component: upstream
+            check: Managed core protocol
+            image: rustdesk-wire-check-core:local
 
     steps:
       - name: Checkout repository
@@ -137,21 +146,21 @@ jobs:
           persist-credentials: false
 
       - name: Build image
+        if: matrix.component != 'upstream'
         env:
           COMPONENT: ${{ matrix.component }}
-        run: docker build --pull --tag "rustdesk-$COMPONENT:ci" "$COMPONENT"
-
-  managed-wire:
-    name: Managed core protocol
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+          IMAGE: ${{ matrix.image }}
+        run: docker build --pull --tag "$IMAGE" "$COMPONENT"
 
       - name: Build and verify managed core
+        if: matrix.component == 'upstream'
         run: docker compose -p rustdesk-wire-check -f upstream/tests/compose.yaml up --build --exit-code-from wire-check
+
+      - name: Scan image for fixable high-risk vulnerabilities
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          docker save --output "$RUNNER_TEMP/image.tar" "$IMAGE"
+          docker run --rm --volume "$RUNNER_TEMP/image.tar:/scan/image.tar:ro" \
+            aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb \
+            image --input /scan/image.tar --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1

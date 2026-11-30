@@ -218,7 +218,7 @@ npm run build # 產出 dist/
 
 - **單元測試**：Rust 密碼 hash、JWT 簽發/驗證（`cargo test --lib`）。
 - **整合測試**：登入、通訊錄往返、管理 CRUD、錯誤信封、禁用阻擋登入（`cargo test --test api_test`）。
-- GitHub Actions 在隔離 MySQL 執行整合測試，並執行 Rust 格式檢查、Clippy、Web 型別檢查、建置及 `cargo audit`、`npm audit`。每支 PR 也會建置 API 與 Web 映像，並在隔離 Compose 環境驗證受管核心連線。
+- GitHub Actions 在隔離 MySQL 執行整合測試，並執行 Rust 格式檢查、Clippy、Web 型別檢查、建置及 `cargo audit`、`npm audit`。每支 PR 也會建置 API 與 Web 映像，並在隔離 Compose 環境驗證受管核心連線。Trivy 掃描三個實際建置的映像，檢查有修補版的高風險與重大漏洞。
 - Dependabot 每日提出依賴更新 PR，minor 與 patch 更新符合合併條件後會自動合併。
 
 ## 安全

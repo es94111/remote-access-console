@@ -14,7 +14,9 @@ RUN touch src/main.rs src/lib.rs \
 
 # 階段 2: 執行環境
 FROM debian:trixie-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates wget \
+RUN apt-get update \
+    && apt-get upgrade -y \
+    && apt-get install -y --no-install-recommends ca-certificates wget \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /build/target/release/rustdesk-api /usr/local/bin/rustdesk-api
 EXPOSE 21114

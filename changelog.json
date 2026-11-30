@@ -17,7 +17,11 @@
         },
         {
           "tag": "fixed",
-          "text": "更新 Rust、Node.js 與 MySQL 8.4 LTS。在合併前驗證資料庫整合測試與容器建置。"
+          "text": "更新 Rust、Node.js 與 MySQL 8.4 LTS。在合併前驗證資料庫整合測試、容器建置與受管核心連線。"
+        },
+        {
+          "tag": "fixed",
+          "text": "容器建置套用 Debian 與 Alpine 安全更新，以 Trivy 掃描 API、Web 與受管核心映像。"
         }
       ]
     },
