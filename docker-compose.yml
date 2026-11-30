@@ -102,6 +102,7 @@ services:
       mysql:
         condition: service_healthy
     healthcheck:
+      # API_IMAGE 可指定舊版映像，保留新舊映像都支援的探活命令。
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:21114/api/health"]
       interval: 10s
       timeout: 5s

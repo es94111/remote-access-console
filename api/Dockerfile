@@ -12,12 +12,23 @@ COPY src ./src
 RUN touch src/main.rs src/lib.rs \
     && cargo build --locked --release
 
-# 階段 2: 執行環境
-FROM debian:trixie-slim
-RUN apt-get update \
-    && apt-get upgrade -y \
-    && apt-get install -y --no-install-recommends ca-certificates wget \
-    && rm -rf /var/lib/apt/lists/*
+# 只加入動態連結所需的 GCC 執行期套件，保留 Debian 套件資料供掃描。
+FROM debian:trixie-slim AS runtime-libraries
+WORKDIR /tmp
+RUN set -eu; \
+    apt-get update; \
+    apt-get download gcc-14-base libgcc-s1; \
+    mkdir -p /runtime/var/lib/dpkg/status.d /runtime/usr/bin; \
+    for archive in ./*.deb; do \
+        package="$(dpkg-deb --field "$archive" Package)"; \
+        dpkg-deb --extract "$archive" /runtime; \
+        { dpkg-deb --field "$archive"; printf 'Status: install ok installed\n'; } \
+            > "/runtime/var/lib/dpkg/status.d/$package"; \
+    done; \
+    ln -s /usr/local/bin/rustdesk-api /runtime/usr/bin/wget
+
+FROM gcr.io/distroless/base-nossl-debian13:latest
+COPY --from=runtime-libraries /runtime/ /
 COPY --from=builder /build/target/release/rustdesk-api /usr/local/bin/rustdesk-api
 EXPOSE 21114
 ENV LISTEN_ADDR=0.0.0.0:21114

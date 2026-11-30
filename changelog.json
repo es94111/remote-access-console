@@ -1,6 +1,22 @@
 {
-  "currentVersion": "0.16.1",
+  "currentVersion": "0.16.2",
   "releases": [
+    {
+      "version": "0.16.2",
+      "date": "2026-11-30",
+      "title": "精簡 API 映像的 Debian 執行環境",
+      "type": "fixed",
+      "changes": [
+        {
+          "tag": "fixed",
+          "text": "改用精簡 Debian 13 基底，移除 API 執行時不需要的系統套件，處理基底映像的高風險通報。"
+        },
+        {
+          "tag": "fixed",
+          "text": "使用 API 執行檔進行容器健康檢查，並支援舊版 Compose 的本機探活指令。"
+        }
+      ]
+    },
     {
       "version": "0.16.1",
       "date": "2026-11-30",

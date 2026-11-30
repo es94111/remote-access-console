@@ -409,6 +409,8 @@ GeoIP 庫由 API 容器啟動時自動下載、每週更新：
 
 公開端點 `GET /api/health` 回傳 `{ status, db, version }`（檢查 DB `SELECT 1`），供 Docker `HEALTHCHECK` 與負載平衡器探活使用，不需登入。
 
+API 映像使用精簡的 Debian 13 執行環境。可執行 `docker compose exec api rustdesk-api healthcheck` 查看容器內的健康檢查結果。舊版 Compose 的本機 `wget` 探活指令仍相容。
+
 ## 連線與部署模式
 
 - **一般模式**使用官方 OSS hbbs／hbbr 處理連線流量，管理 API 負責登入、通訊錄、設備與後台管理。若需要瀏覽器控制，可自行建置 Web Client 並透過 `/web/` 和 WebSocket 反向代理連線。

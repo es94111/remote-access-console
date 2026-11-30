@@ -2,11 +2,50 @@ use rustdesk_api::config::Config;
 use rustdesk_api::db;
 use rustdesk_api::geoip;
 use rustdesk_api::routes::{build_router, AppState};
+use std::ffi::OsStr;
+use std::io::Write;
+use std::path::Path;
+use std::process::ExitCode;
+use std::time::Duration;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::trace::TraceLayer;
 
+const HEALTHCHECK_URL: &str = "http://127.0.0.1:21114/api/health";
+
+fn main() -> anyhow::Result<ExitCode> {
+    let mut args = std::env::args_os();
+    let invoked_as_wget = args
+        .next()
+        .is_some_and(|program| Path::new(&program).file_name() == Some(OsStr::new("wget")));
+    let probe = if invoked_as_wget {
+        // 舊版 Compose 拉取新版映像後仍可執行原本的本機健康檢查。
+        anyhow::ensure!(
+            args.next().is_some_and(|arg| arg == "-qO-")
+                && args.next().is_some_and(|arg| arg == HEALTHCHECK_URL)
+                && args.next().is_none(),
+            "相容的 wget 指令僅支援 API 的本機健康檢查"
+        );
+        true
+    } else {
+        args.next().is_some_and(|arg| arg == "healthcheck")
+    };
+    if probe {
+        let result = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(run_healthcheck());
+        return match result {
+            Ok(()) => Ok(ExitCode::SUCCESS),
+            Err(error) if invoked_as_wget => Ok(wget_failure_code(&error)),
+            Err(error) => Err(error),
+        };
+    }
+    run_server()?;
+    Ok(ExitCode::SUCCESS)
+}
+
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn run_server() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
@@ -118,6 +157,36 @@ async fn main() -> anyhow::Result<()> {
     .with_graceful_shutdown(shutdown_signal())
     .await?;
     Ok(())
+}
+
+async fn run_healthcheck() -> anyhow::Result<()> {
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(5))
+        .build()?
+        .get(HEALTHCHECK_URL)
+        .send()
+        .await?
+        .error_for_status()?;
+    anyhow::ensure!(
+        response.status().is_success(),
+        "API 健康檢查收到 HTTP {}",
+        response.status()
+    );
+    std::io::stdout().write_all(&response.bytes().await?)?;
+    Ok(())
+}
+
+// 舊 wget -qO- 探活在網路、檔案輸出和 HTTP 失敗時保持安靜及原退出碼。
+fn wget_failure_code(error: &anyhow::Error) -> ExitCode {
+    let code = match error.downcast_ref::<reqwest::Error>() {
+        Some(request) if request.status().is_some() => 8,
+        Some(_) => 4,
+        None if error.is::<std::io::Error>() => 3,
+        None => 8,
+    };
+    ExitCode::from(code)
 }
 
 async fn shutdown_signal() {
