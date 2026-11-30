@@ -154,16 +154,17 @@ fn parse_expiry(s: &str) -> Result<DatabaseDateTime, ApiError> {
     if s.is_empty() {
         return Err(ApiError::bad_request("expires_at 不能為空"));
     }
+    let date_fields = normalize_expiry_date(s);
     for format in [
         format_description!("[year padding:none]-[month padding:none]-[day padding:none]T[hour padding:none]:[minute padding:none]:[second padding:none]"),
         format_description!("[year padding:none]-[month padding:none]-[day padding:none]T[hour padding:none]:[minute padding:none]"),
     ] {
-        if let Ok(dt) = time::PrimitiveDateTime::parse(s, format) {
+        if let Ok(dt) = time::PrimitiveDateTime::parse(&date_fields, format) {
             return Ok(DatabaseDateTime::from(dt));
         }
     }
     if let Ok(date) = time::Date::parse(
-        s,
+        &date_fields,
         format_description!("[year padding:none]-[month padding:none]-[day padding:none]"),
     ) {
         return Ok(DatabaseDateTime::from(date.with_time(time!(23:59:59))));
@@ -176,6 +177,27 @@ fn parse_expiry(s: &str) -> Result<DatabaseDateTime, ApiError> {
     Err(ApiError::bad_request(
         "expires_at 格式錯誤，請用 YYYY-MM-DDTHH:MM:SS 或 YYYY-MM-DD",
     ))
+}
+
+fn normalize_expiry_date(input: &str) -> String {
+    // 舊版接受帶正負號的年份及補零，但符號與年份數字須相連。
+    let unsigned_date = input.strip_prefix(['+', '-']).unwrap_or(input);
+    let year_width = unsigned_date.find('-').unwrap_or(unsigned_date.len());
+    let sign_width = input.len() - unsigned_date.len();
+    let (year, remainder) = input.split_at(sign_width + year_width);
+    let mut normalized = if sign_width == 0 {
+        year.to_owned()
+    } else {
+        year.parse::<i32>()
+            .map_or_else(|_| year.to_owned(), |year| year.to_string())
+    };
+    // 日期與時間其他欄位的數字前可有空白。
+    normalized.extend(
+        remainder
+            .split_inclusive(['-', 'T', ':'])
+            .map(str::trim_start),
+    );
+    normalized
 }
 
 /// 刪除 token。
@@ -327,6 +349,10 @@ mod tests {
             ("2026-01-02T04:05:06", "2026-01-02 04:05:06"),
             ("2026-1-2T4:5:6", "2026-01-02 04:05:06"),
             ("2026-01-02T04:05", "2026-01-02 04:05:00"),
+            ("2026-01-02T 04:05", "2026-01-02 04:05:00"),
+            ("+02026-01-02T04:05", "2026-01-02 04:05:00"),
+            ("2026- 1- 2T4: 5: 6", "2026-01-02 04:05:06"),
+            ("2026- 1- 2", "2026-01-02 23:59:59"),
             ("2026-01-02", "2026-01-02 23:59:59"),
             ("0", "1970-01-01 00:00:00"),
         ] {
@@ -336,5 +362,7 @@ mod tests {
         }
         assert!(parse_expiry("2026-01-02T04:05:06+08:00").is_err());
         assert!(parse_expiry("2026-02-29").is_err());
+        assert!(parse_expiry("2026-01-02T0 4:05").is_err());
+        assert!(parse_expiry("- 2026-01-02T04:05").is_err());
     }
 }

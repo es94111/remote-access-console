@@ -12,6 +12,8 @@ jobs:
   rust:
     name: Rust API
     runs-on: ubuntu-latest
+    env:
+      RUST_VERSION: '1.100.0'
     services:
       mysql:
         image: mysql:8.4.13
@@ -32,19 +34,19 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Set up stable Rust
+      - name: Set up Rust 1.100.0
         shell: bash
         run: |
           set -euo pipefail
           export PATH="$HOME/.cargo/bin:$PATH"
           if ! command -v rustup >/dev/null 2>&1; then
             command -v curl >/dev/null 2>&1 || { echo "curl is required to install Rust" >&2; exit 1; }
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$RUST_VERSION"
             export PATH="$HOME/.cargo/bin:$PATH"
           fi
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          rustup toolchain install stable --profile minimal --component clippy --component rustfmt
-          rustup default stable
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy --component rustfmt
+          rustup default "$RUST_VERSION"
           rustc --version
           cargo --version
           cargo clippy --version
@@ -138,3 +140,18 @@ jobs:
         env:
           COMPONENT: ${{ matrix.component }}
         run: docker build --pull --tag "rustdesk-$COMPONENT:ci" "$COMPONENT"
+
+  managed-wire:
+    name: Managed core protocol
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build and verify managed core
+        run: docker compose -p rustdesk-wire-check -f upstream/tests/compose.yaml up --build --exit-code-from wire-check
