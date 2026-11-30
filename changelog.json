@@ -1,6 +1,30 @@
 {
-  "currentVersion": "0.16.0",
+  "currentVersion": "0.16.1",
   "releases": [
+    {
+      "version": "0.16.1",
+      "date": "2026-11-30",
+      "title": "更新管理介面與 API 的依賴",
+      "type": "fixed",
+      "changes": [
+        {
+          "tag": "fixed",
+          "text": "更新管理介面與伺服器 API 使用的套件，維持設備、帳號與連線管理的既有操作。"
+        },
+        {
+          "tag": "fixed",
+          "text": "更換停止維護的日期時間套件，保留 API 日期格式及現有資料庫的日期欄位相容性。"
+        },
+        {
+          "tag": "fixed",
+          "text": "更新 Rust、Node.js 與 MySQL 8.4 LTS。在合併前驗證資料庫整合測試、容器建置與受管核心連線。"
+        },
+        {
+          "tag": "fixed",
+          "text": "容器建置套用 Debian 與 Alpine 安全更新，以 Trivy 掃描 API、Web 與受管核心映像。"
+        }
+      ]
+    },
     {
       "version": "0.16.0",
       "date": "2026-11-29",

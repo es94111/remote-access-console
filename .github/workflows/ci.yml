@@ -13,24 +13,40 @@ jobs:
     name: Rust API
     runs-on: ubuntu-latest
     env:
-      TEST_DATABASE_URL: ${{ secrets.TEST_DATABASE_URL }}
+      RUST_VERSION: '1.100.0'
+    services:
+      mysql:
+        image: mysql:8.4.13
+        env:
+          MYSQL_DATABASE: rustdeskci
+          MYSQL_USER: rustdeskci
+          MYSQL_PASSWORD: rustdesk-ci-test-only
+          MYSQL_RANDOM_ROOT_PASSWORD: 'yes'
+        ports:
+          - 3306/tcp
+        options: >-
+          --health-cmd "MYSQL_PWD=$MYSQL_PASSWORD mysql --protocol=TCP --host=127.0.0.1 --user=$MYSQL_USER --database=$MYSQL_DATABASE --execute='SELECT 1'"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+          --health-start-period 30s
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Set up stable Rust
+      - name: Set up Rust 1.100.0
         shell: bash
         run: |
           set -euo pipefail
           export PATH="$HOME/.cargo/bin:$PATH"
           if ! command -v rustup >/dev/null 2>&1; then
             command -v curl >/dev/null 2>&1 || { echo "curl is required to install Rust" >&2; exit 1; }
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$RUST_VERSION"
             export PATH="$HOME/.cargo/bin:$PATH"
           fi
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          rustup toolchain install stable --profile minimal --component clippy --component rustfmt
-          rustup default stable
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy --component rustfmt
+          rustup default "$RUST_VERSION"
           rustc --version
           cargo --version
           cargo clippy --version
@@ -38,7 +54,7 @@ jobs:
 
       - name: Clippy
         shell: bash
-        run: cd api && cargo clippy --all-targets -- -D warnings
+        run: cd api && cargo clippy --locked --all-targets -- -D warnings
 
       - name: Fmt check
         shell: bash
@@ -46,19 +62,16 @@ jobs:
 
       - name: Unit tests
         shell: bash
-        run: cd api && cargo test --lib
+        run: cd api && cargo test --locked --lib
 
       - name: Integration tests
-        if: env.TEST_DATABASE_URL != ''
-        shell: bash
-        run: cd api && cargo test --test api_test -- --test-threads=1
-
-      - name: Integration tests not configured
-        if: env.TEST_DATABASE_URL == ''
+        env:
+          TEST_DATABASE_URL: mysql://rustdeskci:rustdesk-ci-test-only@127.0.0.1:${{ job.services.mysql.ports['3306'] }}/rustdeskci
         shell: bash
         run: |
-          echo "TEST_DATABASE_URL is not configured; DB integration tests are skipped."
-          echo "Set repository secret TEST_DATABASE_URL to a reachable MySQL URL to enable them."
+          cd api
+          cargo test --locked --test api_test -- --test-threads=1
+          cargo test --locked --lib -- --ignored --test-threads=1
 
       - name: Install cargo-audit
         shell: bash
@@ -82,12 +95,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Set up Node.js 24
-        uses: actions/setup-node@v7
+      - name: Set up Node.js 26.13.1
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: '24'
+          node-version: '26.13.1'
           cache: npm
           cache-dependency-path: web/package-lock.json
 
@@ -106,3 +119,48 @@ jobs:
       - name: Audit dependencies
         shell: bash
         run: cd web && npm audit --audit-level=high
+
+  docker:
+    name: ${{ matrix.check }}
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - component: api
+            check: Docker build (api)
+            image: rustdesk-api:ci
+          - component: web
+            check: Docker build (web)
+            image: rustdesk-web:ci
+          - component: upstream
+            check: Managed core protocol
+            image: rustdesk-wire-check-core:local
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build image
+        if: matrix.component != 'upstream'
+        env:
+          COMPONENT: ${{ matrix.component }}
+          IMAGE: ${{ matrix.image }}
+        run: docker build --pull --tag "$IMAGE" "$COMPONENT"
+
+      - name: Build and verify managed core
+        if: matrix.component == 'upstream'
+        run: docker compose -p rustdesk-wire-check -f upstream/tests/compose.yaml up --build --exit-code-from wire-check
+
+      - name: Scan image for fixable high-risk vulnerabilities
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          docker save --output "$RUNNER_TEMP/image.tar" "$IMAGE"
+          docker run --rm --volume "$RUNNER_TEMP/image.tar:/scan/image.tar:ro" \
+            aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb \
+            image --input /scan/image.tar --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1

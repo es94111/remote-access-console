@@ -2,11 +2,12 @@
 //! 管理員建立邀請連結（可指定名稱/email/角色/群組），受邀者用 token 自助註冊。
 //! 邀請具過期時間，用過即失效，也可撤銷。
 
+use crate::datetime::DatabaseDateTime;
 use axum::extract::{Path, State};
 use axum::Json;
-use chrono::{Duration, Timelike};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use time::Duration;
 
 use super::{AppState, Session};
 use crate::error::ApiError;
@@ -71,7 +72,7 @@ pub async fn create_invite(
 
     let token = uuid::Uuid::new_v4().to_string();
     let days = body.days.unwrap_or(7).clamp(1, 90);
-    let expires_at = chrono::Utc::now().naive_utc() + Duration::days(days);
+    let expires_at = DatabaseDateTime::now_utc() + Duration::days(days);
 
     // 安全：只有真正的管理員才能建立管理員邀請。否則具 users:invite 權限的
     // 委派使用者可建立 is_admin=true 的邀請，受邀者註冊後即成為管理員（提權）。
@@ -112,7 +113,7 @@ pub async fn list_invites(
     session: Session,
 ) -> Result<Json<Vec<InviteOut>>, ApiError> {
     let _ = session.require_perm(&state.pool, "users:invite").await?;
-    let rows = sqlx::query_as::<_, (String, String, String, bool, chrono::NaiveDateTime, bool, String)>(
+    let rows = sqlx::query_as::<_, (String, String, String, bool, DatabaseDateTime, bool, String)>(
         "SELECT token, name, email, is_admin, expires_at, used, mail_state FROM invites ORDER BY id DESC",
     )
     .fetch_all(&state.pool)
@@ -165,10 +166,7 @@ pub async fn send_invite(
     if !cfg.is_configured() {
         return Err(ApiError::bad_request("尚未設定寄信服務"));
     }
-    let now = chrono::Utc::now()
-        .with_nanosecond(0)
-        .expect("zero nanoseconds")
-        .naive_utc();
+    let now = DatabaseDateTime::now_utc().truncate_seconds();
     let reserved = sqlx::query("UPDATE invites SET mail_state = 'sending', mail_updated_at = ?
          WHERE token = ? AND NOT used AND expires_at > UTC_TIMESTAMP() AND (? OR created_by_user_id = ?)
          AND (mail_state = 'unsent' OR mail_updated_at < TIMESTAMPADD(SECOND, -60, UTC_TIMESTAMP()))")
@@ -254,7 +252,7 @@ pub async fn register(
     if invite.used {
         return Err(ApiError::bad_request("邀請連結已使用"));
     }
-    if invite.expires_at < chrono::Utc::now().naive_utc() {
+    if invite.expires_at < DatabaseDateTime::now_utc() {
         return Err(ApiError::bad_request("邀請連結已過期"));
     }
 

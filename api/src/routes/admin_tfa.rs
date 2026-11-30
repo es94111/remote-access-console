@@ -1,6 +1,7 @@
 //! 管理端點 — 2FA (TOTP) 設定。
 //! 提供：查詢是否啟用、產生密鑰（含 QR URI）、啟用/停用、驗證碼驗證。
 
+use crate::datetime::DatabaseDateTime;
 use axum::extract::{Path, State};
 use axum::Json;
 use serde_json::{json, Value};
@@ -30,15 +31,15 @@ pub async fn status(
         .ok_or_else(|| ApiError::not_found("使用者不存在"))?;
     // 過期狀態：已啟用但 tfa_enabled_at 距今超過 180 天。
     let expired = if u.tfa_enabled {
-        let row: Option<(Option<chrono::NaiveDateTime>,)> =
+        let row: Option<(Option<DatabaseDateTime>,)> =
             sqlx::query_as("SELECT tfa_enabled_at FROM users WHERE id = ?")
                 .bind(u.id)
                 .fetch_optional(&state.pool)
                 .await?;
         match row.and_then(|(d,)| d) {
             Some(enabled_at) => {
-                let now = chrono::Utc::now().naive_utc();
-                (now - enabled_at).num_days() > TFA_EXPIRE_DAYS
+                let now = DatabaseDateTime::now_utc();
+                (now - enabled_at).whole_days() > TFA_EXPIRE_DAYS
             }
             // 舊資料沒有 tfa_enabled_at：以 tfa_secret 建立時間推估，無法得知則視為未過期。
             None => false,

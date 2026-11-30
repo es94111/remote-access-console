@@ -166,19 +166,20 @@ cargo run
 # 起測試 MySQL
 docker run -d --name rustdesk-test-mysql -e MYSQL_ROOT_PASSWORD=testroot \
   -e MYSQL_DATABASE=rustdesk_test -e MYSQL_USER=test -e MYSQL_PASSWORD=testpass \
-  -p 3307:3306 mysql:8
+  -p 127.0.0.1:3307:3306 mysql:8.4.13
 
 # 跑測試（會自動建表、清空、重種管理員）
 cd api
-TEST_DATABASE_URL="mysql://test:testpass@127.0.0.1:3307/rustdesk_test" \
-  cargo test -- --test-threads=1
+export TEST_DATABASE_URL="mysql://test:testpass@127.0.0.1:3307/rustdesk_test"
+cargo test --locked -- --test-threads=1
+cargo test --locked --lib -- --ignored --test-threads=1
 ```
 
 ### 管理後台 (TypeScript)
 
 ```bash
 cd web
-npm install
+npm ci
 npm run dev   # 開發伺服器 :3000，會代理 /api 到 :21114
 npm run build # 產出 dist/
 ```
@@ -217,7 +218,8 @@ npm run build # 產出 dist/
 
 - **單元測試**：Rust 密碼 hash、JWT 簽發/驗證（`cargo test --lib`）。
 - **整合測試**：登入、通訊錄往返、管理 CRUD、錯誤信封、禁用阻擋登入（`cargo test --test api_test`）。
-- **CI**：GitHub Actions 跑 `cargo test` + `clippy` + `fmt` + `npm build`，並以 `cargo audit` / `npm audit` / Trivy 掃描依賴與容器映像漏洞；Dependabot 每日自動開依賴更新 PR（minor/patch 自動合併）。
+- GitHub Actions 在隔離 MySQL 執行整合測試，並執行 Rust 格式檢查、Clippy、Web 型別檢查、建置及 `cargo audit`、`npm audit`。每支 PR 也會建置 API 與 Web 映像，並在隔離 Compose 環境驗證受管核心連線。Trivy 掃描三個實際建置的映像，檢查有修補版的高風險與重大漏洞。
+- Dependabot 每日提出依賴更新 PR，minor 與 patch 更新符合合併條件後會自動合併。
 
 ## 安全
 

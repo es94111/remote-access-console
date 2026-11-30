@@ -1,5 +1,6 @@
 //! 管理端點 — 使用者管理。路徑掛在 /api/users 底下。
 
+use crate::datetime::DatabaseDateTime;
 use axum::extract::{Path, Query, State};
 use axum::Json;
 use serde::Deserialize;
@@ -115,7 +116,7 @@ pub async fn list_users(
         is_admin: bool,
         status: i8,
         tfa_enabled: bool,
-        tfa_enabled_at: Option<chrono::NaiveDateTime>,
+        tfa_enabled_at: Option<DatabaseDateTime>,
         email_verified: bool,
         group_id: Option<i64>,
         group_name: Option<String>,
@@ -167,7 +168,7 @@ pub async fn list_users(
         }
     }
     let rows: Vec<UserListRow> = q.fetch_all(&state.pool).await?;
-    let now = chrono::Utc::now().naive_utc();
+    let now = DatabaseDateTime::now_utc();
     let users: Vec<UserOut> = rows
         .into_iter()
         .map(
@@ -202,7 +203,7 @@ pub async fn list_users(
                 tfa_enabled,
                 // 已啟用且啟用時間超過 180 天視為已過期
                 tfa_expired: tfa_enabled
-                    && tfa_enabled_at.is_some_and(|t| (now - t).num_days() > 180),
+                    && tfa_enabled_at.is_some_and(|t| (now - t).whole_days() > 180),
                 email_verified,
                 group_id,
                 group_name,

@@ -2,6 +2,7 @@
 //! token 明文只在建立時回傳一次；之後以 hash 比對。
 //! 查詢時帶 ?api_token=<明文> 即可（不需 Bearer）。
 
+use crate::datetime::DatabaseDateTime;
 use axum::extract::{Path, Query, State};
 use axum::Json;
 use serde::{Deserialize, Serialize};
@@ -145,31 +146,58 @@ pub async fn create_token(
     ))
 }
 
-/// 解析 ISO-8601 到期字串為 chrono NaiveDateTime（無時區，與 DB DATETIME 一致）。
-/// 接受 `YYYY-MM-DDTHH:MM:SS`、`YYYY-MM-DDTHH:MM`（datetime-local 輸出）或只給日期。無效回 400。
-fn parse_expiry(s: &str) -> Result<chrono::NaiveDateTime, ApiError> {
+/// 解析無時區的到期時間，與 DB DATETIME 一致。只給日期時以當天 23:59:59 為準。
+fn parse_expiry(s: &str) -> Result<DatabaseDateTime, ApiError> {
+    use time::macros::{format_description, time};
+
     let s = s.trim();
     if s.is_empty() {
         return Err(ApiError::bad_request("expires_at 不能為空"));
     }
-    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S") {
-        return Ok(dt);
+    let date_fields = normalize_expiry_date(s);
+    for format in [
+        format_description!("[year padding:none]-[month padding:none]-[day padding:none]T[hour padding:none]:[minute padding:none]:[second padding:none]"),
+        format_description!("[year padding:none]-[month padding:none]-[day padding:none]T[hour padding:none]:[minute padding:none]"),
+    ] {
+        if let Ok(dt) = time::PrimitiveDateTime::parse(&date_fields, format) {
+            return Ok(DatabaseDateTime::from(dt));
+        }
     }
-    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M") {
-        return Ok(dt);
-    }
-    if let Ok(d) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-        return Ok(d.and_hms_opt(23, 59, 59).unwrap());
+    if let Ok(date) = time::Date::parse(
+        &date_fields,
+        format_description!("[year padding:none]-[month padding:none]-[day padding:none]"),
+    ) {
+        return Ok(DatabaseDateTime::from(date.with_time(time!(23:59:59))));
     }
     if let Ok(secs) = s.parse::<i64>() {
-        // Unix 時間戳（秒）
-        if let Some(dt) = chrono::DateTime::from_timestamp(secs, 0) {
-            return Ok(dt.naive_utc());
+        if let Ok(dt) = time::OffsetDateTime::from_unix_timestamp(secs) {
+            return Ok(DatabaseDateTime::from(dt));
         }
     }
     Err(ApiError::bad_request(
         "expires_at 格式錯誤，請用 YYYY-MM-DDTHH:MM:SS 或 YYYY-MM-DD",
     ))
+}
+
+fn normalize_expiry_date(input: &str) -> String {
+    // 舊版接受帶正負號的年份及補零，但符號與年份數字須相連。
+    let unsigned_date = input.strip_prefix(['+', '-']).unwrap_or(input);
+    let year_width = unsigned_date.find('-').unwrap_or(unsigned_date.len());
+    let sign_width = input.len() - unsigned_date.len();
+    let (year, remainder) = input.split_at(sign_width + year_width);
+    let mut normalized = if sign_width == 0 {
+        year.to_owned()
+    } else {
+        year.parse::<i32>()
+            .map_or_else(|_| year.to_owned(), |year| year.to_string())
+    };
+    // 日期與時間其他欄位的數字前可有空白。
+    normalized.extend(
+        remainder
+            .split_inclusive(['-', 'T', ':'])
+            .map(str::trim_start),
+    );
+    normalized
 }
 
 /// 刪除 token。
@@ -240,7 +268,7 @@ pub async fn resolve_api_token(pool: &sqlx::MySqlPool, token: &str) -> Option<Ap
         }
     }
     let token_id = token_id?;
-    let row: Option<(i64, i8, Option<chrono::NaiveDateTime>, String, i64, bool)> = sqlx::query_as(
+    let row: Option<(i64, i8, Option<DatabaseDateTime>, String, i64, bool)> = sqlx::query_as(
         "SELECT t.id, u.status, t.expires_at, t.permissions, u.id, u.is_admin
              FROM api_tokens t
              JOIN users u ON u.id = t.created_by
@@ -255,7 +283,7 @@ pub async fn resolve_api_token(pool: &sqlx::MySqlPool, token: &str) -> Option<Ap
         return None;
     }
     if let Some(exp) = expires_at {
-        if chrono::Utc::now().naive_utc() > exp {
+        if DatabaseDateTime::now_utc() > exp {
             return None; // 已過期
         }
     }
@@ -309,4 +337,32 @@ pub async fn query_by_token(
         .execute(&state.pool)
         .await;
     Ok(Json(json!({ "logs": logs })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_expiry;
+
+    #[test]
+    fn parses_existing_expiry_formats_as_utc() {
+        for (input, expected) in [
+            ("2026-01-02T04:05:06", "2026-01-02 04:05:06"),
+            ("2026-1-2T4:5:6", "2026-01-02 04:05:06"),
+            ("2026-01-02T04:05", "2026-01-02 04:05:00"),
+            ("2026-01-02T 04:05", "2026-01-02 04:05:00"),
+            ("+02026-01-02T04:05", "2026-01-02 04:05:00"),
+            ("2026- 1- 2T4: 5: 6", "2026-01-02 04:05:06"),
+            ("2026- 1- 2", "2026-01-02 23:59:59"),
+            ("2026-01-02", "2026-01-02 23:59:59"),
+            ("0", "1970-01-01 00:00:00"),
+        ] {
+            let date =
+                parse_expiry(input).unwrap_or_else(|_| panic!("無法解析測試到期時間：{input}"));
+            assert_eq!(date.to_string(), expected);
+        }
+        assert!(parse_expiry("2026-01-02T04:05:06+08:00").is_err());
+        assert!(parse_expiry("2026-02-29").is_err());
+        assert!(parse_expiry("2026-01-02T0 4:05").is_err());
+        assert!(parse_expiry("- 2026-01-02T04:05").is_err());
+    }
 }

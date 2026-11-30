@@ -29,7 +29,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Check Docker and Docker Hub credentials
         shell: bash
@@ -80,14 +80,16 @@ jobs:
           image="$DOCKERHUB_NAMESPACE/${{ matrix.image }}"
           sha_short="${GITHUB_SHA::7}"
 
-          echo "image=$image" >> "$GITHUB_OUTPUT"
-          echo "sha_short=$sha_short" >> "$GITHUB_OUTPUT"
-          echo "latest=$image:latest" >> "$GITHUB_OUTPUT"
-          echo "sha=$image:$sha_short" >> "$GITHUB_OUTPUT"
+          {
+            echo "image=$image"
+            echo "sha_short=$sha_short"
+            echo "latest=$image:latest"
+            echo "sha=$image:$sha_short"
 
-          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
-            echo "release=$image:$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
-          fi
+            if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+              echo "release=$image:$GITHUB_REF_NAME"
+            fi
+          } >> "$GITHUB_OUTPUT"
 
           echo "Publishing to $image"
 

@@ -1,5 +1,6 @@
 //! 管理端點 — 設備管理。
 
+use crate::datetime::DatabaseDateTime;
 use axum::extract::{Path, Query, State};
 use axum::Json;
 use serde::{Deserialize, Serialize};
@@ -118,7 +119,7 @@ pub async fn list_devices(
             Option<i64>,
             String,
             String,
-            Option<chrono::NaiveDateTime>,
+            Option<DatabaseDateTime>,
             Option<String>,
             i8,
             Option<i64>,
@@ -375,7 +376,7 @@ pub async fn device_history(
     let offset = query.offset.unwrap_or(0).max(0);
     let rows: Vec<(
         i64,
-        chrono::NaiveDateTime,
+        DatabaseDateTime,
         String,
         String,
         Option<String>,

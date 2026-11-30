@@ -206,7 +206,10 @@ async fn verify_device<T: serde::de::DeserializeOwned>(
         || uuid::Uuid::parse_str(&envelope.nonce).is_err()
         || envelope.nonce.len() != 36
         || envelope.payload.len() > 16_384
-        || envelope.timestamp.abs_diff(chrono::Utc::now().timestamp()) > 45
+        || envelope
+            .timestamp
+            .abs_diff(time::OffsetDateTime::now_utc().unix_timestamp())
+            > 45
     {
         return Err(deny());
     }
@@ -462,7 +465,7 @@ pub async fn core_authorize(
     Ok(Json(
         json!({ "session_id": id, "target": device.guid, "permissions": permissions, "relay_host": relay_host,
                     "relay_uuid": body.relay_uuid,
-                    "expires_at": chrono::Utc::now().timestamp() + 45 }),
+                    "expires_at": time::OffsetDateTime::now_utc().unix_timestamp() + 45 }),
     ))
 }
 

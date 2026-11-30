@@ -272,7 +272,7 @@ pub async fn callback(
     }
     let reauth_until = claims
         .auth_time
-        .filter(|time| *time <= chrono::Utc::now().timestamp() + 60)
+        .filter(|time| *time <= time::OffsetDateTime::now_utc().unix_timestamp() + 60)
         .map(|time| time + 300);
     browser_complete(&state, &user, reauth_until).await
 }
@@ -607,7 +607,12 @@ pub async fn complete_mfa(
     if native {
         return Ok(native_complete());
     }
-    browser_complete(&state, &user, Some(chrono::Utc::now().timestamp() + 300)).await
+    browser_complete(
+        &state,
+        &user,
+        Some(time::OffsetDateTime::now_utc().unix_timestamp() + 300),
+    )
+    .await
 }
 
 #[derive(Deserialize)]

@@ -48,7 +48,7 @@ pub(crate) fn sign_session(
     ttl_secs: usize,
     sso_reauth_until: Option<i64>,
 ) -> anyhow::Result<String> {
-    let exp = chrono::Utc::now().timestamp() as usize + ttl_secs;
+    let exp = time::OffsetDateTime::now_utc().unix_timestamp() as usize + ttl_secs;
     let claims = Claims {
         sub: user_id,
         is_admin,
