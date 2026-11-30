@@ -1,4 +1,4 @@
-FROM rust:1.98-bookworm AS build
+FROM rust:1.100.0-bookworm AS build
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates clang libclang-dev pkg-config python3
 WORKDIR /sources
 COPY checkout.py sources.json ./

@@ -2,6 +2,7 @@
 //! alarm 審計事件觸發時，client.rs::insert_audit 會非同步查此表，
 //! 命中規則則寄 Email 或 POST webhook（fire-and-forget，不阻擋審計上傳）。
 
+use crate::datetime::DatabaseDateTime;
 use axum::extract::{Path, State};
 use axum::Json;
 use serde::{Deserialize, Serialize};
@@ -74,7 +75,7 @@ pub async fn list(
         Option<i64>,
         Option<String>,
         Option<String>,
-        chrono::NaiveDateTime,
+        DatabaseDateTime,
     )> = sqlx::query_as(
         "SELECT guid, enabled, name, kinds, min_severity, webhook_url, email_to, created_at
          FROM alarm_rules ORDER BY id",
@@ -274,7 +275,7 @@ pub async fn test_rule(
             "alarm_type": "test",
             "device_id": null,
             "detail": "告警 webhook 測試",
-            "created_at": chrono::Utc::now().to_rfc3339(),
+            "created_at": crate::datetime::utc_rfc3339(),
         });
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(10))
@@ -361,7 +362,7 @@ pub fn fire(
     detail: String,
 ) {
     tokio::spawn(async move {
-        let now = chrono::Utc::now().timestamp();
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
         // 去重：同設備同 action 5 分鐘內只通知一次
         if let Some(did) = device_id {
             let key = (did, action.clone());
@@ -410,7 +411,7 @@ pub fn fire(
                     "alarm_type": action,
                     "device_id": device_id,
                     "detail": detail,
-                    "created_at": chrono::Utc::now().to_rfc3339(),
+                    "created_at": crate::datetime::utc_rfc3339(),
                 });
                 let client = reqwest::Client::builder()
                     .timeout(std::time::Duration::from_secs(10))

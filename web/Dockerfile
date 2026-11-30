@@ -1,8 +1,8 @@
 # TypeScript 管理後台 - 建置靜態資源
-FROM node:24 AS builder
+FROM node:26.13.1-bookworm AS builder
 WORKDIR /build
-COPY package.json package-lock.json* ./
-RUN npm install
+COPY package.json package-lock.json ./
+RUN npm ci
 COPY . .
 RUN npm run build
 

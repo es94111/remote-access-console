@@ -1,3 +1,4 @@
+use crate::datetime::DatabaseDateTime;
 use serde::{Deserialize, Serialize};
 
 /// 使用者資料（資料庫列）。
@@ -86,7 +87,7 @@ pub struct Device {
     pub owner_user_id: Option<i64>,
     pub os: String,
     pub platform: String,
-    pub last_online: Option<chrono::NaiveDateTime>,
+    pub last_online: Option<DatabaseDateTime>,
     pub note: Option<String>,
     pub status: i8,
     pub device_group_id: Option<i64>,
@@ -109,14 +110,14 @@ pub struct PeerRow {
     pub id: i64,
     pub ab_id: i64,
     pub data: String,
-    pub updated_at: chrono::NaiveDateTime,
+    pub updated_at: DatabaseDateTime,
 }
 
 /// 審計日誌。
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct AuditLog {
     pub id: i64,
-    pub created_at: chrono::NaiveDateTime,
+    pub created_at: DatabaseDateTime,
     pub user_id: Option<i64>,
     pub device_id: Option<i64>,
     pub kind: String,
@@ -191,7 +192,7 @@ pub struct Invite {
     pub role_id: Option<i64>,
     pub group_id: Option<i64>,
     pub is_admin: bool,
-    pub expires_at: chrono::NaiveDateTime,
+    pub expires_at: DatabaseDateTime,
     pub used: bool,
 }
 
@@ -202,6 +203,6 @@ pub struct EmailCode {
     pub email: String,
     pub code_hash: String,
     pub purpose: String,
-    pub expires_at: chrono::NaiveDateTime,
+    pub expires_at: DatabaseDateTime,
     pub used: bool,
 }

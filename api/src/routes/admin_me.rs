@@ -81,7 +81,7 @@ pub async fn my_tfa(
     let account = load_account(&state, &user).await?;
     Ok(Json(json!({
         "enabled": account.tfa_enabled,
-        "sso_reauthenticated": user.0.sso_reauth_until.is_some_and(|until| until >= chrono::Utc::now().timestamp()),
+        "sso_reauthenticated": user.0.sso_reauth_until.is_some_and(|until| until >= time::OffsetDateTime::now_utc().unix_timestamp()),
     })))
 }
 
@@ -99,7 +99,7 @@ async fn reauthenticate(
     } else if session
         .0
         .sso_reauth_until
-        .is_some_and(|until| until >= chrono::Utc::now().timestamp())
+        .is_some_and(|until| until >= time::OffsetDateTime::now_utc().unix_timestamp())
     {
         true
     } else {

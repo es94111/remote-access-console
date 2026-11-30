@@ -1,6 +1,7 @@
 //! 管理端點 — 全域設定（settings 表）。
 //! 目前存放審計日誌輪替天數。
 
+use crate::datetime::DatabaseDateTime;
 use axum::extract::State;
 use axum::Json;
 use serde::{Deserialize, Serialize};
@@ -352,7 +353,7 @@ pub async fn list_email_logs(
         String,
         String,
         String,
-        chrono::NaiveDateTime,
+        DatabaseDateTime,
     )> = sqlx::query_as(
         "SELECT id, email_id, provider, recipient, subject, status, created_at
              FROM email_logs ORDER BY id DESC LIMIT 100",
@@ -672,7 +673,7 @@ pub async fn export_settings(
         .collect();
 
     // alarm_rules 以完整 row 序列化（欄位可能演進，保持寬鬆）
-    let alarm_rows: Vec<Value> = sqlx::query_as::<_, (i64, String, bool, String, String, Option<i64>, Option<String>, Option<String>, chrono::NaiveDateTime)>(
+    let alarm_rows: Vec<Value> = sqlx::query_as::<_, (i64, String, bool, String, String, Option<i64>, Option<String>, Option<String>, DatabaseDateTime)>(
         "SELECT id, guid, enabled, name, kinds, min_severity, webhook_url, email_to, created_at FROM alarm_rules ORDER BY id",
     )
     .fetch_all(&state.pool)

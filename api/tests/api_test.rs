@@ -3974,7 +3974,7 @@ async fn self_service_tfa_requires_proof_and_revokes_previous_session() {
         .with_secret(raw)
         .build()
         .unwrap();
-    let now = chrono::Utc::now().timestamp() as u64;
+    let now = time::OffsetDateTime::now_utc().unix_timestamp() as u64;
     let (status, result) = post_json(
         &app,
         "/api/admin/me/tfa/confirm",
@@ -3997,7 +3997,7 @@ fn managed_envelope(
     use base64::{engine::general_purpose::STANDARD, Engine};
     use ed25519_dalek::Signer;
     let nonce = uuid::Uuid::new_v4().to_string();
-    let timestamp = chrono::Utc::now().timestamp();
+    let timestamp = time::OffsetDateTime::now_utc().unix_timestamp();
     let payload = STANDARD.encode(payload.to_string());
     let signed = format!("rustdesk-managed-v1\n{purpose}\n{id}\n{timestamp}\n{nonce}\n{payload}");
     let signature = STANDARD.encode(key.sign(signed.as_bytes()).to_bytes());
@@ -4659,7 +4659,7 @@ async fn native_oidc_polls_only_after_browser_second_factor() {
         .with_secret(raw)
         .build()
         .unwrap();
-    let otp = totp.generate(chrono::Utc::now().timestamp() as u64);
+    let otp = totp.generate(time::OffsetDateTime::now_utc().unix_timestamp() as u64);
     let response = app
         .clone()
         .oneshot(
@@ -4684,4 +4684,42 @@ async fn native_oidc_polls_only_after_browser_second_factor() {
     assert_eq!(after["user"]["name"], "oidc-fixture");
     let (_, reused) = get_json(&allowed, &matching, None).await;
     assert_eq!(reused["error"], "No authed oidc is found");
+}
+
+#[tokio::test]
+async fn database_datetime_preserves_mysql_datetime_and_timestamp() {
+    use rustdesk_api::datetime::DatabaseDateTime;
+    use time::macros::datetime;
+
+    let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL 未設定");
+    let mut conn = <sqlx::MySqlConnection as sqlx::Connection>::connect(&url)
+        .await
+        .unwrap();
+    sqlx::query("SET SESSION time_zone = '+00:00'")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE TEMPORARY TABLE date_codec_check (date_time DATETIME(6), stamp TIMESTAMP(6) NULL)",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let date = DatabaseDateTime::from(datetime!(2026-03-08 07:30:10.100_010));
+    sqlx::query("INSERT INTO date_codec_check (date_time, stamp) VALUES (?, ?)")
+        .bind(date)
+        .bind(date)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let row: (DatabaseDateTime, DatabaseDateTime) =
+        sqlx::query_as("SELECT date_time, stamp FROM date_codec_check")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(row, (date, date));
+    assert_eq!(
+        serde_json::to_value(row).unwrap(),
+        json!(["2026-03-08T07:30:10.100010", "2026-03-08T07:30:10.100010"])
+    );
 }

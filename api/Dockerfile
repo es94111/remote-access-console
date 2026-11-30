@@ -1,16 +1,16 @@
 # Rust API 伺服器 - 多階段建置
 # 階段 1: 編譯
-FROM rust:1.98 AS builder
+FROM rust:1.100.0-trixie AS builder
 WORKDIR /build
 # 先複製 Cargo 檔以利用快取
-COPY Cargo.toml Cargo.lock* ./
+COPY Cargo.toml Cargo.lock ./
 RUN mkdir -p src && echo "fn main() {}" > src/main.rs && echo "" > src/lib.rs \
-    && cargo build --release 2>/dev/null || true
+    && cargo build --locked --release
 # 複製實際原始碼
 COPY src ./src
 # 重新建置（因 lib 名稱不同需 touch）
 RUN touch src/main.rs src/lib.rs \
-    && cargo build --release
+    && cargo build --locked --release
 
 # 階段 2: 執行環境
 FROM debian:trixie-slim

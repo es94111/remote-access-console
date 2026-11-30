@@ -12,11 +12,25 @@ jobs:
   rust:
     name: Rust API
     runs-on: ubuntu-latest
-    env:
-      TEST_DATABASE_URL: ${{ secrets.TEST_DATABASE_URL }}
+    services:
+      mysql:
+        image: mysql:8.4.13
+        env:
+          MYSQL_DATABASE: rustdeskci
+          MYSQL_USER: rustdeskci
+          MYSQL_PASSWORD: rustdesk-ci-test-only
+          MYSQL_RANDOM_ROOT_PASSWORD: 'yes'
+        ports:
+          - 3306/tcp
+        options: >-
+          --health-cmd "MYSQL_PWD=$MYSQL_PASSWORD mysql --protocol=TCP --host=127.0.0.1 --user=$MYSQL_USER --database=$MYSQL_DATABASE --execute='SELECT 1'"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+          --health-start-period 30s
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up stable Rust
         shell: bash
@@ -38,7 +52,7 @@ jobs:
 
       - name: Clippy
         shell: bash
-        run: cd api && cargo clippy --all-targets -- -D warnings
+        run: cd api && cargo clippy --locked --all-targets -- -D warnings
 
       - name: Fmt check
         shell: bash
@@ -46,19 +60,16 @@ jobs:
 
       - name: Unit tests
         shell: bash
-        run: cd api && cargo test --lib
+        run: cd api && cargo test --locked --lib
 
       - name: Integration tests
-        if: env.TEST_DATABASE_URL != ''
-        shell: bash
-        run: cd api && cargo test --test api_test -- --test-threads=1
-
-      - name: Integration tests not configured
-        if: env.TEST_DATABASE_URL == ''
+        env:
+          TEST_DATABASE_URL: mysql://rustdeskci:rustdesk-ci-test-only@127.0.0.1:${{ job.services.mysql.ports['3306'] }}/rustdeskci
         shell: bash
         run: |
-          echo "TEST_DATABASE_URL is not configured; DB integration tests are skipped."
-          echo "Set repository secret TEST_DATABASE_URL to a reachable MySQL URL to enable them."
+          cd api
+          cargo test --locked --test api_test -- --test-threads=1
+          cargo test --locked --lib -- --ignored --test-threads=1
 
       - name: Install cargo-audit
         shell: bash
@@ -82,12 +93,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Set up Node.js 24
-        uses: actions/setup-node@v7
+      - name: Set up Node.js 26.13.1
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: '24'
+          node-version: '26.13.1'
           cache: npm
           cache-dependency-path: web/package-lock.json
 
@@ -106,3 +117,24 @@ jobs:
       - name: Audit dependencies
         shell: bash
         run: cd web && npm audit --audit-level=high
+
+  docker:
+    name: Docker build (${{ matrix.component }})
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        component: [api, web]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build image
+        env:
+          COMPONENT: ${{ matrix.component }}
+        run: docker build --pull --tag "rustdesk-$COMPONENT:ci" "$COMPONENT"

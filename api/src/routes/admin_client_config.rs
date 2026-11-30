@@ -483,7 +483,7 @@ fn build_windows_installer_bundle(
     let config_json = serde_json::to_vec_pretty(config)?;
     let manifest = serde_json::to_vec_pretty(&json!({
         "format": 1,
-        "generated_at": chrono::Utc::now().to_rfc3339(),
+        "generated_at": crate::datetime::utc_rfc3339(),
         "app_name": app_name,
         "platform": "windows",
         "architecture": "x86_64",
@@ -677,7 +677,7 @@ fn build_client_bundle(
     let config_json = serde_json::to_vec_pretty(config)?;
     let manifest = serde_json::to_vec_pretty(&json!({
         "format": 1,
-        "generated_at": chrono::Utc::now().to_rfc3339(),
+        "generated_at": crate::datetime::utc_rfc3339(),
         "app_name": app_name,
         "files": [
             "config.json",

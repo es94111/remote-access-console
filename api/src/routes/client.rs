@@ -2,6 +2,7 @@
 //! 規格來源：rustdesk/rustdesk 用戶端原始碼（src/ui/index.tis、ab.tis、src/hbbs_http）。
 //! 錯誤統一為 {"error": "<string>"}，`"Invalid token"` 用戶端會重置 token。
 
+use crate::datetime::DatabaseDateTime;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Html;
@@ -312,7 +313,7 @@ pub(crate) async fn send_login_code(state: &AppState, email: &str) -> Result<(),
             .collect()
     };
     let code_hash = crate::tfa::hash_code(&code).map_err(|e| ApiError::internal(e.to_string()))?;
-    let expires_at = chrono::Utc::now().naive_utc() + chrono::Duration::minutes(5);
+    let expires_at = DatabaseDateTime::now_utc() + time::Duration::minutes(5);
 
     // 先清除該 email 舊的未用驗證碼，再插入新的
     let _ = sqlx::query("DELETE FROM email_codes WHERE email = ? AND used = FALSE")
@@ -429,7 +430,7 @@ pub async fn send_email_code(
 
     // 寄信頻率限制：60 秒內同一 email 只允許寄一次。
     {
-        let now = chrono::Utc::now().timestamp();
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
         let mut map = email_code_send_limits().lock().unwrap();
         if let Some(&last) = map.get(&email) {
             if now - last < EMAIL_CODE_SEND_MIN_INTERVAL_SECS {
@@ -1496,16 +1497,16 @@ pub async fn client_config(
 async fn load_ab(state: &AppState, user_id: i64) -> Result<(String, i64), ApiError> {
     let ab = find_or_create_ab(state, user_id).await?;
 
-    let row = sqlx::query_as::<_, (String, chrono::NaiveDateTime)>(
+    let row = sqlx::query_as::<_, (String, DatabaseDateTime)>(
         "SELECT data, updated_at FROM peers WHERE ab_id = ? ORDER BY updated_at DESC LIMIT 1",
     )
     .bind(ab.id)
     .fetch_optional(&state.pool)
     .await?;
 
-    let now = chrono::Utc::now().timestamp();
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
     Ok(match row {
-        Some((data, updated_at)) => (data, updated_at.and_utc().timestamp()),
+        Some((data, updated_at)) => (data, updated_at.unix_timestamp()),
         None => (empty_ab(), now),
     })
 }
@@ -2063,7 +2064,7 @@ fn saml_states() -> &'static std::sync::Mutex<std::collections::HashMap<String, 
 /// 最小可運作的 AuthnRequest；多數 IdP 接受此格式。
 fn build_authn_request(entity_id: &str, acs_url: &str) -> String {
     let id = format!("id-{}", super::oidc_login::secret());
-    let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ");
+    let now = crate::datetime::utc_seconds();
     let xml = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <samlp:AuthnRequest xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol"
@@ -2094,12 +2095,12 @@ pub async fn saml_redirect(
     saml_states()
         .lock()
         .unwrap()
-        .retain(|_, created| chrono::Utc::now().timestamp() - *created <= 600);
+        .retain(|_, created| time::OffsetDateTime::now_utc().unix_timestamp() - *created <= 600);
     let relay = super::oidc_login::secret();
-    saml_states()
-        .lock()
-        .unwrap()
-        .insert(relay.clone(), chrono::Utc::now().timestamp());
+    saml_states().lock().unwrap().insert(
+        relay.clone(),
+        time::OffsetDateTime::now_utc().unix_timestamp(),
+    );
     let sso_url = saml.idp_sso_url.trim_end_matches('?');
     let url = format!(
         "{sso_url}?SAMLRequest={}&RelayState={}",

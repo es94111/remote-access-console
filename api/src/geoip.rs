@@ -8,7 +8,6 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use chrono::Datelike;
 use maxminddb::Reader;
 use tokio::sync::{Mutex, RwLock};
 
@@ -212,18 +211,18 @@ async fn download_dbip(db_path: &Path) -> anyhow::Result<()> {
     // 這裡依序嘗試：當月 → 上月 → 舊無日期網址，任一成功即用。
     // 不自動改從第三方 mirror 下載，避免把未驗證、可變動的供應鏈資料帶入正式環境；
     // 若 DB-IP 網域被 DNS/廣告攔截，請 allowlist 該網域，或設定 MaxMind license key。
-    let now = chrono::Utc::now();
-    let mut candidates: Vec<String> = Vec::new();
-    for offset in 0..2u32 {
-        let ym = now
-            .checked_sub_months(chrono::Months::new(offset))
-            .expect("年月計算應在範圍內");
-        candidates.push(format!(
-            "https://download.db-ip.com/free/dbip-country-lite-{:04}-{:02}.mmdb.gz",
-            ym.year(),
-            ym.month()
-        ));
-    }
+    let now = time::OffsetDateTime::now_utc();
+    let previous_month = now.month().previous();
+    let previous_year = now.year() - i32::from(now.month() == time::Month::January);
+    let mut candidates: Vec<String> = [(now.year(), now.month()), (previous_year, previous_month)]
+        .into_iter()
+        .map(|(year, month)| {
+            format!(
+                "https://download.db-ip.com/free/dbip-country-lite-{year:04}-{:02}.mmdb.gz",
+                u8::from(month)
+            )
+        })
+        .collect();
     candidates.push("https://download.db-ip.com/free/dbip-country-lite.mmdb.gz".to_string());
 
     let mut last_err: Option<anyhow::Error> = None;

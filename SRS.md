@@ -4,7 +4,7 @@
 
 | 版本 | 日期 | 簡短說明 |
 |---|---|---|
-| 0.16.1 | 2026-11-30 | 更新 API 鎖定依賴與網頁管理介面套件，並同步應用程式及版本資訊。 |
+| 0.16.1 | 2026-11-30 | 更新 API 與網頁管理介面的依賴，替換停止維護的 Chrono，並更新建置工具鏈與 MySQL 整合測試。 |
 | 0.16.0 | 2026-11-29 | 新增受管連線、工作階段中斷、原生 Windows MSI、macOS Apple Silicon DMG 與 iPhone TestFlight 建置流程，補強登入及設備授權。 |
 | 0.15.6 | 2026-11-24 | 升級相依套件至最新版本：前端（React 19.3.1、Vite 8.3.8、React Router 7.18.6、@vitejs/plugin-react 6.3.0）與 API（jsonwebtoken 12、maxminddb 0.33、rsa 0.10、zip 9 及各項相容性更新）相依套件全數升級，遷移 jsonwebtoken／rsa／zip 破壞性 API 並補強 SAML 簽章 round-trip 測試；rsa 0.10 修補 RUSTSEC-2023-0071（Marvin Attack） |
 | 0.15.5 | 2026-08-20 | 設備管理頁「作業系統」欄位修正：`/api/devices` 的 `os` 為空時退回 `platform`（與對外 `/api/peers` 一致），前端 `Devices.tsx` 亦改以 `d.os \|\| d.platform` 顯示，--assign／--deploy 註冊或尚未上傳系統資訊的設備不再顯示「—」 |

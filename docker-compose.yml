@@ -141,7 +141,7 @@ services:
   # MySQL 資料庫
   mysql:
     # 資料目錄已由 MySQL 8.4 建立；鎖定相同 LTS 版本，避免誤降版而拒絕啟動。
-    image: mysql:8.4.11
+    image: mysql:8.4.13
     container_name: rustdesk-mysql
     environment:
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?請在 .env 設定 MYSQL_ROOT_PASSWORD}
