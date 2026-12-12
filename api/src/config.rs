@@ -36,6 +36,8 @@ pub struct Config {
     pub core_token: Option<String>,
     pub build_token: Option<String>,
     pub artifact_dir: Option<std::path::PathBuf>,
+    /// 錄影儲存目錄（RUSTDESK_RECORDING_DIR，預設 /data/recordings；須為絕對路徑）
+    pub recording_dir: std::path::PathBuf,
 }
 
 impl Config {
@@ -89,6 +91,9 @@ impl Config {
             core_token: env::var("RUSTDESK_CORE_TOKEN").ok(),
             build_token: env::var("RUSTDESK_BUILD_TOKEN").ok(),
             artifact_dir: env::var_os("RUSTDESK_ARTIFACT_DIR").map(Into::into),
+            recording_dir: env::var_os("RUSTDESK_RECORDING_DIR")
+                .map(Into::into)
+                .unwrap_or_else(|| "/data/recordings".into()),
         })
     }
 }

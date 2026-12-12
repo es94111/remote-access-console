@@ -80,6 +80,8 @@ services:
       # 地理位置 relay 自動選擇（OSS 相容）
       MAXMIND_LICENSE_KEY: ${MAXMIND_LICENSE_KEY:-}
       GEOIP_DB_PATH: ${GEOIP_DB_PATH:-/data/geoip/GeoLite2-Country.mmdb}
+      # 工作階段錄影儲存目錄（容器內）；功能預設關閉，於後台「工作階段錄影」啟用
+      RUSTDESK_RECORDING_DIR: ${RUSTDESK_RECORDING_DIR:-/data/recordings}
       GEOIP_SOURCE: ${GEOIP_SOURCE:-auto}
       OIDC_REDIRECT_URI: ${OIDC_REDIRECT_URI:-/api/oauth/callback}
       SAML_REDIRECT_URI: ${SAML_REDIRECT_URI:-/api/saml/acs}
@@ -96,6 +98,8 @@ services:
     volumes:
       # GeoIP mmdb 庫（地理位置 relay 自動選擇用）；啟動時自動下載/更新
       - ./data/geoip:/data/geoip
+      # 工作階段錄影檔案（與 MySQL session_recordings 表一起備份）
+      - ./data/recordings:/data/recordings
     networks:
       - rustdesk
     depends_on:

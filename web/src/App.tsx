@@ -25,6 +25,7 @@ import AlarmRulesPage from './pages/AlarmRules';
 import ManagedSessionsPage from './pages/ManagedSessions';
 import AccountSecurityPage from './pages/AccountSecurity';
 import ClientBuildsPage from './pages/ClientBuilds';
+import RecordingsPage from './pages/Recordings';
 
 interface NavItem { to: string; label: string; icon: IconName; perm: string | string[] }
 
@@ -34,6 +35,7 @@ const NAV: NavItem[] = [
   { to: '/devices', label: '設備', icon: 'monitor', perm: 'devices:list' },
   { to: '/sessions', label: '活動連線', icon: 'monitor', perm: ['logs:view', 'devices:enroll'] },
   { to: '/audits', label: '審計日誌', icon: 'logs', perm: 'logs:view' },
+  { to: '/recordings', label: '工作階段錄影', icon: 'monitor', perm: 'recordings:view' },
   { to: '/addressbooks', label: '通訊錄', icon: 'book', perm: 'ab:list' },
   { to: '/groups', label: '群組', icon: 'layers', perm: 'groups:list' },
   { to: '/roles', label: '管理角色', icon: 'shield', perm: 'roles:list' },
@@ -151,6 +153,7 @@ function Layout() {
             <Route path="/devices" element={<DevicesPage />} />
             <Route path="/sessions" element={<ManagedSessionsPage />} />
             <Route path="/audits" element={<AuditsPage />} />
+            <Route path="/recordings" element={<RecordingsPage />} />
             <Route path="/addressbooks" element={<AddressBooksPage />} />
             <Route path="/groups" element={<GroupsPage />} />
             <Route path="/roles" element={<RolesPage />} />

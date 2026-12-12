@@ -56,6 +56,9 @@ async fn run_server() -> anyhow::Result<()> {
     let pool = db::init_pool(&cfg).await?;
     let state = AppState::new(pool.clone(), cfg.clone());
     tokio::spawn(rustdesk_api::routes::admin_relay::probe_loop(state.clone()));
+    tokio::spawn(rustdesk_api::routes::recordings::maintenance_loop(
+        state.clone(),
+    ));
     if cfg
         .core_token
         .as_ref()

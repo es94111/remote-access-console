@@ -678,6 +678,31 @@ export const api = {
     }
     return res.blob();
   },
+  listRecordings(limit = 50, offset = 0) {
+    return request<{ recordings: Recording[]; total: number; enabled: boolean; recording_count: number; usage_bytes: number; quota_bytes: number }>(
+      `/admin/recordings?limit=${limit}&offset=${offset}`,
+    );
+  },
+  getRecordingSettings() {
+    return request<RecordingSettings>('/admin/recordings/settings');
+  },
+  setRecordingSettings(body: { enabled: boolean; retention_days: number; max_file_bytes: number; quota_bytes: number }) {
+    return request<RecordingSettings>('/admin/recordings/settings', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  },
+  recordingPlaybackUrl(id: string) {
+    return request<{ url: string; expires_in: number }>(
+      `/admin/recordings/${encodeURIComponent(id)}/playback-token`,
+      { method: 'POST', body: '{}' },
+    );
+  },
+  deleteRecording(id: string) {
+    return request<{ id: string; deleted: boolean }>(`/admin/recordings/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  },
   async downloadClientConfig() {
     const token = getToken();
     const res = await fetch('/api/client-config', {
@@ -899,6 +924,28 @@ export interface RelayConfig {
   health: RelayHealth[];
 }
 export interface RelayHealth { address: string; online: boolean; latency_ms: number | null }
+export interface Recording {
+  id: string;
+  uploader_name: string | null;
+  device_guid: string | null;
+  device_name: string | null;
+  peer_id: string | null;
+  direction: string;
+  original_name: string;
+  format: 'mp4' | 'webm';
+  size_bytes: number;
+  sha256: string;
+  created_at: string;
+}
+export interface RecordingSettings {
+  enabled: boolean;
+  retention_days: number;
+  max_file_bytes: number;
+  quota_bytes: number;
+  recording_count: number;
+  usage_bytes: number;
+  storage_configured: boolean;
+}
 export type ClientBuildPlatform = 'windows-x64' | 'macos-arm64';
 export interface ClientBuild {
   id: string;
