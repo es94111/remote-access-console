@@ -1,6 +1,26 @@
 {
-  "currentVersion": "0.19.0",
+  "currentVersion": "0.20.0",
   "releases": [
+    {
+      "version": "0.20.0",
+      "date": "2026-12-13",
+      "title": "API 相容性防護",
+      "type": "new",
+      "changes": [
+        {
+          "tag": "new",
+          "text": "用戶端相容 API 建立契約清單與契約測試：47 條端點對照官方用戶端 1.5.5 呼叫點逐條記錄認證方式與已知差異，CI 鎖住請求／回應格式與授權邊界；附上游變化偵測腳本與相容矩陣文件，升級上游前可先比對端點變化。"
+        },
+        {
+          "tag": "improved",
+          "text": "補齊相容缺口：legacy 通訊錄 GET /api/ab、連線審計 guid 查詢與備註更新、currentUser 頂層使用者物件、登入回應 user.info、共用通訊錄 rule 權限等級、switch-grant 裝置簽章驗證、SAML 標準欄位名。"
+        },
+        {
+          "tag": "improved",
+          "text": "安全強化：錯誤回應統一信封且不洩漏內部細節；API token 必須明示權限範圍才能建立，可存取使用者清單的 token 需具 users:list；審計查詢改索引欄位，備註更新限近期列並寫入稽核。"
+        }
+      ]
+    },
     {
       "version": "0.19.0",
       "date": "2026-12-12",
