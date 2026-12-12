@@ -1,0 +1,674 @@
+diff --git a/res/msi/preprocess.py b/res/msi/preprocess.py
+index ffbd478..3bf1f0d 100644
+--- a/res/msi/preprocess.py
++++ b/res/msi/preprocess.py
+@@ -463,15 +463,15 @@ def prepare_resources():
+ def init_global_vars(dist_dir, app_name, args):
+     dist_app = dist_dir.joinpath(app_name + ".exe")
+ 
+-    def read_process_output(args):
+-        process = subprocess.Popen(
+-            f"{dist_app} {args}",
++    def read_process_output(argument):
++        process = subprocess.run(
++            [str(dist_app), argument],
+             stdout=subprocess.PIPE,
+             stderr=subprocess.STDOUT,
+-            shell=True,
++            check=True,
++            encoding="utf-8",
+         )
+-        output, _ = process.communicate()
+-        return output.decode("utf-8").strip()
++        return process.stdout.strip()
+ 
+     global g_version
+     global g_build_date
+diff --git a/src/common.rs b/src/common.rs
+index 4bc5bc2..e7bd349 100644
+--- a/src/common.rs
++++ b/src/common.rs
+@@ -2156,6 +2156,7 @@ pub fn decode64<T: AsRef<[u8]>>(input: T) -> Result<Vec<u8>, base64::DecodeError
+ }
+ 
+ pub async fn get_key(sync: bool) -> String {
++    if let Some(key) = crate::managed::public_key() { return key.to_owned(); }
+     #[cfg(windows)]
+     if let Ok(lic) = crate::platform::windows::get_license_from_exe_name() {
+         if !lic.key.is_empty() {
+diff --git a/src/flutter_ffi.rs b/src/flutter_ffi.rs
+index 0d6ca0a..b22c8eb 100644
+--- a/src/flutter_ffi.rs
++++ b/src/flutter_ffi.rs
+@@ -1143,11 +1143,11 @@ pub fn main_get_socks() -> Vec<String> {
+ }
+ 
+ pub fn main_get_app_name() -> String {
+-    get_app_name()
++    option_env!("RUSTDESK_MANAGED_APP_NAME").map(String::from).unwrap_or_else(get_app_name)
+ }
+ 
+ pub fn main_get_app_name_sync() -> SyncReturn<String> {
+-    SyncReturn(get_app_name())
++    SyncReturn(main_get_app_name())
+ }
+ 
+ pub fn main_uri_prefix_sync() -> SyncReturn<String> {
+diff --git a/src/hbbs_http/sync.rs b/src/hbbs_http/sync.rs
+index c934a79..877ee40 100644
+--- a/src/hbbs_http/sync.rs
++++ b/src/hbbs_http/sync.rs
+@@ -95,6 +95,14 @@ async fn start_hbbs_sync_async() {
+     loop {
+         tokio::select! {
+             _ = interval.tick() => {
++                if crate::managed::enabled() {
++                    let disconnect = crate::managed::heartbeat().await
++                        .unwrap_or_else(|_| crate::managed::unavailable_sessions());
++                    if !disconnect.is_empty() {
++                        SENDER.lock().unwrap().send(disconnect).ok();
++                    }
++                    continue;
++                }
+                 let url = heartbeat_url();
+                 let id = Config::get_id();
+                 if url.is_empty() {
+diff --git a/src/lib.rs b/src/lib.rs
+index f6e48a1..fca81e2 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -21,6 +21,7 @@ mod rendezvous_mediator;
+ pub use self::rendezvous_mediator::*;
+ /// cbindgen:ignore
+ pub mod common;
++mod managed;
+ #[cfg(not(any(target_os = "ios")))]
+ pub mod ipc;
+ #[cfg(not(any(
+diff --git a/src/managed.rs b/src/managed.rs
+new file mode 100644
+index 0000000..fb64c6b
+--- /dev/null
++++ b/src/managed.rs
+@@ -0,0 +1,367 @@
++use std::collections::HashMap;
++use std::sync::Mutex;
++
++use hbb_common::config::{Config, LocalConfig};
++use hbb_common::protobuf::{Message, UnknownValueRef};
++use hbb_common::rendezvous_proto::{ControlPermissions, ControlledContext};
++use hbb_common::sodiumoxide::crypto::sign;
++use hbb_common::ResultType;
++use serde::{Deserialize, Serialize};
++use serde_json::{json, Value};
++
++const FIELD: u32 = 120;
++const DOMAIN: &[u8] = b"rustdesk-managed-connection-v1\n";
++const KEY: Option<&str> = option_env!("RUSTDESK_MANAGED_PUBLIC_KEY");
++const API: Option<&str> = option_env!("RUSTDESK_MANAGED_API");
++
++lazy_static::lazy_static! {
++    static ref CONSUMED: Mutex<HashMap<String, i64>> = Default::default();
++    static ref LIVE: Mutex<HashMap<i32, (String, String)>> = Default::default();
++    static ref LAST_HEARTBEAT: Mutex<Option<std::time::Instant>> = Default::default();
++}
++
++pub(crate) fn enabled() -> bool {
++    KEY.is_some()
++}
++
++pub(crate) fn public_key() -> Option<&'static str> {
++    KEY
++}
++
++fn now() -> i64 {
++    std::time::SystemTime::now()
++        .duration_since(std::time::UNIX_EPOCH)
++        .map(|value| value.as_secs() as i64)
++        .unwrap_or_default()
++}
++
++fn signed(purpose: &str, payload: Value) -> ResultType<Value> {
++    let local_id = Config::get_id();
++    let timestamp = now();
++    let nonce = uuid::Uuid::new_v4().to_string();
++    let payload = crate::encode64(serde_json::to_vec(&payload)?);
++    let key = sign::SecretKey::from_slice(&Config::get_key_pair().0)
++        .ok_or_else(|| hbb_common::anyhow::anyhow!("Managed device key missing"))?;
++    let signature = crate::encode64(
++        sign::sign_detached(
++            format!("rustdesk-managed-v1\n{purpose}\n{local_id}\n{timestamp}\n{nonce}\n{payload}")
++                .as_bytes(),
++            &key,
++        )
++        .to_bytes(),
++    );
++    Ok(
++        json!({"id": local_id, "timestamp": timestamp, "nonce": nonce, "payload": payload, "signature": signature}),
++    )
++}
++
++pub(crate) fn sign_relay_reply(
++    message: &mut impl Message,
++    session: &str,
++    uuid: &str,
++    relay_host: &str,
++) -> ResultType<()> {
++    let proof = signed(
++        "relay-link",
++        json!({"session_id": session, "uuid": uuid, "relay_host": relay_host}),
++    )?;
++    message
++        .mut_unknown_fields()
++        .add_length_delimited(FIELD, serde_json::to_vec(&proof)?);
++    Ok(())
++}
++
++pub(crate) fn sign_registration(message: &mut impl Message) -> ResultType<()> {
++    if enabled() {
++        let proof = signed(
++            "register",
++            json!({"uuid": crate::encode64(hbb_common::get_uuid())}),
++        )?;
++        message
++            .mut_unknown_fields()
++            .add_length_delimited(FIELD, serde_json::to_vec(&proof)?);
++    }
++    Ok(())
++}
++
++#[derive(Deserialize)]
++struct Permit {
++    id: String,
++    target: String,
++    permissions: HashMap<String, String>,
++    expires_at: i64,
++    kind: String,
++    address: String,
++    relay_uuid: Option<String>,
++    relay_host: String,
++}
++
++pub(crate) fn verify_permit(
++    msg: &impl Message,
++    kind: &str,
++    address: &[u8],
++    relay_host: &str,
++    relay_uuid: Option<&str>,
++) -> ResultType<(Option<ControlPermissions>, Option<ControlledContext>)> {
++    if !heartbeat_is_fresh() {
++        hbb_common::bail!("Managed endpoint has no current policy");
++    }
++    let key = sign::PublicKey::from_slice(&crate::decode64(KEY.unwrap_or_default())?)
++        .ok_or_else(|| hbb_common::anyhow::anyhow!("Invalid managed server key"))?;
++    let Some(UnknownValueRef::LengthDelimited(wire)) = msg.unknown_fields().get(FIELD) else {
++        hbb_common::bail!("Managed authorization is required");
++    };
++    let data = sign::verify(wire, &key)
++        .map_err(|_| hbb_common::anyhow::anyhow!("Invalid managed authorization signature"))?;
++    let permit: Permit = serde_json::from_slice(
++        data.strip_prefix(DOMAIN)
++            .ok_or_else(|| hbb_common::anyhow::anyhow!("Invalid managed authorization type"))?,
++    )?;
++    let ts = now();
++    if permit.target != Config::get_id()
++        || permit.expires_at < ts
++        || permit.expires_at > ts + 60
++        || permit.kind != kind
++        || crate::decode64(&permit.address)? != address
++        || permit.relay_host != relay_host
++        || permit.relay_uuid.as_deref() != relay_uuid
++        || uuid::Uuid::parse_str(&permit.id).is_err()
++    {
++        hbb_common::bail!("Managed authorization does not match this connection");
++    }
++    let mut used = CONSUMED.lock().unwrap();
++    used.retain(|_, expires| *expires >= ts);
++    if used.contains_key(&permit.id) || used.len() >= 4096 {
++        hbb_common::bail!("Managed authorization was already used");
++    }
++    used.insert(permit.id.clone(), permit.expires_at);
++    drop(used);
++    let roles = [
++        "keyboard",
++        "printer",
++        "clipboard",
++        "file_transfer",
++        "audio",
++        "camera",
++        "terminal",
++        "tcp_tunnel",
++        "remote_restart",
++        "record_session",
++        "block_user_input",
++        "remote_config_modification",
++        "privacy_mode",
++        "usb",
++    ];
++    let permissions = roles
++        .iter()
++        .enumerate()
++        .fold(0u64, |bits, (index, permission)| {
++            let mut value = permit.permissions.get(*permission).map(String::as_str);
++            if *permission == "keyboard"
++                && permit
++                    .permissions
++                    .get("mouse")
++                    .is_some_and(|value| value == "disabled")
++            {
++                value = Some("disabled");
++            }
++            let bit = match value {
++                Some("disabled") => 1,
++                Some("enabled") => 2,
++                _ => 0,
++            };
++            bits | (bit << (index * 2))
++        });
++    Ok((
++        Some(ControlPermissions {
++            permissions,
++            ..Default::default()
++        }),
++        Some(ControlledContext {
++            conn_audit_ref: permit.id,
++            ..Default::default()
++        }),
++    ))
++}
++
++fn heartbeat_is_fresh() -> bool {
++    LAST_HEARTBEAT
++        .lock()
++        .unwrap()
++        .is_some_and(|last| last.elapsed().as_secs() < 20)
++}
++
++pub(crate) fn unavailable_sessions() -> Vec<i32> {
++    if heartbeat_is_fresh() {
++        Vec::new()
++    } else {
++        LIVE.lock().unwrap().keys().copied().collect()
++    }
++}
++
++pub(crate) struct ConnectionRegistration(i32);
++
++impl ConnectionRegistration {
++    pub(crate) fn start(session: &str, local_id: i32, relay: bool) -> ResultType<Self> {
++        let mut live = LIVE.lock().unwrap();
++        if live.len() >= 100 || !heartbeat_is_fresh() {
++            hbb_common::bail!("Managed endpoint cannot admit new connections");
++        }
++        let transport = if relay { "relay" } else { "p2p" };
++        live.insert(local_id, (session.to_owned(), transport.to_owned()));
++        Ok(Self(local_id))
++    }
++}
++
++impl Drop for ConnectionRegistration {
++    fn drop(&mut self) {
++        LIVE.lock().unwrap().remove(&self.0);
++    }
++}
++
++async fn send(kind: &str, data: Value) -> ResultType<Value> {
++    let base = API.ok_or_else(|| hbb_common::anyhow::anyhow!("Managed API is not configured"))?;
++    if !base.starts_with("https://") {
++        hbb_common::bail!("Managed API requires HTTPS");
++    }
++    let url = format!("{}/api/managed/{kind}", base.trim_end_matches('/'));
++    let client = reqwest::Client::builder()
++        .timeout(std::time::Duration::from_secs(4))
++        .redirect(reqwest::redirect::Policy::none())
++        .build()?;
++    let text = client
++        .post(url)
++        .json(&signed(kind, data)?)
++        .send()
++        .await?
++        .error_for_status()?
++        .text()
++        .await?;
++    Ok(if text.is_empty() {
++        Value::Null
++    } else {
++        serde_json::from_str(&text)?
++    })
++}
++
++pub(crate) fn conn_event(session: &str, local_id: i32, data: &Value) {
++    let ended = data["action"] == "close";
++    if !ended && data.get("peer").is_none() {
++        return;
++    }
++    let mut live = LIVE.lock().unwrap();
++    let transport = if ended {
++        live.remove(&local_id)
++    } else {
++        live.get(&local_id).cloned()
++    }
++    .map(|(_, transport)| transport);
++    let payload = json!({
++        "id": session, "local_id": local_id, "transport": transport,
++        "state": if ended { "ended" } else { "authorized" },
++        "source_device": data.pointer("/peer/0"), "primary_auth": data.get("primary_auth"),
++        "two_factor": data.get("two_factor"),
++    });
++    hbb_common::tokio::spawn(async move {
++        for _ in 0..3 {
++            if send("event", payload.clone()).await.is_ok() {
++                return;
++            }
++            hbb_common::tokio::time::sleep(std::time::Duration::from_secs(2)).await;
++        }
++        hbb_common::log::warn!("Unable to acknowledge managed connection event");
++    });
++}
++
++#[derive(Default, Deserialize, Serialize)]
++struct StrategyState {
++    revision: String,
++    values: HashMap<String, String>,
++    original: HashMap<String, Option<String>>,
++}
++
++pub(crate) async fn heartbeat() -> ResultType<Vec<i32>> {
++    const POLICY_OPTIONS: &[&str] = &[
++        "enable-keyboard",
++        "enable-clipboard",
++        "enable-file-transfer",
++        "enable-audio",
++        "enable-camera",
++        "enable-terminal",
++        "enable-tunnel",
++        "enable-remote-restart",
++        "allow-remote-config-modification",
++        "allow-auto-disconnect",
++        "auto-disconnect-timeout",
++        "enable-remote-printer",
++        "enable-privacy-mode",
++        "enable-record-session",
++        "enable-block-input",
++        "allow-auto-record-incoming",
++        "id-whitelist",
++    ];
++    let mut strategy: StrategyState =
++        serde_json::from_str(&LocalConfig::get_option("managed-strategy")).unwrap_or_default();
++    let sessions: Vec<_> = LIVE
++        .lock()
++        .unwrap()
++        .iter()
++        .map(|(local_id, (id, _))| json!({"id": id, "local_id": local_id}))
++        .collect();
++    let response = send(
++        "heartbeat",
++        json!({"modified_at": strategy.revision, "sessions": sessions}),
++    )
++    .await?;
++    let revision = response["modified_at"]
++        .as_str()
++        .ok_or_else(|| hbb_common::anyhow::anyhow!("Managed policy response omitted revision"))?;
++    if strategy.revision != revision {
++        let options = response["strategy"].as_object().ok_or_else(|| {
++            hbb_common::anyhow::anyhow!("Managed policy response omitted options")
++        })?;
++        let desired: HashMap<_, _> = options
++            .iter()
++            .filter_map(|(key, value)| {
++                let value = value.as_str()?;
++                POLICY_OPTIONS
++                    .contains(&key.as_str())
++                    .then(|| (key.to_owned(), value.to_owned()))
++            })
++            .collect();
++        let mut current = Config::get_options();
++        for (key, last) in &strategy.values {
++            if desired.contains_key(key) {
++                continue;
++            }
++            let original = strategy.original.remove(key).flatten();
++            if current.get(key) == Some(last) {
++                match original {
++                    Some(value) => {
++                        current.insert(key.clone(), value);
++                    }
++                    None => {
++                        current.remove(key);
++                    }
++                }
++            }
++        }
++        for (key, value) in &desired {
++            strategy
++                .original
++                .entry(key.clone())
++                .or_insert_with(|| current.get(key).cloned());
++            current.insert(key.clone(), value.clone());
++        }
++        Config::set_options(current);
++        strategy.values = desired;
++        strategy.revision = revision.to_owned();
++        LocalConfig::set_option(
++            "managed-strategy".to_owned(),
++            serde_json::to_string(&strategy)?,
++        );
++    }
++    let disconnect = serde_json::from_value(response["disconnect"].clone())?;
++    *LAST_HEARTBEAT.lock().unwrap() = Some(std::time::Instant::now());
++    Ok(disconnect)
++}
+diff --git a/src/rendezvous_mediator.rs b/src/rendezvous_mediator.rs
+index 7e7ea5f..78728c5 100644
+--- a/src/rendezvous_mediator.rs
++++ b/src/rendezvous_mediator.rs
+@@ -46,6 +46,7 @@ fn connection_meta(
+     ConnectionMeta {
+         control_permissions,
+         controlled_context,
++        managed_relay: false,
+     }
+ }
+ 
+@@ -318,7 +319,7 @@ impl RendezvousMediator {
+         }
+         crate::hbbs_http::sync::start();
+         #[cfg(target_os = "windows")]
+-        if crate::platform::is_installed() && crate::is_server() {
++        if !crate::managed::enabled() && crate::platform::is_installed() && crate::is_server() {
+             crate::updater::start_auto_update();
+         }
+         check_zombie();
+@@ -699,9 +700,14 @@ impl RendezvousMediator {
+     }
+ 
+     async fn handle_request_relay(&self, rr: RequestRelay, server: ServerPtr) -> ResultType<()> {
+-        if let Err(err) = self.check_relay_request(&rr, Instant::now()) {
++        let managed = if crate::managed::enabled() {
++            Some(crate::managed::verify_permit(&rr, "relay", &rr.socket_addr, &rr.relay_server, Some(&rr.uuid))?)
++        } else { None };
++        if managed.is_none() {
++            if let Err(err) = self.check_relay_request(&rr, Instant::now()) {
+             hbb_common::throttled_log!(PUNCH_LOG_INTERVAL, warn, "Ignored relay request: {}", err);
+-            return Ok(());
++                return Ok(());
++            }
+         }
+         let addr = AddrMangle::decode(&rr.socket_addr);
+         let last = *LAST_RELAY_MSG.lock().await;
+@@ -710,10 +716,13 @@ impl RendezvousMediator {
+         if last.0 == addr && last.1.elapsed().as_millis() < 100 {
+             return Ok(());
+         }
+-        let meta = connection_meta(
++        let meta = match managed {
++            Some((permissions, context)) => connection_meta(permissions, context),
++            None => connection_meta(
+             rr.control_permissions.into_option(),
+             rr.controlled_context.into_option(),
+-        );
++        ),
++        };
+ 
+         self.create_relay(
+             rr.socket_addr.into(),
+@@ -757,7 +766,10 @@ impl RendezvousMediator {
+         // socket since the failed exchange may have consumed a message on this one, and the
+         // controller falls back to its other transports.
+         let mut webrtc_sdp_answer = webrtc_sdp_answer;
+-        if !webrtc_sdp_answer.is_empty() {
++        if crate::managed::enabled() {
++            let key = crate::get_key(true).await;
++            crate::secure_tcp_required(&mut socket, &key).await?;
++        } else if !webrtc_sdp_answer.is_empty() {
+             let key = crate::get_key(true).await;
+             if let Err(err) = crate::secure_tcp_required(&mut socket, &key).await {
+                 log::warn!("relaying without the WebRTC answer, it cannot be encrypted: {err}");
+@@ -779,8 +791,19 @@ impl RendezvousMediator {
+             rr.relay_server = relay_server.clone();
+             rr.set_id(Config::get_id());
+         }
++        if crate::managed::enabled() {
++            let context = meta.controlled_context.as_ref()
++                .ok_or_else(|| hbb_common::anyhow::anyhow!("Managed relay requires a connection authorization"))?;
++            crate::managed::sign_relay_reply(&mut rr, &context.conn_audit_ref, &uuid, &relay_server)?;
++        }
+         msg_out.set_relay_response(rr);
+         socket.send(&msg_out).await?;
++        if crate::managed::enabled() {
++            let reply = crate::get_next_nonkeyexchange_msg(&mut socket, Some(CONNECT_TIMEOUT)).await;
++            if !reply.is_some_and(|msg| matches!(msg.union, Some(rendezvous_message::Union::RelayResponse(_)))) {
++                bail!("Managed relay acknowledgment was refused");
++            }
++        }
+         crate::create_relay_connection(
+             server,
+             relay_server,
+@@ -807,10 +830,13 @@ impl RendezvousMediator {
+         remember_reported_relay(&relay_server, Instant::now());
+         let relay = use_ws() || Config::is_proxy();
+         let mut socket_addr_v6 = Default::default();
+-        let meta = connection_meta(
++        let meta = match if crate::managed::enabled() { Some(crate::managed::verify_permit(&fla, "intranet", &fla.socket_addr, &fla.relay_server, None)?) } else { None } {
++            Some((permissions, context)) => connection_meta(permissions, context),
++            None => connection_meta(
+             fla.control_permissions.clone().into_option(),
+             fla.controlled_context.clone().into_option(),
+-        );
++        ),
++        };
+         if peer_addr_v6.port() > 0 && !relay {
+             socket_addr_v6 = start_ipv6(
+                 peer_addr_v6,
+@@ -1096,10 +1122,13 @@ impl RendezvousMediator {
+         let local_proxy = use_ws() || Config::is_proxy();
+         let relay = local_proxy || ph.force_relay;
+         let mut socket_addr_v6 = Default::default();
+-        let meta = connection_meta(
++        let meta = match if crate::managed::enabled() { Some(crate::managed::verify_permit(&ph, "punch", &ph.socket_addr, &ph.relay_server, None)?) } else { None } {
++            Some((permissions, context)) => connection_meta(permissions, context),
++            None => connection_meta(
+             ph.control_permissions.clone().into_option(),
+             ph.controlled_context.clone().into_option(),
+-        );
++        ),
++        };
+         // The controller's force_relay alone does not say whether ICE must be Relay-only; its
+         // offer envelope does. `ice_policy: "all"` means the relay was forced by the transport
+         // (ws), so answer with full ICE and let a direct pair form.
+@@ -1307,13 +1336,15 @@ impl RendezvousMediator {
+         let pk = Config::get_key_pair().1;
+         let uuid = hbb_common::get_uuid();
+         let id = Config::get_id();
+-        msg_out.set_register_pk(RegisterPk {
++        let mut registration = RegisterPk {
+             id,
+             uuid: uuid.into(),
+             pk: pk.into(),
+             no_register_device: Config::no_register_device(),
+             ..Default::default()
+-        });
++        };
++        crate::managed::sign_registration(&mut registration)?;
++        msg_out.set_register_pk(registration);
+         socket.send(&msg_out).await?;
+         SENT_REGISTER_PK.store(true, Ordering::SeqCst);
+         Ok(())
+@@ -1401,6 +1432,7 @@ fn get_direct_port() -> i32 {
+ }
+ 
+ async fn direct_server(server: ServerPtr) {
++    if crate::managed::enabled() { return; }
+     let mut listener = None;
+     let mut port = 0;
+     loop {
+diff --git a/src/server.rs b/src/server.rs
+index a88e33a..83516e4 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -90,6 +90,7 @@ type ConnMap = HashMap<i32, ConnInner>;
+ pub struct ConnectionMeta {
+     pub control_permissions: Option<ControlPermissions>,
+     pub controlled_context: Option<ControlledContext>,
++    pub managed_relay: bool,
+ }
+ 
+ #[cfg(any(target_os = "macos", target_os = "linux"))]
+@@ -217,6 +218,9 @@ pub async fn create_tcp_connection(
+     secure: bool,
+     meta: ConnectionMeta,
+ ) -> ResultType<()> {
++    if crate::managed::enabled() && meta.controlled_context.is_none() {
++        bail!("Managed device requires a connection authorization");
++    }
+     let mut stream = stream;
+     // The address the connection layer keys on, whitelist and admission alike.
+     let addr = hbb_common::try_into_v4(addr);
+@@ -247,6 +251,13 @@ pub async fn create_tcp_connection(
+         }
+         log::info!("wake up macos");
+     }
++    let _managed = if crate::managed::enabled() {
++        let context = meta.controlled_context.as_ref()
++            .context("Managed device requires a connection authorization")?;
++        Some(crate::managed::ConnectionRegistration::start(&context.conn_audit_ref, id, meta.managed_relay)?)
++    } else {
++        None
++    };
+     Connection::start(
+         addr,
+         stream,
+@@ -420,6 +431,8 @@ async fn create_relay_connection_(
+         ..Default::default()
+     });
+     stream.send(&msg_out).await?;
++    let mut meta = meta;
++    meta.managed_relay = true;
+     create_tcp_connection(server, stream, peer_addr, secure, meta).await?;
+     Ok(())
+ }
+diff --git a/src/server/connection.rs b/src/server/connection.rs
+index 4b2eec8..71bea04 100644
+--- a/src/server/connection.rs
++++ b/src/server/connection.rs
+@@ -535,6 +535,7 @@ impl Connection {
+         let super::ConnectionMeta {
+             control_permissions,
+             controlled_context,
++            ..
+         } = meta;
+         // Android is not supported yet, so we always set control_permissions to None.
+         #[cfg(target_os = "android")]
+@@ -1557,6 +1558,12 @@ impl Connection {
+     }
+ 
+     fn post_conn_audit(&self, v: Value) {
++        if crate::managed::enabled() {
++            if let Some(reference) = self.conn_audit_ref() {
++                crate::managed::conn_event(reference, self.inner.id, &v);
++            }
++            return;
++        }
+         if self.server_audit_conn.is_empty() {
+             return;
+         }

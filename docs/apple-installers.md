@@ -73,3 +73,12 @@ iPhone 沿用上游 iOS 15.0 的最低版本與 CocoaPods 連結設定。
 
 3. 先用官方 iPhone App 手動填入同一組測試站設定，確認能登入並連到 Mac，再從 TestFlight 安裝品牌版。首次啟動核對三項預填設定，登入授權帳號，確認看得到 Mac 畫面並可操作鍵盤與滑鼠。[官方 RustDesk iPhone App](https://apps.apple.com/tw/app/rustdesk-remote-desktop/id1581225015)
 4. 在測試站「活動連線」核對一次 P2P 與一次中繼，可在 iPhone 的遠端 ID 後加 `/r` 強制中繼。使用一個無權限的測試帳號確認連線遭拒，再從後台中斷一個已建立的連線，確認 iPhone 離開控制畫面並留下審計記錄。
+
+## 授權與原始碼（TestFlight）
+
+iOS 控制端修改自 AGPL-3.0 的 RustDesk 用戶端。僅供自己帳號的內部
+TestFlight 使用時無額外散布義務；**若開放外部測試者（External Testing）
+或以其他方式把 IPA 交給他人**，必須同時向取得者提供對應原始碼：
+後台合規頁 `/api/compliance` 的原始碼 ZIP 已含 iOS patch
+（`patches/ios-controller-common.patch`）、上游鎖定 revision 與建置腳本，
+請把該下載連結附在 TestFlight 測試說明中，並保留 AGPL-3.0 通知。

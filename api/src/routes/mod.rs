@@ -21,6 +21,7 @@ pub mod admin_tfa;
 pub mod admin_users;
 pub mod client;
 pub mod client_builds;
+pub mod compliance;
 pub mod managed;
 mod oidc_login;
 
@@ -673,6 +674,10 @@ pub fn build_router(state: AppState) -> axum::Router {
         .route("/api/admin/me/tfa/confirm", post(admin_me::confirm_my_tfa))
         // Health check（公開，探活用）
         .route("/api/health", get(admin_settings::health_check))
+        // 授權合規頁與 AGPL 對應原始碼（未登入可存取，AGPL-3.0 §13）
+        .route("/api/compliance", get(compliance::compliance_page))
+        .route("/api/compliance/source.zip", get(compliance::source_zip))
+        .route("/api/compliance/AGPL-3.0.txt", get(compliance::agpl_text))
         .with_state(state)
 }
 

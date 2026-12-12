@@ -24,6 +24,8 @@ CMD ["managed_wire"]
 FROM runtime
 COPY --from=build /build/target/release/hbbs /build/target/release/hbbr /usr/local/bin/
 COPY --from=build /build/LICENSE /usr/share/doc/rustdesk-managed-core/LICENSE
+COPY patches /usr/share/doc/rustdesk-managed-core/source/patches
+COPY sources.json checkout.py /usr/share/doc/rustdesk-managed-core/source/
 WORKDIR /root
 EXPOSE 21115 21116 21116/udp 21117
 CMD ["hbbs"]

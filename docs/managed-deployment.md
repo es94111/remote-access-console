@@ -1,5 +1,12 @@
 # 受管連線與原生安裝檔
 
+> 授權：受管核心 hbbs/hbbr 為修改自 AGPL-3.0 rustdesk-server 的程式。
+> 依 AGPL-3.0 §13，對應原始碼由 API 的合規頁提供：
+> `GET /api/compliance`（未登入可存取，經後台網域反代亦可達），
+> 內含 patch、上游鎖定 revision、建置腳本與授權全文下載。
+> 部署時請確認該路徑可被連線使用者存取，不要以防火牆或反向代理封鎖。
+
+
 受控端使用本專案建置的 RustDesk 1.5.3。控制端可沿用官方 RustDesk 1.5.3，設定同一組 ID Server、HTTPS API Server 和 hbbs 公開金鑰後登入。受管模式使用 UDP 向 hbbs 註冊並傳送心跳，遠端連線使用 TCP P2P 或受管 hbbr 的 TCP 中繼。未登入的操作者僅能連到明確勾選訪客存取的設備。
 
 ## Docker Compose 測試環境

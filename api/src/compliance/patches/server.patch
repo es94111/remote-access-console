@@ -1,0 +1,567 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index 8da29a2..96f3f62 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,4 +1,5 @@
+ mod rendezvous_server;
++pub mod managed_core;
+ pub use rendezvous_server::*;
+ pub mod common;
+ mod database;
+diff --git a/src/managed_core.rs b/src/managed_core.rs
+new file mode 100644
+index 0000000..0b75eae
+--- /dev/null
++++ b/src/managed_core.rs
+@@ -0,0 +1,169 @@
++use std::net::{IpAddr, SocketAddr};
++use std::time::Duration;
++
++use hbb_common::bytes::Bytes;
++use hbb_common::protobuf::{Message, UnknownValueRef};
++use hbb_common::rendezvous_proto::{
++    rendezvous_message, KeyExchange, RegisterPk, RendezvousMessage,
++};
++use hbb_common::tcp::FramedStream;
++use hbb_common::ResultType;
++use serde_json::{json, Value};
++use sodiumoxide::crypto::{box_, secretbox, sign};
++
++pub(crate) const FIELD: u32 = 120;
++pub(crate) const DOMAIN: &[u8] = b"rustdesk-managed-connection-v1\n";
++
++pub(crate) fn enabled() -> bool {
++    std::env::var("RUSTDESK_MANAGED_MODE").as_deref() == Ok("1")
++}
++
++async fn call(path: &str, body: Value) -> ResultType<Value> {
++    let root = std::env::var("RUSTDESK_CORE_API")?;
++    let token = std::env::var("RUSTDESK_CORE_TOKEN")?;
++    if token.len() < 32 {
++        hbb_common::bail!("Missing the managed core credential");
++    }
++    static HTTP: once_cell::sync::Lazy<reqwest::Client> = once_cell::sync::Lazy::new(|| {
++        reqwest::Client::builder()
++            .timeout(Duration::from_secs(3))
++            .redirect(reqwest::redirect::Policy::none())
++            .build()
++            .expect("cannot configure core HTTP client")
++    });
++    let response = HTTP
++        .post(format!(
++            "{}/api/internal/core/{path}",
++            root.trim_end_matches('/')
++        ))
++        .bearer_auth(token)
++        .json(&body)
++        .send()
++        .await?
++        .error_for_status()?;
++    if response.status() == reqwest::StatusCode::NO_CONTENT {
++        return Ok(Value::Null);
++    }
++    Ok(response.json().await?)
++}
++
++pub(crate) async fn register(pk: &RegisterPk, ip: IpAddr) -> ResultType<bool> {
++    let proof = match pk.unknown_fields().get(FIELD) {
++        Some(UnknownValueRef::LengthDelimited(bytes)) => serde_json::from_slice::<Value>(bytes)?,
++        _ => Value::Null,
++    };
++    let result = call(
++        "register",
++        json!({
++            "id": pk.id, "uuid": base64::encode(&pk.uuid), "public_key": base64::encode(&pk.pk),
++            "source_ip": ip, "proof": proof,
++        }),
++    )
++    .await?;
++    Ok(result["managed"] == true)
++}
++
++pub(crate) async fn authorize(
++    target: &str,
++    token: &str,
++    source: SocketAddr,
++    relay: Option<&str>,
++    host: Option<&str>,
++) -> ResultType<Value> {
++    call(
++        "authorize",
++        json!({
++            "target": target, "token": token, "source_ip": source.ip(),
++            "relay_uuid": relay, "relay_host": host, "relay_required": relay.is_some(),
++        }),
++    )
++    .await
++}
++
++pub(crate) async fn link_relay(
++    permit: &Value,
++    uuid: &str,
++    host: &str,
++    target_ip: IpAddr,
++    reply: &impl Message,
++) -> ResultType<()> {
++    let Some(UnknownValueRef::LengthDelimited(bytes)) = reply.unknown_fields().get(FIELD) else {
++        hbb_common::bail!("Missing managed relay acknowledgment");
++    };
++    let proof: Value = serde_json::from_slice(bytes)?;
++    call("relay-link", json!({ "session_id": permit["session_id"], "uuid": uuid, "relay_host": host, "target_ip": target_ip, "proof": proof })).await?;
++    Ok(())
++}
++
++pub async fn relay_allowed(uuid: &str, ip: IpAddr) -> bool {
++    let Ok(host) = std::env::var("RUSTDESK_RELAY_PUBLIC_HOST") else {
++        return false;
++    };
++    call(
++        "relay",
++        json!({ "uuid": uuid, "relay_host": host, "source_ip": ip }),
++    )
++    .await
++    .is_ok_and(|value| value["allowed"] == true)
++}
++
++pub fn relay_managed() -> bool {
++    enabled()
++}
++
++pub(crate) fn attach(
++    message: &mut impl Message,
++    secret: &sign::SecretKey,
++    permit: &Value,
++    kind: &str,
++    peer: &[u8],
++    relay_uuid: Option<&str>,
++    relay_host: &str,
++) -> ResultType<()> {
++    let body = json!({
++        "id": permit["session_id"], "target": permit["target"], "permissions": permit["permissions"],
++        "expires_at": permit["expires_at"], "kind": kind, "address": base64::encode(peer),
++        "relay_uuid": relay_uuid, "relay_host": relay_host,
++    });
++    let mut signed = DOMAIN.to_vec();
++    signed.extend(serde_json::to_vec(&body)?);
++    message
++        .mut_unknown_fields()
++        .add_length_delimited(FIELD, sign::sign(&signed, secret));
++    Ok(())
++}
++
++/// The legacy signed key exchange is supported by official desktop clients.
++pub(crate) async fn open_secure(
++    stream: &mut FramedStream,
++    server_key: &sign::SecretKey,
++) -> ResultType<(bool, Option<Bytes>)> {
++    let (public, secret) = box_::gen_keypair();
++    let mut offer = RendezvousMessage::new();
++    offer.set_key_exchange(KeyExchange {
++        keys: vec![sign::sign(&public.0, server_key).into()],
++        ..Default::default()
++    });
++    stream.send(&offer).await?;
++    let Some(first) = stream.next_timeout(5_000).await else {
++        return Ok((false, None));
++    };
++    let raw = first?.freeze();
++    let response = RendezvousMessage::parse_from_bytes(&raw)?;
++    if let Some(rendezvous_message::Union::KeyExchange(exchange)) = response.union {
++        if exchange.keys.len() != 2 {
++            hbb_common::bail!("Invalid managed core key exchange");
++        }
++        let peer = box_::PublicKey::from_slice(&exchange.keys[0])
++            .ok_or_else(|| hbb_common::anyhow::anyhow!("Invalid key exchange public key"))?;
++        let nonce = box_::Nonce([0; box_::NONCEBYTES]);
++        let bytes = box_::open(&exchange.keys[1], &nonce, &peer, &secret)
++            .map_err(|_| hbb_common::anyhow::anyhow!("Invalid key exchange secret"))?;
++        let symmetric = secretbox::Key::from_slice(&bytes)
++            .ok_or_else(|| hbb_common::anyhow::anyhow!("Invalid symmetric key size"))?;
++        stream.set_key(symmetric);
++        Ok((true, None))
++    } else {
++        Ok((false, Some(raw)))
++    }
++}
+diff --git a/src/relay_server.rs b/src/relay_server.rs
+index 0ec190a..1b52cf8 100644
+--- a/src/relay_server.rs
++++ b/src/relay_server.rs
+@@ -431,6 +431,11 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
+                     log::warn!("Relay authentication failed from {} - invalid key", addr);
+                     return;
+                 }
++                if hbbs::managed_core::relay_managed()
++                    && !hbbs::managed_core::relay_allowed(&rf.uuid, hbb_common::try_into_v4(addr).ip()).await
++                {
++                    return;
++                }
+                 if !rf.uuid.is_empty() {
+                     let mut peer = PEERS.lock().await.remove(&rf.uuid);
+                     if let Some(peer) = peer.as_mut() {
+diff --git a/src/rendezvous_server.rs b/src/rendezvous_server.rs
+index dff45eb..df5991a 100644
+--- a/src/rendezvous_server.rs
++++ b/src/rendezvous_server.rs
+@@ -1,3 +1,4 @@
++use crate::managed_core as managed;
+ use crate::common::*;
+ use crate::peer::*;
+ use hbb_common::{
+@@ -53,6 +54,7 @@ type WsSink = SplitSink<tokio_tungstenite::WebSocketStream<TcpStream>, tungsteni
+ enum Sink {
+     TcpStream(TcpStreamSink),
+     Ws(WsSink),
++    Managed(mpsc::UnboundedSender<RendezvousMessage>),
+ }
+ type Sender = mpsc::UnboundedSender<Data>;
+ type Receiver = mpsc::UnboundedReceiver<Data>;
+@@ -82,6 +84,8 @@ struct Inner {
+ #[derive(Clone)]
+ pub struct RendezvousServer {
+     tcp_punch: Arc<Mutex<HashMap<SocketAddr, Sink>>>,
++    registration: Arc<Mutex<HashMap<String, SocketAddr>>>,
++    negotiated: Arc<Mutex<HashMap<SocketAddr, (serde_json::Value, SocketAddr, Instant)>>>,
+     pm: PeerMap,
+     tx: Sender,
+     relay_servers: Arc<RelayServers>,
+@@ -129,6 +133,8 @@ impl RendezvousServer {
+         };
+         let mut rs = Self {
+             tcp_punch: Arc::new(Mutex::new(HashMap::new())),
++            registration: Default::default(),
++            negotiated: Default::default(),
+             pm,
+             tx: tx.clone(),
+             relay_servers: Default::default(),
+@@ -326,6 +332,12 @@ impl RendezvousServer {
+                 Some(rendezvous_message::Union::RegisterPeer(rp)) => {
+                     // B registered
+                     if !rp.id.is_empty() {
++                        if managed::enabled() && self.registration.lock().await.get(&rp.id) != Some(&addr) {
++                            let mut out = RendezvousMessage::new();
++                            out.set_register_peer_response(RegisterPeerResponse { request_pk: true, ..Default::default() });
++                            socket.send(&out, addr).await?;
++                            return Ok(());
++                        }
+                         log::trace!("New peer registered: {:?} {:?}", &rp.id, &addr);
+                         self.update_addr(rp.id, addr, socket).await?;
+                         if self.inner.serial > rp.serial {
+@@ -343,6 +355,14 @@ impl RendezvousServer {
+                     if rk.uuid.is_empty() || rk.pk.is_empty() {
+                         return Ok(());
+                     }
++                    if managed::enabled() {
++                        match managed::register(&rk, try_into_v4(addr).ip()).await {
++                            Ok(true) => {}
++                            // Ordinary controllers can indicate readiness without publishing an inbound target.
++                            Ok(false) => return send_rk_res(socket, addr, register_pk_response::Result::OK).await,
++                            Err(_) => return send_rk_res(socket, addr, register_pk_response::Result::NOT_SUPPORT).await,
++                        }
++                    }
+                     let id = rk.id;
+                     let ip = addr.ip().to_string();
+                     if id.len() < 6 {
+@@ -353,7 +373,10 @@ impl RendezvousServer {
+                     let peer = self.pm.get_or(&id).await;
+                     let (changed, ip_changed) = {
+                         let peer = peer.read().await;
+-                        if peer.uuid.is_empty() {
++                        if managed::enabled() {
++                            let ip_changed = peer.info.ip != ip;
++                            (peer.uuid != rk.uuid || peer.pk != rk.pk || ip_changed, ip_changed)
++                        } else if peer.uuid.is_empty() {
+                             (true, false)
+                         } else {
+                             if peer.uuid == rk.uuid {
+@@ -414,8 +437,14 @@ impl RendezvousServer {
+                             );
+                         }
+                     }
++                    if managed::enabled() {
++                        self.registration.lock().await.insert(id.clone(), addr);
++                    }
+                     if changed {
+-                        self.pm.update_pk(id, peer, addr, rk.uuid, rk.pk, ip).await;
++                        self.pm.update_pk(id.clone(), peer, addr, rk.uuid, rk.pk, ip).await;
++                    }
++                    if managed::enabled() {
++                        self.update_addr(id, addr, socket).await?;
+                     }
+                     let mut msg_out = RendezvousMessage::new();
+                     msg_out.set_register_pk_response(RegisterPkResponse {
+@@ -479,10 +508,12 @@ impl RendezvousServer {
+         addr: SocketAddr,
+         key: &str,
+         ws: bool,
++        encrypted: bool,
+     ) -> bool {
+         if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(bytes) {
+             match msg_in.union {
+                 Some(rendezvous_message::Union::PunchHoleRequest(ph)) => {
++                    if managed::enabled() && !encrypted && !ph.token.is_empty() { return false; }
+                     // there maybe several attempt, so sink can be none
+                     if let Some(sink) = sink.take() {
+                         self.tcp_punch.lock().await.insert(try_into_v4(addr), sink);
+@@ -498,14 +529,33 @@ impl RendezvousServer {
+                     if let Some(peer) = self.pm.get_in_memory(&rf.id).await {
+                         let mut msg_out = RendezvousMessage::new();
+                         rf.socket_addr = AddrMangle::encode(addr).into();
+-                        msg_out.set_request_relay(rf);
+                         let peer_addr = peer.read().await.socket_addr;
++                        if managed::enabled() {
++                            if !encrypted && !rf.token.is_empty() { return false; }
++                            let Ok(permit) = managed::authorize(&rf.id, &rf.token, try_into_v4(addr), Some(&rf.uuid), Some(&rf.relay_server)).await else {
++                                return false;
++                            };
++                            let Some(key) = self.inner.sk.as_ref() else { return false; };
++                            rf.token.clear();
++                            rf.relay_server = permit["relay_host"].as_str().unwrap_or_default().to_owned();
++                            let (socket, relay, uuid) = (rf.socket_addr.clone(), rf.relay_server.clone(), rf.uuid.clone());
++                            if managed::attach(&mut rf, key, &permit, "relay", &socket, Some(&uuid), &relay).is_err() {
++                                return false;
++                            }
++                            let mut negotiated = self.negotiated.lock().await;
++                            negotiated.retain(|_, (_, _, time)| time.elapsed().as_secs() < 45);
++                            negotiated.insert(try_into_v4(addr), (permit, peer_addr, Instant::now()));
++                        }
++                        msg_out.set_request_relay(rf);
+                         self.tx.send(Data::Msg(msg_out.into(), peer_addr)).ok();
+                     }
+                     return true;
+                 }
+                 Some(rendezvous_message::Union::RelayResponse(mut rr)) => {
+                     let addr_b = AddrMangle::decode(&rr.socket_addr);
++                    if managed::enabled() && (!encrypted || !self.allow_relay_response(addr_b, addr, &mut rr).await) {
++                        return false;
++                    }
+                     rr.socket_addr = Default::default();
+                     let id = rr.id();
+                     if !id.is_empty() {
+@@ -513,7 +563,7 @@ impl RendezvousServer {
+                         rr.set_pk(pk);
+                     }
+                     let mut msg_out = RendezvousMessage::new();
+-                    if !rr.relay_server.is_empty() {
++                    if !managed::enabled() && !rr.relay_server.is_empty() {
+                         if self.is_lan(addr_b) {
+                             // https://github.com/rustdesk/rustdesk-server/issues/24
+                             rr.relay_server = self.inner.local_ip.clone();
+@@ -523,6 +573,11 @@ impl RendezvousServer {
+                     }
+                     msg_out.set_relay_response(rr);
+                     allow_err!(self.send_to_tcp_sync(msg_out, addr_b).await);
++                    if managed::enabled() {
++                        let mut ack = RendezvousMessage::new();
++                        ack.set_relay_response(RelayResponse::new());
++                        Self::send_to_sink(sink, ack).await;
++                    }
+                 }
+                 Some(rendezvous_message::Union::PunchHoleSent(phs)) => {
+                     allow_err!(self.handle_hole_sent(phs, addr, None).await);
+@@ -688,6 +743,19 @@ impl RendezvousServer {
+             });
+             return Ok((msg_out, None));
+         }
++        let permit = if managed::enabled() {
++            match managed::authorize(&ph.id, &ph.token, try_into_v4(addr), None, None).await {
++                Ok(permit) => Some(permit),
++                Err(_) => {
++                    let mut response = RendezvousMessage::new();
++                    response.set_punch_hole_response(PunchHoleResponse {
++                        other_failure: "Access denied by managed device policy".into(),
++                        ..Default::default()
++                    });
++                    return Ok((response, None));
++                }
++            }
++        } else { None };
+         let id = ph.id;
+         // punch hole request from A, relay to B,
+         // check if in same intranet first,
+@@ -727,15 +795,20 @@ impl RendezvousServer {
+             let mut msg_out = RendezvousMessage::new();
+             let peer_is_lan = self.is_lan(peer_addr);
+             let is_lan = self.is_lan(addr);
+-            let mut relay_server = self.get_relay_server(addr.ip(), peer_addr.ip());
++            let mut relay_server = if let Some(permit) = &permit {
++                permit["relay_host"].as_str().unwrap_or_default().to_owned()
++            } else {
++                self.get_relay_server(addr.ip(), peer_addr.ip())
++            };
+             if ALWAYS_USE_RELAY.load(Ordering::SeqCst) || (peer_is_lan ^ is_lan) {
+-                if peer_is_lan {
++                if peer_is_lan && !managed::enabled() {
+                     // https://github.com/rustdesk/rustdesk-server/issues/24
+                     relay_server = self.inner.local_ip.clone()
+                 }
+                 ph.nat_type = NatType::SYMMETRIC.into(); // will force relay
+             }
+-            let same_intranet: bool = !ws
++            let same_intranet: bool = !(managed::enabled() && ALWAYS_USE_RELAY.load(Ordering::SeqCst))
++                && !ws
+                 && (peer_is_lan && is_lan || {
+                     match (peer_addr, addr) {
+                         (SocketAddr::V4(a), SocketAddr::V4(b)) => a.ip() == b.ip(),
+@@ -743,7 +816,8 @@ impl RendezvousServer {
+                         _ => false,
+                     }
+                 });
+-            let socket_addr = AddrMangle::encode(addr).into();
++            let socket_addr: Bytes = AddrMangle::encode(addr).into();
++            let secret = self.inner.sk.as_ref();
+             if same_intranet {
+                 log::debug!(
+                     "Fetch local addr {:?} {:?} request from {:?}",
+@@ -751,11 +825,14 @@ impl RendezvousServer {
+                     peer_addr,
+                     addr
+                 );
+-                msg_out.set_fetch_local_addr(FetchLocalAddr {
+-                    socket_addr,
+-                    relay_server,
+-                    ..Default::default()
+-                });
++                let mut request = FetchLocalAddr {
++                    socket_addr, relay_server, ..Default::default()
++                };
++                if let (Some(permit), Some(secret)) = (&permit, secret) {
++                    let (addr, relay) = (request.socket_addr.clone(), request.relay_server.clone());
++                    managed::attach(&mut request, secret, permit, "intranet", &addr, None, &relay)?;
++                }
++                msg_out.set_fetch_local_addr(request);
+             } else {
+                 log::debug!(
+                     "Punch hole {:?} {:?} request from {:?}",
+@@ -763,12 +840,20 @@ impl RendezvousServer {
+                     peer_addr,
+                     addr
+                 );
+-                msg_out.set_punch_hole(PunchHole {
+-                    socket_addr,
+-                    nat_type: ph.nat_type,
+-                    relay_server,
+-                    ..Default::default()
+-                });
++                let mut request = PunchHole {
++                    socket_addr, nat_type: ph.nat_type, relay_server, ..Default::default()
++                };
++                if let (Some(permit), Some(secret)) = (&permit, secret) {
++                    let (addr, relay) = (request.socket_addr.clone(), request.relay_server.clone());
++                    managed::attach(&mut request, secret, permit, "punch", &addr, None, &relay)?;
++                }
++                msg_out.set_punch_hole(request);
++            }
++            if let Some(permit) = permit {
++                if secret.is_none() { hbb_common::bail!("Managed core requires a configured server signing key"); }
++                let mut negotiated = self.negotiated.lock().await;
++                negotiated.retain(|_, (_, _, time)| time.elapsed().as_secs() < 45);
++                negotiated.insert(try_into_v4(addr), (permit, peer_addr, Instant::now()));
+             }
+             Ok((msg_out, Some(peer_addr)))
+         } else {
+@@ -823,6 +908,7 @@ impl RendezvousServer {
+         if let Some(sink) = sink.as_mut() {
+             if let Ok(bytes) = msg.write_to_bytes() {
+                 match sink {
++                    Sink::Managed(sender) => { let _ = sender.send(msg); }
+                     Sink::TcpStream(s) => {
+                         allow_err!(s.send(Bytes::from(bytes)).await);
+                     }
+@@ -1148,6 +1234,10 @@ impl RendezvousServer {
+         key: &str,
+         ws: bool,
+     ) -> ResultType<()> {
++        if managed::enabled() {
++            if ws { hbb_common::bail!("Managed core requires the authenticated native TCP transport"); }
++            return self.handle_managed_listener(stream, addr, key).await;
++        }
+         let mut sink;
+         if ws {
+             use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+@@ -1171,7 +1261,7 @@ impl RendezvousServer {
+             sink = Some(Sink::Ws(a));
+             while let Ok(Some(Ok(msg))) = timeout(30_000, b.next()).await {
+                 if let tungstenite::Message::Binary(bytes) = msg {
+-                    if !self.handle_tcp(&bytes, &mut sink, addr, key, ws).await {
++                    if !self.handle_tcp(&bytes, &mut sink, addr, key, ws, false).await {
+                         break;
+                     }
+                 }
+@@ -1180,7 +1270,7 @@ impl RendezvousServer {
+             let (a, mut b) = Framed::new(stream, BytesCodec::new()).split();
+             sink = Some(Sink::TcpStream(a));
+             while let Ok(Some(Ok(bytes))) = timeout(30_000, b.next()).await {
+-                if !self.handle_tcp(&bytes, &mut sink, addr, key, ws).await {
++                if !self.handle_tcp(&bytes, &mut sink, addr, key, ws, false).await {
+                     break;
+                 }
+             }
+@@ -1192,6 +1282,67 @@ impl RendezvousServer {
+         Ok(())
+     }
+ 
++    async fn handle_managed_listener(&mut self, stream: TcpStream, addr: SocketAddr, key: &str) -> ResultType<()> {
++        let Some(secret) = self.inner.sk.as_ref() else { hbb_common::bail!("Managed server signing key missing"); };
++        let mut stream = FramedStream::from(stream, addr);
++        let (encrypted, first) = managed::open_secure(&mut stream, secret).await?;
++        let (tx, mut rx) = mpsc::unbounded_channel();
++        let mut sink = Some(Sink::Managed(tx));
++        let mut keep = true;
++        if let Some(first) = first {
++            keep = self.handle_tcp(&first, &mut sink, addr, key, false, encrypted).await;
++        }
++        while keep {
++            tokio::select! {
++                input = stream.next_timeout(30_000) => {
++                    let Some(Ok(input)) = input else { break; };
++                    if !self.handle_tcp(&input, &mut sink, addr, key, false, encrypted).await { break; }
++                }
++                output = rx.recv() => {
++                    let Some(output) = output else { break; };
++                    stream.send(&output).await?;
++                }
++            }
++        }
++        while let Ok(output) = rx.try_recv() {
++            stream.send(&output).await?;
++        }
++        if sink.is_none() {
++            self.tcp_punch.lock().await.remove(&try_into_v4(addr));
++        }
++        Ok(())
++    }
++
++    async fn allow_relay_response(&self, controller: SocketAddr, target: SocketAddr, reply: &mut RelayResponse) -> bool {
++        let negotiated = self.negotiated.lock().await;
++        let Some((permit, registered, when)) = negotiated.get(&try_into_v4(controller)) else { return false; };
++        if try_into_v4(target).ip() != try_into_v4(*registered).ip() || when.elapsed().as_secs() >= 45 {
++            return false;
++        }
++        let Some(host) = permit["relay_host"].as_str() else { return false; };
++        let permit = permit.clone();
++        let host = host.to_owned();
++        let uuid = if reply.uuid.is_empty() {
++            permit["relay_uuid"].as_str().unwrap_or_default().to_owned()
++        } else {
++            reply.uuid.clone()
++        };
++        drop(negotiated);
++        if managed::link_relay(&permit, &uuid, &host, try_into_v4(target).ip(), reply).await.is_err() {
++            return false;
++        }
++        let mut negotiated = self.negotiated.lock().await;
++        let candidate = try_into_v4(controller);
++        if let Some((current, _, _)) = negotiated.get(&candidate) {
++            if current["session_id"] == permit["session_id"] {
++                negotiated.remove(&candidate);
++            }
++        }
++        reply.mut_unknown_fields().remove(managed::FIELD);
++        reply.relay_server = host;
++        true
++    }
++
+     #[inline]
+     async fn get_pk(&mut self, version: &str, id: String) -> Bytes {
+         if version.is_empty() || self.inner.sk.is_none() {

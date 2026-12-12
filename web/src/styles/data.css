@@ -241,6 +241,7 @@
   font-size: var(--text-xs);
   color: var(--fg-muted);
 }
+.auth__legal { margin-top: var(--space-3); text-align: center; }
 
 /* --- 工具 -------------------------------------------------------------- */
 
