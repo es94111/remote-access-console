@@ -161,6 +161,10 @@ pub(crate) async fn run_migrations(pool: &MySqlPool) -> anyhow::Result<()> {
             "ADD COLUMN connection_state VARCHAR(24)",
         ),
         ("connection_ref", "ADD COLUMN connection_ref VARCHAR(64)"),
+        (
+            "controller_via",
+            "ADD COLUMN controller_via VARCHAR(16) NOT NULL DEFAULT 'native'",
+        ),
     ] {
         ensure_column(pool, "audit_logs", column, ddl).await?;
     }
@@ -729,6 +733,13 @@ pub(crate) async fn run_migrations(pool: &MySqlPool) -> anyhow::Result<()> {
         let ddl = format!("ADD COLUMN {column} CHAR(64)");
         ensure_column(pool, "managed_devices", column, &ddl).await?;
     }
+    ensure_column(
+        pool,
+        "managed_sessions",
+        "controller_via",
+        "ADD COLUMN controller_via VARCHAR(16) NOT NULL DEFAULT 'native'",
+    )
+    .await?;
     crate::routes::client_builds::migrate(pool).await?;
     if sqlx::query_scalar::<_, String>(
         "SELECT svalue FROM settings WHERE skey = 'audit_snapshot_migration_v1'",

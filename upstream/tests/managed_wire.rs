@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use hbb_common::futures_util::{SinkExt, StreamExt};
 use hbb_common::protobuf::{Message, UnknownValueRef};
 use hbb_common::rendezvous_proto::{
     rendezvous_message::Union, FetchLocalAddr, KeyExchange, NatType, PunchHoleRequest,
@@ -16,6 +17,10 @@ const TARGET: &str = "wire-target-001";
 const FIELD: u32 = 120;
 const API: &str = "http://api:21114";
 const RENDEZVOUS: &str = "hbbs-wire:21116";
+const WS_SECRET: &str = "wire-test-managed-ws-secret-0123456789";
+// Documentation-range address standing in for the browser's public IP, as
+// reported by the WSS reverse proxy in X-Real-IP.
+const WEB_IP: &str = "198.51.100.23";
 
 async fn connect(host: &str) -> ResultType<FramedStream> {
     let socket = TcpStream::connect(host).await?;
@@ -166,6 +171,262 @@ async fn check_direct_tcp(
     Ok(())
 }
 
+type WsStream = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
+
+// Connect the way the TLS-terminating reverse proxy would: it injects the
+// shared secret, asserts HTTPS, and reports the browser's real IP.
+async fn ws_connect(
+    url: &str,
+    secret: Option<&str>,
+    proto: &str,
+    real_ip: &str,
+) -> ResultType<WsStream> {
+    // Start from the URL so the standard upgrade headers (host, key,
+    // version) are generated, then add the proxy-injected headers.
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut request = url.into_client_request()?;
+    let headers = request.headers_mut();
+    headers.insert("x-forwarded-proto", proto.parse().unwrap());
+    headers.insert("x-real-ip", real_ip.parse().unwrap());
+    if let Some(secret) = secret {
+        headers.insert("x-managed-ws-secret", secret.parse().unwrap());
+    }
+    let (stream, _) = tokio_tungstenite::connect_async(request).await?;
+    Ok(stream)
+}
+
+async fn ws_send(stream: &mut WsStream, msg: &RendezvousMessage) -> ResultType<()> {
+    stream
+        .send(tungstenite::Message::Binary(msg.write_to_bytes()?))
+        .await?;
+    Ok(())
+}
+
+async fn ws_read(stream: &mut WsStream) -> ResultType<RendezvousMessage> {
+    let msg = tokio::time::timeout(Duration::from_secs(8), stream.next())
+        .await?
+        .ok_or_else(|| hbb_common::anyhow::anyhow!("websocket closed"))??;
+    let tungstenite::Message::Binary(bytes) = msg else {
+        hbb_common::bail!("expected binary websocket frame");
+    };
+    Ok(RendezvousMessage::parse_from_bytes(&bytes)?)
+}
+
+fn punch_request(token: &str, license: &str) -> RendezvousMessage {
+    let mut packet = RendezvousMessage::new();
+    packet.set_punch_hole_request(PunchHoleRequest {
+        id: TARGET.to_owned(),
+        token: token.to_owned(),
+        licence_key: license.to_owned(),
+        ..Default::default()
+    });
+    packet
+}
+
+async fn check_websocket(
+    http: &reqwest::Client,
+    server_key: &sign::PublicKey,
+    device: &sign::SecretKey,
+    registered: &UdpSocket,
+    operator: &str,
+    license: &str,
+) -> ResultType<()> {
+    // Direct or spoofed proxy handshakes must be refused before any
+    // rendezvous message is processed.
+    for (secret, proto) in [
+        (None, "https"),
+        (Some("attacker-guessed-secret-value-012345"), "https"),
+        (Some(WS_SECRET), "http"),
+    ] {
+        assert!(
+            ws_connect("ws://hbbs-wire:21118/ws/id", secret, proto, WEB_IP)
+                .await
+                .is_err(),
+            "unverified websocket handshake must be rejected"
+        );
+    }
+    assert!(
+        ws_connect("ws://hbbr:21119/ws/relay", None, "https", WEB_IP)
+            .await
+            .is_err(),
+        "unverified relay websocket handshake must be rejected"
+    );
+
+    // An unauthenticated guest is denied by the same authorize path as
+    // native controllers (this device does not allow guest access).
+    let mut guest = ws_connect(
+        "ws://hbbs-wire:21118/ws/id",
+        Some(WS_SECRET),
+        "https",
+        WEB_IP,
+    )
+    .await?;
+    ws_send(&mut guest, &punch_request("", license)).await?;
+    let denied = ws_read(&mut guest).await?;
+    assert!(
+        !denied.punch_hole_response().other_failure.is_empty(),
+        "guest websocket punch must be denied"
+    );
+
+    // A disabled device is denied even for an authorized operator.
+    post(
+        http,
+        &format!("/api/devices/{TARGET}/disable"),
+        Some(operator),
+        json!({}),
+    )
+    .await?;
+    let mut disabled = ws_connect(
+        "ws://hbbs-wire:21118/ws/id",
+        Some(WS_SECRET),
+        "https",
+        WEB_IP,
+    )
+    .await?;
+    ws_send(&mut disabled, &punch_request(operator, license)).await?;
+    let denied = ws_read(&mut disabled).await?;
+    assert!(
+        !denied.punch_hole_response().other_failure.is_empty(),
+        "disabled device must be denied over websocket"
+    );
+    post(
+        http,
+        &format!("/api/devices/{TARGET}/enable"),
+        Some(operator),
+        json!({}),
+    )
+    .await?;
+
+    // WebSocket punches require a live relay; the API relay health probe
+    // runs every five seconds and hbbr started just before this check, so
+    // give it time to report online. Registration stays within its
+    // thirty-second window.
+    tokio::time::sleep(Duration::from_secs(12)).await;
+
+    // Two simultaneous controllers behind the same public IP get distinct
+    // synthetic rendezvous addresses, so their sessions cannot collide.
+    let mut web_a = ws_connect(
+        "ws://hbbs-wire:21118/ws/id",
+        Some(WS_SECRET),
+        "https",
+        WEB_IP,
+    )
+    .await?;
+    let mut web_b = ws_connect(
+        "ws://hbbs-wire:21118/ws/id",
+        Some(WS_SECRET),
+        "https",
+        WEB_IP,
+    )
+    .await?;
+    ws_send(&mut web_a, &punch_request(operator, license)).await?;
+    ws_send(&mut web_b, &punch_request(operator, license)).await?;
+    let first = tokio::select! {
+        reply = udp_reply(registered) => reply?,
+        denial = ws_read(&mut web_a) => {
+            let denial = denial?;
+            return Err(hbb_common::anyhow::anyhow!(
+                "authorized websocket punch was denied: {:?}",
+                denial.punch_hole_response()
+            ));
+        }
+    };
+    let second = udp_reply(registered).await?;
+    let punch_a = first.punch_hole();
+    let punch_b = second.punch_hole();
+    for punch in [punch_a, punch_b] {
+        assert_eq!(permit(punch, server_key)["kind"], "punch");
+        assert_eq!(punch.nat_type.enum_value(), Ok(NatType::SYMMETRIC));
+        assert_eq!(
+            AddrMangle::decode(&punch.socket_addr).ip().to_string(),
+            WEB_IP
+        );
+    }
+    assert_ne!(
+        AddrMangle::decode(&punch_a.socket_addr).port(),
+        AddrMangle::decode(&punch_b.socket_addr).port(),
+        "simultaneous web controllers must not share a rendezvous address"
+    );
+    let session = permit(punch_a, server_key)["id"].clone();
+    drop(web_b);
+
+    // The controlled device answers with its signed relay-link proof; the
+    // reply must reach the matching web controller only.
+    let relay_id = uuid::Uuid::new_v4().to_string();
+    let mut target = secured(server_key, RENDEZVOUS).await?;
+    let mut packet = RendezvousMessage::new();
+    let mut reply = RelayResponse {
+        socket_addr: punch_a.socket_addr.clone(),
+        uuid: relay_id.clone(),
+        relay_server: punch_a.relay_server.clone(),
+        ..Default::default()
+    };
+    reply.mut_unknown_fields().add_length_delimited(
+        FIELD,
+        serde_json::to_vec(&signed(
+            device,
+            "relay-link",
+            json!({"session_id":session,"uuid":relay_id,"relay_host":"hbbr"}),
+        ))?,
+    );
+    packet.set_relay_response(reply);
+    target.send(&packet).await?;
+    let relay_response = ws_read(&mut web_a).await?;
+    assert_eq!(relay_response.relay_response().uuid, relay_id);
+    assert!(matches!(
+        read(&mut target).await?.union,
+        Some(Union::RelayResponse(_))
+    ));
+
+    // Relay pairing: the web leg is admitted by its proxied real IP, the
+    // controlled leg by its registered IP, and data flows both ways.
+    let mut web_relay =
+        ws_connect("ws://hbbr:21119/ws/relay", Some(WS_SECRET), "https", WEB_IP).await?;
+    packet.set_request_relay(RequestRelay {
+        uuid: relay_id.clone(),
+        licence_key: license.to_owned(),
+        ..Default::default()
+    });
+    ws_send(&mut web_relay, &packet).await?;
+    let mut target_relay = connect("hbbr:21117").await?;
+    target_relay.send(&packet).await?;
+    web_relay
+        .send(tungstenite::Message::Binary(
+            b"web controller data".to_vec(),
+        ))
+        .await?;
+    assert_eq!(
+        target_relay.next_timeout(8_000).await.unwrap()?.as_ref(),
+        b"web controller data"
+    );
+    target_relay.send_raw(b"target data".to_vec()).await?;
+    let echoed = tokio::time::timeout(Duration::from_secs(8), web_relay.next())
+        .await?
+        .ok_or_else(|| hbb_common::anyhow::anyhow!("relay websocket closed"))??;
+    assert_eq!(
+        echoed,
+        tungstenite::Message::Binary(b"target data".to_vec())
+    );
+
+    // A relay uuid that was never authorized is refused at hbbr even with
+    // a verified proxy handshake.
+    let mut rogue =
+        ws_connect("ws://hbbr:21119/ws/relay", Some(WS_SECRET), "https", WEB_IP).await?;
+    packet.set_request_relay(RequestRelay {
+        uuid: uuid::Uuid::new_v4().to_string(),
+        licence_key: license.to_owned(),
+        ..Default::default()
+    });
+    ws_send(&mut rogue, &packet).await?;
+    let refused = tokio::time::timeout(Duration::from_secs(8), rogue.next()).await?;
+    assert!(
+        !matches!(refused, Some(Ok(tungstenite::Message::Binary(_)))),
+        "unauthorized relay uuid must not pair"
+    );
+    println!("managed websocket authorization, relay pairing and spoof rejection passed");
+    Ok(())
+}
+
 async fn post(
     http: &reqwest::Client,
     route: &str,
@@ -245,6 +506,25 @@ async fn main() -> ResultType<()> {
         0
     );
     println!("enrollment and signed UDP registration passed");
+    check_websocket(&http, &server_key, &device, &udp, operator, &license).await?;
+    // Refresh the registration window for the native flows below.
+    let mut registration = RegisterPk {
+        id: TARGET.to_owned(),
+        pk: public.0.to_vec().into(),
+        uuid: machine.to_vec().into(),
+        ..Default::default()
+    };
+    registration.mut_unknown_fields().add_length_delimited(
+        FIELD,
+        serde_json::to_vec(&signed(&device, "register", json!({"uuid":uuid})))?,
+    );
+    packet.set_register_pk(registration);
+    udp.send(&packet.write_to_bytes()?).await?;
+    let _ = udp_reply(&udp).await?;
+    assert_eq!(
+        udp_reply(&udp).await?.register_pk_response().result.value(),
+        0
+    );
 
     let mut controller = secured(&server_key, RENDEZVOUS).await?;
     packet.set_punch_hole_request(PunchHoleRequest {

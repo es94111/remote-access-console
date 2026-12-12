@@ -101,7 +101,7 @@ export default function ManagedSessions() {
             </tr></thead>
             <tbody>{items.map((item) => <tr key={item.id}>
               <td>{item.target_name}（{item.target_device}）</td><td>{item.controller_name ?? '訪客'}</td>
-              <td>{item.source_ip}</td><td>{item.transport === 'relay' ? '中繼' : item.transport === 'p2p' ? 'P2P' : '—'}</td>
+              <td>{item.source_ip}</td><td>{item.transport === 'relay' ? '中繼' : item.transport === 'p2p' ? 'P2P' : '—'}{item.controller_via === 'websocket' ? '（Web）' : ''}</td>
               <td>{formatDateTime(item.created_at, timezone)}</td>
               <td><StatusBadge tone={item.state === 'active' ? 'success' : 'neutral'}>{STATES[item.state] ?? item.state}</StatusBadge></td>
               <td>{canDisconnect && ['active', 'offline', 'timeout'].includes(item.state) &&

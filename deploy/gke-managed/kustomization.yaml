@@ -6,6 +6,7 @@ resources:
 patches:
   - path: core.yaml
   - path: api.yaml
+  - path: networking.yaml
   - target:
       kind: Deployment
       name: web

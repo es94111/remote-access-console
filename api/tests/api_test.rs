@@ -4252,6 +4252,69 @@ async fn managed_enrollment_strategy_and_disconnect() {
     );
     let (_, sessions) = get_json(&app, "/api/admin/sessions", Some(&admin)).await;
     assert_eq!(sessions[0]["state"], "disconnected");
+    assert_eq!(sessions[0]["controller_via"], "native");
+
+    // A WebSocket (Web Client) controller goes through the same authorize
+    // path and is recorded as such for audit and disconnect.
+    let (status, web_permit) = post_json(
+        &app,
+        "/api/internal/core/authorize",
+        Some(CORE),
+        json!({"target":id,"token":unauthorized,"source_ip":"198.51.100.23","via_websocket":true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{web_permit}");
+    let web_session = web_permit["session_id"].as_str().unwrap();
+    assert_eq!(
+        post_json(
+            &app,
+            "/api/managed/event",
+            None,
+            managed_envelope(
+                &key,
+                id,
+                "event",
+                json!({"id":web_session,"local_id":11,"state":"authorized","transport":"relay","primary_auth":1}),
+            ),
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    let (_, sessions) = get_json(&app, "/api/admin/sessions", Some(&admin)).await;
+    let web = sessions
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == web_session)
+        .expect("web session listed");
+    assert_eq!(web["controller_via"], "websocket");
+    assert_eq!(web["source_ip"], "198.51.100.23");
+    assert_eq!(web["state"], "active");
+    assert_eq!(
+        post_json(
+            &app,
+            &format!("/api/admin/sessions/{web_session}/disconnect"),
+            Some(&admin),
+            json!({}),
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let (_, heartbeat) = post_json(
+        &app,
+        "/api/managed/heartbeat",
+        None,
+        managed_envelope(
+            &key,
+            id,
+            "heartbeat",
+            json!({"sessions":[{"id":web_session,"local_id":11}]}),
+        ),
+    )
+    .await;
+    assert_eq!(heartbeat["disconnect"], json!([11]));
 }
 
 #[tokio::test]

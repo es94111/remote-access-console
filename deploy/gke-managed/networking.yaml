@@ -1,0 +1,23 @@
+# Managed mode: the plain WebSocket ports must not be reachable from the
+# internet. Web Client traffic enters through the WSS reverse proxy
+# (admin-edge) and reaches hbbs/hbbr via the ClusterIP rustdesk-core-ws
+# service only.
+apiVersion: v1
+kind: Service
+metadata:
+  name: rustdesk-hbbs-tcp
+  namespace: rustdesk
+spec:
+  ports:
+    - port: 21118
+      $patch: delete
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rustdesk-hbbr-tcp
+  namespace: rustdesk
+spec:
+  ports:
+    - port: 21119
+      $patch: delete

@@ -17,7 +17,7 @@
 | 自訂客戶端二進位建置 | 已提供 | 自設工作站可建置及簽署 Windows x64 MSI 與 Apple Silicon DMG，並提供對應原始碼。Mac 最低版本為 27.2。 |
 | Rendezvous 層 ACL、停用設備、查看／中斷活動連線 | 受管模式支援 | 同時使用受管連線核心及已部署的受控端，可在直連或中繼時執行 ACL，並從主控台中斷工作階段。 |
 | API 權杖與 CLI 指派 | 部分提供 | 可設定權限與效期，支援審計查詢、CLI 指派、部署與受管操作。各端點也會檢查建立者目前的權限及設備範圍。 |
-| Web Client 與 WSS 反向代理 | 一般模式可另行配置 | 可自行部署 Web Client。一般模式提供 WebSocket 反代路徑，受管連線使用原生 TCP／UDP。 |
+| Web Client 與 WSS 反向代理 | 受管模式支援 | Web Client 經 WSS 反代（`/ws/id`、`/ws/relay`）連入受管核心，走與原生控制端相同的登入、ACL、停用設備、控制角色與審計；活動連線可查看（標示 Web）並中斷。須設定 `RUSTDESK_MANAGED_WS_SECRET` 並由 TLS 終止反代注入，未設定時受管 WebSocket 保持關閉。Web Client 靜態檔仍需自行建置部署（見 `scripts/fetch-web-client.sh`）。 |
 
 ## 部署時的選擇
 

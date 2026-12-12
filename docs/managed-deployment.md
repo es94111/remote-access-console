@@ -7,7 +7,7 @@
 > 部署時請確認該路徑可被連線使用者存取，不要以防火牆或反向代理封鎖。
 
 
-受控端使用本專案建置的 RustDesk 1.5.5。控制端可沿用官方 RustDesk 1.5.5，設定同一組 ID Server、HTTPS API Server 和 hbbs 公開金鑰後登入。受管模式使用 UDP 向 hbbs 註冊並傳送心跳，遠端連線使用 TCP P2P 或受管 hbbr 的 TCP 中繼。未登入的操作者僅能連到明確勾選訪客存取的設備。
+受控端使用本專案建置的 RustDesk 1.5.5。控制端可沿用官方 RustDesk 1.5.5，設定同一組 ID Server、HTTPS API Server 和 hbbs 公開金鑰後登入。受管模式使用 UDP 向 hbbs 註冊並傳送心跳，遠端連線使用 TCP P2P 或受管 hbbr 的 TCP 中繼。Web Client 則經 WSS 反代連入受管核心並強制走中繼，授權規則與原生控制端相同（見下方「Web Client 與 WSS」）。未登入的操作者僅能連到明確勾選訪客存取的設備。
 
 ## Docker Compose 測試環境
 
@@ -34,11 +34,60 @@
 
 受管模式負責登入、ACL 和工作階段權限。操作者仍須通過受控端原有的連線核准或密碼驗證。設備角色在登入工作階段時確定，套用新角色時重新連線。設備策略會在策略版本變更時同步設定。參考 [RustDesk 存取控制](https://rustdesk.com/docs/en/self-host/rustdesk-server-pro/permissions/) 及 [控制角色](https://rustdesk.com/docs/en/self-host/rustdesk-server-pro/control-role/)。
 
-可用獨立的 Docker 測試重跑部署、P2P 許可驗簽、中繼資料轉送及中斷指令。測試使用兩個內部網路的位址觸發 hbbs 的非區網打洞分支，再於同一測試容器內驗證兩端可用 TCP 雙向傳輸。Windows 和 macOS 桌面端還需執行兩台實機的遠端連線驗收。
+可用獨立的 Docker 測試重跑部署、P2P 許可驗簽、中繼資料轉送、中斷指令，以及 WebSocket 授權／偽造標頭拒絕／停用設備拒絕／中繼配對。測試使用兩個內部網路的位址觸發 hbbs 的非區網打洞分支，再於同一測試容器內驗證兩端可用 TCP 雙向傳輸。Windows 和 macOS 桌面端還需執行兩台實機的遠端連線驗收。
 
 ```sh
 docker compose -p rustdesk-wire-check -f upstream/tests/compose.yaml up --build --exit-code-from wire-check
 ```
+
+## Web Client 與 WSS
+
+Web Client（瀏覽器主控端）可經 WSS 連入受管核心，登入身分、ACL、停用設備、控制角色、活動連線查看／中斷與審計都與原生控制端走同一套授權路徑；工作階段在「活動連線」標示為 Web。瀏覽器無法打洞，Web 連線一律強制經受管 hbbr 中繼，受控端仍須是已部署的受管受控端。
+
+信任模型（重要）：hbbs／hbbr 本身只講明文 WebSocket，TLS 由反向代理終止。受管核心**只接受**經下列驗證的 WebSocket 連線，任一不符即在 handshake 拒絕（403）：
+
+1. 核心環境變數 `RUSTDESK_MANAGED_WS_SECRET` 已設定且至少 32 字元（hbbs 與 hbbr 相同；未設定時受管 WebSocket 完全關閉，原生連線不受影響）。
+2. 反代注入的 `X-Managed-WS-Secret` 標頭與該密鑰相同。反代必須**覆寫**用戶端自帶的同名標頭，不可透傳。
+3. 反代注入 `X-Forwarded-Proto: https`，證明用戶端到反代這段是 TLS。
+4. 反代注入 `X-Real-IP: <瀏覽器真實 IP>`（單一 IP）。核心只在密鑰驗證通過後才信任這個 IP，並用它做 IP 白名單、審計來源與中繼准入比對；偽造標頭直連核心會因缺密鑰被拒。
+5. 可選：設定 `RUSTDESK_MANAGED_WS_ORIGINS`（逗號分隔的完整 Origin，如 `https://desk.example.com`）後，handshake 的 `Origin` 必須完全符合其中一項。
+
+部署要點：
+
+- 不要把明文 21118／21119 發布到網際網路。Compose 受管覆疊已改為只綁 `127.0.0.1`；GKE 受管覆疊已從對外 L4 Service 移除這兩個埠，只保留叢集內 `rustdesk-core-ws`。密鑰驗證是第二道防線，不是公開明文埠的理由。
+- 中繼對外名稱（`RUSTDESK_RELAY_PUBLIC_HOST`／主控台中繼清單）須是 Web Client 能以 `wss://<名稱>/ws/relay` 連到的網域，且該網域的反代同樣注入密鑰標頭。
+- Web Client 靜態檔自行建置後放進 `web/webclient/`（見 `scripts/fetch-web-client.sh`），由後台網域的 `/web/` 提供；建議改以獨立子網域提供 Web Client 並設定 `RUSTDESK_MANAGED_WS_ORIGINS` 為該 origin，避免 Web Client 的 XSS 面觸及管理後台同源儲存的登入權杖。使用官方公開 Web Client 指向本伺服器時，登入權杖會輸入第三方頁面，務必設定 Origin 白名單並評估風險。
+- 密鑰請用密碼學亂數產生（例如 `openssl rand -hex 32`），hbbs、hbbr 與反代共用同一把；輪換時三處同步更新並重啟。核心對授權嘗試有每來源 IP 每分鐘上限（授權 60 次、中繼准入 120 次），大量使用者共用同一 NAT 出口時請留意互相影響。
+- 原生用戶端 `allow-websocket=Y` 直連 21118／21119 在受管模式會被拒（沒有密鑰標頭）；原生控制端請用 TCP，受控端維持 UDP 註冊＋TCP 中繼。
+
+Caddy（主機上終止 TLS、核心埠只綁 loopback 時）範例：
+
+```caddyfile
+desk.example.com {
+    handle_path /ws/id {
+        reverse_proxy 127.0.0.1:21118 {
+            header_up X-Managed-WS-Secret {$RUSTDESK_MANAGED_WS_SECRET}
+            header_up X-Real-IP {remote_host}
+            header_up X-Forwarded-Proto https
+        }
+    }
+    handle_path /ws/relay {
+        reverse_proxy 127.0.0.1:21119 {
+            header_up X-Managed-WS-Secret {$RUSTDESK_MANAGED_WS_SECRET}
+            header_up X-Real-IP {remote_host}
+            header_up X-Forwarded-Proto https
+        }
+    }
+    handle {
+        reverse_proxy 127.0.0.1:8080
+    }
+}
+```
+
+Nginx 終止 TLS 時同理在 `/ws/id`、`/ws/relay` 兩個 location 以 `proxy_set_header` 注入上述三個標頭（密鑰寫入僅 root 可讀的設定片段，不要進版控），並直接連核心的 loopback WS 埠。**不要**經 Compose 內建的 `web` nginx 轉送受管 WebSocket：它會覆寫並清除信任標頭（防用戶端偽造），其 `/ws/*` 路由只供一般模式。受管覆疊同時把 `web` 的 8080 改綁 loopback，後台與 API 只經 TLS 終止層存取。
+
+驗收：以已授權帳號、未授權帳號、未登入訪客各測一次 Web 連線；停用受控設備後 Web 連線須被拒；連線中從「活動連線」中斷並確認審計事件與來源 IP 為瀏覽器真實 IP；直接以 `ws://` 連 21118／21119（無密鑰）須被拒。
+
 
 ## 原生簽署工作站
 

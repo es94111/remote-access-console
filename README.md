@@ -398,7 +398,7 @@ GeoIP 庫由 API 容器啟動時自動下載、每週更新：
 
 ### WebSocket 與 Web 用戶端自架
 
-- **WebSocket 反代**：`web/nginx.conf` 已加入 `/ws/id → hbbs:21118` 與 `/ws/relay → hbbr:21119` 的 WebSocket 反代（含 Upgrade headers），讓 Web 用戶端與自訂用戶端（`allow-websocket=Y`）可經 WSS 連線。GKE 部署由 `admin-edge`（Caddy）直接反代 `/ws/id`、`/ws/relay` 到 `rustdesk-core-ws`。
+- **WebSocket 反代**：`web/nginx.conf` 已加入 `/ws/id → hbbs:21118` 與 `/ws/relay → hbbr:21119` 的 WebSocket 反代（含 Upgrade headers），讓 Web 用戶端與自訂用戶端（`allow-websocket=Y`）可經 WSS 連線。GKE 部署由 `admin-edge`（Caddy）直接反代 `/ws/id`、`/ws/relay` 到 `rustdesk-core-ws`。受管模式下 Web Client 走同一套 ACL／停用／審計／中斷，須由 TLS 終止反代注入 `RUSTDESK_MANAGED_WS_SECRET`，見[受管模式部署指南](docs/managed-deployment.md)。
 - **Web 用戶端自架（/web）**：`web/nginx.conf` 已加入 `/web/` 路由。執行 `scripts/fetch-web-client.sh` 從 rustdesk 原始碼建置 Web 用戶端並放到 `web/webclient/`，重新建置 web 映像後，瀏覽器可經 `https://<domain>/web` 使用瀏覽器版 RustDesk。
 
 ### 設定備份 / 還原

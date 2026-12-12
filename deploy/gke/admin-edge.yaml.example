@@ -24,11 +24,22 @@ data:
         encode zstd gzip
 
         # WebSocket：ID 伺服器與中繼（Web 用戶端 / allow-websocket=Y）
+        # 受管模式：Caddy 終止 TLS 後注入共享密鑰與真實 client IP，核心驗證
+        # 密鑰後才信任 X-Real-IP。RUSTDESK_MANAGED_WS_SECRET 須與核心相同
+        # （至少 32 字元）；未設定時受管 WebSocket 保持關閉。
         handle_path /ws/id {
-            reverse_proxy rustdesk-core-ws:21118
+            reverse_proxy rustdesk-core-ws:21118 {
+                header_up X-Managed-WS-Secret {$RUSTDESK_MANAGED_WS_SECRET}
+                header_up X-Real-IP {remote_host}
+                header_up X-Forwarded-Proto https
+            }
         }
         handle_path /ws/relay {
-            reverse_proxy rustdesk-core-ws:21119
+            reverse_proxy rustdesk-core-ws:21119 {
+                header_up X-Managed-WS-Secret {$RUSTDESK_MANAGED_WS_SECRET}
+                header_up X-Real-IP {remote_host}
+                header_up X-Forwarded-Proto https
+            }
         }
 
         handle {
@@ -65,6 +76,15 @@ spec:
         - name: caddy
           image: caddy:2.11.9-alpine
           imagePullPolicy: IfNotPresent
+          env:
+            # Managed mode: same secret as the core; optional so general
+            # mode deployments without the secret still start.
+            - name: RUSTDESK_MANAGED_WS_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: rustdesk-managed-secrets
+                  key: RUSTDESK_MANAGED_WS_SECRET
+                  optional: true
           args:
             - caddy
             - run
