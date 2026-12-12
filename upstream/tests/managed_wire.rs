@@ -102,7 +102,7 @@ async fn check_direct_tcp(
         nat_type: NatType::ASYMMETRIC.into(),
         ..Default::default()
     };
-    // The official 1.5.3 controller advertises UDP via field 7.
+    // The official 1.5.5 controller advertises UDP via field 7.
     request
         .mut_unknown_fields()
         .add_varint(7, registered.local_addr()?.port().into());

@@ -166,7 +166,7 @@ cargo run
 # 起測試 MySQL
 docker run -d --name rustdesk-test-mysql -e MYSQL_ROOT_PASSWORD=testroot \
   -e MYSQL_DATABASE=rustdesk_test -e MYSQL_USER=test -e MYSQL_PASSWORD=testpass \
-  -p 127.0.0.1:3307:3306 mysql:8.4.13
+  -p 127.0.0.1:3307:3306 mysql:8.4.13.1
 
 # 跑測試（會自動建表、清空、重種管理員）
 cd api
