@@ -1,0 +1,467 @@
+{
+  "description": "用戶端相容 API 契約清單。upstream 欄位為鎖定版上游用戶端呼叫點；status=verified 表示契約測試鎖住，partial 表示已實作但有已知差異（見 notes），deviation 表示刻意偏離（見 notes），extension 表示上游用戶端不呼叫的本專案延伸端點。更新流程見 docs/API_COMPATIBILITY.md。",
+  "endpoints": [
+    {
+      "auth": "none",
+      "method": "GET",
+      "notes": "回 JSON 字串陣列，元素 oidc/<name>；HEAD 由 GET 路由自動處理。",
+      "path": "/api/login-options",
+      "status": "verified",
+      "upstream": [
+        "flutter/lib/models/user_model.dart:243",
+        "src/hbbs_http/account.rs:155 (HEAD TLS 探測)"
+      ]
+    },
+    {
+      "auth": "none",
+      "method": "POST",
+      "notes": "type 分支僅 access_token / email_check（tfa_check 只在 tfa_type）；user 含 info 物件（Rust AuthBody 必填）。",
+      "path": "/api/login",
+      "status": "verified",
+      "upstream": [
+        "flutter/lib/models/user_model.dart:195",
+        "src/ui/index.tis:1548"
+      ]
+    },
+    {
+      "auth": "bearer",
+      "method": "POST",
+      "notes": "回應被用戶端忽略；無狀態 JWT 不撤銷。",
+      "path": "/api/logout",
+      "status": "verified",
+      "upstream": [
+        "flutter/lib/models/user_model.dart:177"
+      ]
+    },
+    {
+      "auth": "bearer",
+      "method": "POST",
+      "notes": "頂層即 user 物件（另附巢狀 user 相容舊呼叫端）；401/400 用戶端清 token。",
+      "path": "/api/currentUser",
+      "status": "verified",
+      "upstream": [
+        "flutter/lib/models/user_model.dart:73"
+      ]
+    },
+    {
+      "auth": "none",
+      "method": "POST",
+      "notes": "回 {code,url} 或 {error}；用戶端不看狀態碼。",
+      "path": "/api/oidc/auth",
+      "status": "verified",
+      "upstream": [
+        "src/hbbs_http/account.rs:175"
+      ]
+    },
+    {
+      "auth": "none",
+      "method": "GET",
+      "notes": "未完成回 200 {error:\"No authed oidc is found\"} 供輪詢；成功 user 含 info。",
+      "path": "/api/oidc/auth-query",
+      "status": "verified",
+      "upstream": [
+        "src/hbbs_http/account.rs:186"
+      ]
+    },
+    {
+      "auth": "bearer",
+      "method": "GET",
+      "notes": "legacy fallback；data 雙重編碼，內層 tag_colors 再字串化。",
+      "path": "/api/ab",
+      "status": "verified",
+      "upstream": [
+        "flutter/lib/models/ab_model.dart:1016"
+      ]
+    },
+    {
+      "auth": "bearer",
+      "method": "POST",
+      "notes": "body {data: 字串化 JSON}；成功回 200 無 error。",
+      "path": "/api/ab",
+      "status": "verified",
+      "upstream": [
+        "flutter/lib/models/ab_model.dart:1069",
+        "src/ui/ab.tis:669"
+      ]
+    },
+    {
+      "auth": "bearer",
+      "method": "POST",
+      "notes": "回 {data: 雙重編碼, updated_at}。",
+      "path": "/api/ab/get",
+      "status": "verified",
+      "upstream": [
+        "src/ui/ab.tis:650 (Sciter only)"
+      ]
+    },
+    {
+      "auth": "bearer",
+      "method": "POST",
+      "notes": "空 body；回 {max_peer_one_ab: 0}（不限）。",
+      "path": "/api/ab/settings",
+      "status": "verified",
+      "upstream": [
+        "flutter/lib/models/ab_model.dart:237"
+      ]
+    },
+    {
+      "auth": "bearer",
+      "method": "POST",
+      "notes": "空 body；回 {guid}。404 會觸發用戶端 legacy 模式，故不可回 404。",
+      "path": "/api/ab/personal",
+      "status": "verified",
+      "upstream": [
+        "flutter/lib/models/ab_model.dart:269"
+      ]
+    },
+    {
+      "auth": "bearer",
+      "method": "POST",
+      "notes": "分頁 {total,data}；rule 為權限等級 1/2/3；共享密碼在 info.password。",
+      "path": "/api/ab/shared/profiles",
+      "status": "verified",
+      "upstream": [
+        "flutter/lib/models/ab_model.dart:318"
+      ]
+    },
+    {
+      "auth": "bearer",
+      "method": "POST",
+      "notes": "query ab={guid} 分頁；data 為 peer 物件陣列，無雙重編碼。",
+      "path": "/api/ab/peers",
+      "status": "verified",
+      "upstream": [
+        "flutter/lib/models/ab_model.dart:1455"
+      ]
+    },
+    {
+      "auth": "bearer",
+      "method": "POST",
+      "notes": "回裸陣列 [{name,color:int}]，無包裝。",
+      "path": "/api/ab/tags/{guid}",
+      "status": "verified",
+      "upstream": [
+        "flutter/lib/models/ab_model.dart:1513"
+      ]
+    },
+    {
+      "auth": "bearer",
+      "method": "POST",
+      "notes": "寫入成功必須 200 空 body。",
+      "path": "/api/ab/peer/add/{guid}",
+      "status": "verified",
+      "upstream": [
+        "flutter/lib/models/ab_model.dart:1568"
+      ]
+    },
+    {
+      "auth": "bearer",
+      "method": "PUT",
+      "notes": "部分更新，body 恆含 id；成功 200 空 body。POST 同 handler 為延伸。",
+      "path": "/api/ab/peer/update/{guid}",
+      "status": "verified",
+      "upstream": [
+        "flutter/lib/models/ab_model.dart:1591"
+      ]
+    },
+    {
+      "auth": "bearer",
+      "method": "DELETE",
+      "notes": "body 為 id 字串陣列；成功 200 空 body。",
+      "path": "/api/ab/peer/{guid}",
+      "status": "verified",
+      "upstream": [
+        "flutter/lib/models/ab_model.dart:1760"
+      ]
+    },
+    {
+      "auth": "bearer",
+      "method": "POST",
+      "notes": "body {name,color}；成功 200 空 body。",
+      "path": "/api/ab/tag/add/{guid}",
+      "status": "verified",
+      "upstream": [
+        "flutter/lib/models/ab_model.dart:1790"
+      ]
+    },
+    {
+      "auth": "bearer",
+      "method": "PUT",
+      "notes": "body {old,new}；成功 200 空 body。",
+      "path": "/api/ab/tag/rename/{guid}",
+      "status": "verified",
+      "upstream": [
+        "flutter/lib/models/ab_model.dart:1820"
+      ]
+    },
+    {
+      "auth": "bearer",
+      "method": "PUT",
+      "notes": "body {name,color}；成功 200 空 body。POST 同 handler 為延伸。",
+      "path": "/api/ab/tag/update/{guid}",
+      "status": "verified",
+      "upstream": [
+        "flutter/lib/models/ab_model.dart:1844"
+      ]
+    },
+    {
+      "auth": "bearer",
+      "method": "DELETE",
+      "notes": "body 為標籤名陣列；成功 200 空 body。",
+      "path": "/api/ab/tag/{guid}",
+      "status": "verified",
+      "upstream": [
+        "flutter/lib/models/ab_model.dart:1865"
+      ]
+    },
+    {
+      "auth": "bearer",
+      "method": "GET",
+      "notes": "分頁 {total,data:[{name}]}。",
+      "path": "/api/device-group/accessible",
+      "status": "verified",
+      "upstream": [
+        "flutter/lib/models/group_model.dart:122"
+      ]
+    },
+    {
+      "auth": "bearer-or-api-token",
+      "method": "GET",
+      "notes": "accessible 參數為用戶端模式（分頁 UserPayload）；API token 須明示 users:list。",
+      "path": "/api/users",
+      "status": "verified",
+      "upstream": [
+        "flutter/lib/models/group_model.dart:180"
+      ]
+    },
+    {
+      "auth": "bearer",
+      "method": "GET",
+      "notes": "accessible 分頁；data[] 含 info{username,os,device_name}。",
+      "path": "/api/peers",
+      "status": "verified",
+      "upstream": [
+        "flutter/lib/models/group_model.dart:245"
+      ]
+    },
+    {
+      "auth": "none",
+      "method": "POST",
+      "notes": "回 {}；一般模式不下發 strategy/disconnect（受管模式走 /api/managed/heartbeat）。",
+      "path": "/api/heartbeat",
+      "status": "partial",
+      "upstream": [
+        "src/hbbs_http/sync.rs:256"
+      ]
+    },
+    {
+      "auth": "none",
+      "method": "POST",
+      "notes": "成功回純文字 SYSINFO_UPDATED；preset-* 欄位目前忽略（指派請用 --assign/部署預設）。",
+      "path": "/api/sysinfo",
+      "status": "partial",
+      "upstream": [
+        "src/hbbs_http/sync.rs:222"
+      ]
+    },
+    {
+      "auth": "none",
+      "method": "POST",
+      "notes": "回純文字版本字串；上游目前分支疑似不可達，仍保留相容。",
+      "path": "/api/sysinfo_ver",
+      "status": "verified",
+      "upstream": [
+        "src/hbbs_http/sync.rs:204"
+      ]
+    },
+    {
+      "auth": "device-signature",
+      "method": "POST",
+      "notes": "Ed25519 簽章驗證，回 {accepted,server_time}；僅受管設備（有登記公鑰）可通過，一般模式設備回 accepted=false。",
+      "path": "/api/switch-grant",
+      "status": "partial",
+      "upstream": [
+        "src/hbbs_http/sync.rs:445"
+      ]
+    },
+    {
+      "auth": "bearer-or-api-token",
+      "method": "POST",
+      "notes": "--assign；需 devices:update_group 與設備 scope。",
+      "path": "/api/devices/cli",
+      "status": "verified",
+      "upstream": [
+        "src/core_main.rs:631"
+      ]
+    },
+    {
+      "auth": "bearer-or-api-token",
+      "method": "POST",
+      "notes": "--deploy；回 {result: OK/NOT_ENABLED/INVALID_INPUT/ID_TAKEN}。",
+      "path": "/api/devices/deploy",
+      "status": "verified",
+      "upstream": [
+        "src/ui_interface.rs:1160"
+      ]
+    },
+    {
+      "auth": "none",
+      "method": "POST",
+      "notes": "成功 200 空 body；nonce 去重；主控端 {id,session_id,note} 形狀更新既有列備註。",
+      "path": "/api/audit/conn",
+      "status": "verified",
+      "upstream": [
+        "src/server/connection.rs:1654",
+        "src/ui_session_interface.rs:2114 (主控端備註形狀)"
+      ]
+    },
+    {
+      "auth": "none",
+      "method": "POST",
+      "notes": "info 為字串化 JSON；成功 200 空 body。",
+      "path": "/api/audit/file",
+      "status": "verified",
+      "upstream": [
+        "src/server/connection.rs:1685"
+      ]
+    },
+    {
+      "auth": "none",
+      "method": "POST",
+      "notes": "info 為字串化 JSON；成功 200 空 body。",
+      "path": "/api/audit/alarm",
+      "status": "verified",
+      "upstream": [
+        "src/server/connection.rs:1722"
+      ]
+    },
+    {
+      "auth": "bearer",
+      "method": "GET",
+      "notes": "query id/session_id/conn_type；回 JSON 字串字面值 guid，查無 404。 session_id 為 u64 隨機值，視同能力憑證；僅查 7 天內列。",
+      "path": "/api/audit/conn/active",
+      "status": "verified",
+      "upstream": [
+        "flutter/lib/models/model.dart:1303"
+      ]
+    },
+    {
+      "auth": "bearer",
+      "method": "PUT",
+      "notes": "body {guid,note}；成功判斷僅看 200。 僅更新 7 天內列，變更寫入主控台稽核。",
+      "path": "/api/audit",
+      "status": "verified",
+      "upstream": [
+        "flutter/lib/common/widgets/dialog.dart:1670"
+      ]
+    },
+    {
+      "auth": "bearer",
+      "method": "POST",
+      "notes": "刻意偏離：上游為無認證 chunk 上傳（type/file/offset/length query），且原廠 build 的 ENABLE 旗標無 setter、疑似不可達。本專案要求使用者 JWT + 標頭契約（見 docs/RECORDINGS.md），避免未認證大檔寫入；預設關閉。",
+      "path": "/api/record",
+      "status": "deviation",
+      "upstream": [
+        "src/hbbs_http/record_upload.rs:100"
+      ]
+    },
+    {
+      "auth": "none",
+      "method": "POST",
+      "notes": "Web 主控台 Email 驗證碼寄送；上游用戶端不呼叫。",
+      "path": "/api/login/email-code",
+      "status": "extension",
+      "upstream": []
+    },
+    {
+      "auth": "none",
+      "method": "GET",
+      "notes": "Web 主控台登入能力探測；上游用戶端用 /api/login-options。",
+      "path": "/api/admin/login-options",
+      "status": "extension",
+      "upstream": []
+    },
+    {
+      "auth": "bearer",
+      "method": "POST",
+      "notes": "上游 1.5.5 無呼叫點；保留 stub 回 {}。",
+      "path": "/api/plugin-sign",
+      "status": "extension",
+      "upstream": []
+    },
+    {
+      "auth": "bearer",
+      "method": "GET",
+      "notes": "管理後台下載 config.json；上游用戶端不呼叫。",
+      "path": "/api/client-config",
+      "status": "extension",
+      "upstream": []
+    },
+    {
+      "auth": "none",
+      "method": "GET",
+      "notes": "Web 主控台 SAML SSO；上游用戶端不呼叫。",
+      "path": "/api/saml/redirect",
+      "status": "extension",
+      "upstream": []
+    },
+    {
+      "auth": "none",
+      "method": "POST",
+      "notes": "IdP 以 SAMLResponse/RelayState POST 回呼；驗簽後才登入。",
+      "path": "/api/saml/acs",
+      "status": "extension",
+      "upstream": []
+    },
+    {
+      "auth": "none",
+      "method": "GET",
+      "notes": "Web 主控台 OIDC 瀏覽器流程。",
+      "path": "/api/oauth/redirect",
+      "status": "extension",
+      "upstream": []
+    },
+    {
+      "auth": "none",
+      "method": "GET",
+      "notes": "OIDC 回呼（瀏覽器與 native 共用）。",
+      "path": "/api/oauth/callback",
+      "status": "extension",
+      "upstream": []
+    },
+    {
+      "auth": "cookie",
+      "method": "POST",
+      "notes": "OIDC 二階段驗證表單。",
+      "path": "/api/oauth/mfa",
+      "status": "extension",
+      "upstream": []
+    },
+    {
+      "auth": "device-signature",
+      "method": "POST",
+      "notes": "受管模式自訂協定（patch 用戶端），非上游原廠協定。",
+      "path": "/api/managed/heartbeat",
+      "status": "extension",
+      "upstream": []
+    },
+    {
+      "auth": "device-signature",
+      "method": "POST",
+      "notes": "受管模式自訂協定（patch 用戶端），非上游原廠協定。",
+      "path": "/api/managed/event",
+      "status": "extension",
+      "upstream": []
+    }
+  ],
+  "pinned": {
+    "client": {
+      "revision": "c8fcee54fa301850cbe22190e0c2dc38ba4f67bf",
+      "version": "1.5.5"
+    },
+    "server": {
+      "revision": "73523b31cfd25d77dee862e6fc9f5e1fb5e485ef",
+      "version": "1.1.16"
+    }
+  }
+}

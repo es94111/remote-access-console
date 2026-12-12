@@ -412,6 +412,7 @@ async fn accessible_shared_profiles(
                 .bind(&guid)
                 .fetch_optional(&state.pool)
                 .await?;
+        let password = password.map(|(p,)| p).unwrap_or_default();
         out.push(json!({
             "guid": guid,
             "name": name,
@@ -419,8 +420,12 @@ async fn accessible_shared_profiles(
             "owner_user_id": owner_user_id,
             "is_named_shared": named,
             "note": note,
-            "rule": rule / 10,
-            "password": password.map(|(p,)| p).unwrap_or_default(),
+            // 上游 AbProfile.rule 為權限等級：1=read、2=readWrite、3=fullControl
+            // （hbbs.dart）。舊版誤回分享來源排名（everyone/group/user），
+            // 會讓用戶端誤判可寫權限。
+            "rule": rule % 10,
+            "password": password,
+            "info": { "password": password },
         }));
     }
     Ok(out)
@@ -714,13 +719,14 @@ fn parse_ab_data(data: &str) -> Value {
     };
     let raw_tags = blob["tags"].as_array().cloned().unwrap_or_default();
     let mut tags = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for tag in raw_tags {
         if let Some(name) = tag.as_str() {
-            if !tags.iter().any(|v| v == name) {
+            if seen.insert(name.to_owned()) {
                 tags.push(name.to_owned());
             }
         } else if let Some(name) = tag.get("name").and_then(Value::as_str) {
-            if !tags.iter().any(|v| v == name) {
+            if seen.insert(name.to_owned()) {
                 tags.push(name.to_owned());
             }
             if let Some(color) = tag.get("color") {

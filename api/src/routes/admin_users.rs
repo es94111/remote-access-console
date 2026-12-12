@@ -49,6 +49,13 @@ pub async fn list_users(
     Query(query): Query<UserListQuery>,
 ) -> Result<Json<Value>, ApiError> {
     if query.accessible.is_some() {
+        // 用戶端群組面板以使用者 JWT 呼叫，不查角色權限鍵；
+        // 但 API token 不得藉此繞過 scope，必須明示 users:list。
+        if session.token_perms.is_some() {
+            session
+                .require_explicit_perm(&state.pool, "users:list")
+                .await?;
+        }
         let status = query.status.unwrap_or(1);
         let rows: Vec<AccessibleUserRow> = if session.is_admin {
             sqlx::query_as(

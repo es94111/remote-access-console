@@ -682,7 +682,10 @@ async fn login_payload(
         "type": "access_token", "access_token": token,
         "user": {
             "name": user.name, "display_name": user.display_name, "avatar": user.avatar, "status": user.status,
-            "is_admin": user.is_admin, "permissions": permissions, "timezone": user.timezone
+            "email": user.email, "note": user.note.clone().unwrap_or_default(),
+            "is_admin": user.is_admin, "permissions": permissions, "timezone": user.timezone,
+            // 上游 Rust AuthBody 要求 user.info 必填（hbbs_http/account.rs）
+            "info": client::user_info()
         }
     }))
 }

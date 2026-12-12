@@ -34,18 +34,28 @@
 
 用戶端在「網路」設定中填入 ID 伺服器與 Key。若未明確填 API 伺服器，用戶端會自動從 rendezvous 埠推導（`21116 - 2 = 21114`）。
 
-自製 API 實作的精確端點（規格來源：rustdesk 用戶端原始碼）：
+自製 API 實作的用戶端相容端點（規格來源：鎖定版 rustdesk 用戶端原始碼；
+完整清單、上游呼叫點與已知差異見 [docs/API_COMPATIBILITY.md](docs/API_COMPATIBILITY.md)
+與 `upstream/api-contract.json`，契約由 CI 測試鎖住）：
 
 | 方法 | 路徑 | 功能 |
 |---|---|---|
-| POST | `/api/login` | 用戶登入，回 `access_token` + `user` |
+| GET | `/api/login-options` | OIDC 登入選項（字串陣列；HEAD 為 TLS 探測） |
+| POST | `/api/login` | 用戶登入，回 `access_token` + `user`（含 `user.info`） |
+| POST | `/api/oidc/auth`、GET `/api/oidc/auth-query` | OIDC native 登入與輪詢 |
 | POST | `/api/logout` | 登出 |
-| POST | `/api/currentUser` | 目前使用者資訊 |
-| POST | `/api/ab/get` | 取得通訊錄（雙重編碼 JSON） |
-| POST | `/api/ab` | 儲存通訊錄 |
-| POST | `/api/heartbeat` | 設備心跳 |
-| POST | `/api/sysinfo` | 設備系統資訊 |
-| POST | `/api/audit/conn` `/file` `/alarm` `/console` | 審計上傳 |
+| POST | `/api/currentUser` | 目前使用者資訊（頂層即 user 物件） |
+| GET/POST | `/api/ab` | legacy 通訊錄（雙重編碼 JSON） |
+| POST | `/api/ab/get` | Sciter 版取得通訊錄（雙重編碼 JSON） |
+| POST | `/api/ab/settings`、`/api/ab/personal`、`/api/ab/shared/profiles`、`/api/ab/peers`、`/api/ab/tags/{guid}` | 新版通訊錄讀取 |
+| POST/PUT/DELETE | `/api/ab/peer/add|update/{guid}`、`/api/ab/peer/{guid}`、`/api/ab/tag/add|rename|update/{guid}`、`/api/ab/tag/{guid}` | 通訊錄聯絡人／標籤寫入（成功回空 body） |
+| GET | `/api/peers`、`/api/users?accessible=`、`/api/device-group/accessible` | 群組面板可存取清單 |
+| POST | `/api/heartbeat`、`/api/sysinfo`、`/api/sysinfo_ver` | 設備心跳與系統資訊 |
+| POST | `/api/switch-grant` | 切換控制方向授權（裝置簽章） |
+| POST | `/api/devices/cli`、`/api/devices/deploy` | `--assign`／`--deploy` 裝置指派與部署 |
+| POST | `/api/audit/conn` `/file` `/alarm` | 審計上傳（無認證、nonce 去重） |
+| GET | `/api/audit/conn/active`、PUT `/api/audit` | 連線審計 guid 查詢與備註更新 |
+| POST | `/api/record` | 錄影上傳（本專案自訂認證協定，見 docs/RECORDINGS.md） |
 
 ## 快速開始（Docker）
 
@@ -217,8 +227,9 @@ npm run build # 產出 dist/
 
 ## 測試
 
-- **單元測試**：Rust 密碼 hash、JWT 簽發/驗證（`cargo test --lib`）。
-- **整合測試**：登入、通訊錄往返、管理 CRUD、錯誤信封、禁用阻擋登入（`cargo test --test api_test`）。
+- **單元／契約測試**：密碼 hash、JWT、SAML 驗簽、錄影格式，以及 API 相容契約（manifest 端點路由、授權邊界、錯誤信封；`cargo test --lib`）。
+- **整合測試**：登入、通訊錄往返、管理 CRUD、錯誤信封、禁用阻擋登入、用戶端相容端點形狀（`cargo test --test api_test`）。
+- **上游變化偵測**：`python3 scripts/check-upstream-api.py <upstream-checkout>` 比對新上游呼叫點與契約清單（CI 跑其 `--self-test`）。
 - GitHub Actions 在隔離 MySQL 執行整合測試，並執行 Rust 格式檢查、Clippy、Web 型別檢查、建置及 `cargo audit`、`npm audit`。每支 PR 也會建置 API 與 Web 映像，並在隔離 Compose 環境驗證受管核心連線。Trivy 掃描三個實際建置的映像，檢查有修補版的高風險與重大漏洞。
 - Dependabot 每日提出依賴更新 PR，minor 與 patch 更新符合合併條件後會自動合併。
 

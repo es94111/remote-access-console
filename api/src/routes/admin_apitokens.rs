@@ -90,8 +90,19 @@ pub async fn create_token(
         .into_iter()
         .flat_map(|g| g.perms.into_iter().map(|p| p.key.to_string()))
         .collect::<Vec<String>>();
+    // 禁止新建空 scope token：空 scope 沿用建立者全部權限（legacy 行為），
+    // 既有 token 不受影響，但新 token 必須明示權限範圍。
     let perms = match &body.permissions {
-        None => String::new(),
+        None => {
+            return Err(ApiError::bad_request(
+                "必須至少指定一個權限範圍（permissions）",
+            ))
+        }
+        Some(list) if list.is_empty() => {
+            return Err(ApiError::bad_request(
+                "必須至少指定一個權限範圍（permissions）",
+            ))
+        }
         Some(list) => {
             for p in list {
                 if !allowed.contains(p) {
