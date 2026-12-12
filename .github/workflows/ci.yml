@@ -60,6 +60,10 @@ jobs:
         shell: bash
         run: cd api && cargo fmt --check
 
+      - name: Upstream API contract detector self-test
+        shell: bash
+        run: python3 scripts/check-upstream-api.py --self-test
+
       - name: Unit tests
         shell: bash
         run: cd api && cargo test --locked --lib

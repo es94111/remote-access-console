@@ -1743,7 +1743,7 @@ async fn audit_csv_and_api_token_query() {
         &app,
         "/api/admin/api-tokens",
         Some(&admin),
-        json!({"name":"integration"}),
+        json!({"name":"integration","permissions":["logs:view"]}),
     )
     .await;
     assert_eq!(s2, StatusCode::OK, "{created}");
@@ -1894,7 +1894,7 @@ async fn devices_cli_assign_with_api_token() {
         &app,
         "/api/admin/api-tokens",
         Some(&admin),
-        json!({"name":"cli"}),
+        json!({"name":"cli","permissions":["devices:update_group"]}),
     )
     .await;
     assert_eq!(s0, StatusCode::OK, "{created}");
@@ -3413,7 +3413,7 @@ async fn api_token_query_cannot_expand_creator_audit_scope() {
         &app,
         "/api/admin/api-tokens",
         Some(delegated),
-        json!({"name":"scoped-token"}),
+        json!({"name":"scoped-token","permissions":["logs:view"]}),
     )
     .await;
     assert_eq!(s_token, StatusCode::OK, "{token_json}");
@@ -3589,7 +3589,7 @@ async fn tfa_continuation_requires_recent_password_challenge() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
 }
 
-/// API Token 資源範圍：指定 permissions 的 token 只能存取所授權資源；空權限 token 沿用建立者權限。
+/// API Token 資源範圍：指定 permissions 的 token 只能存取所授權資源；空權限 token 禁止新建。
 #[tokio::test]
 async fn api_token_resource_scopes() {
     let app = test_app().await;
@@ -3625,7 +3625,8 @@ async fn api_token_resource_scopes() {
     let resp = app.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
-    // 空權限 token（向後相容）：沿用建立者（管理員）權限
+    // 空權限 token 禁止新建（空 scope 沿用建立者全部權限，屬 legacy 行為；
+    // 既有 token 不受影響，新 token 必須明示範圍）
     let (s3, legacy) = post_json(
         &app,
         "/api/admin/api-tokens",
@@ -3633,10 +3634,15 @@ async fn api_token_resource_scopes() {
         json!({"name":"legacy"}),
     )
     .await;
-    assert_eq!(s3, StatusCode::OK, "{legacy}");
-    let legacy_token = legacy["token"].as_str().unwrap().to_string();
-    let (s4, _) = get_json(&app, "/api/devices", Some(&legacy_token)).await;
-    assert_eq!(s4, StatusCode::OK);
+    assert_eq!(s3, StatusCode::BAD_REQUEST, "{legacy}");
+    let (s4, legacy) = post_json(
+        &app,
+        "/api/admin/api-tokens",
+        Some(&admin),
+        json!({"name":"legacy-empty","permissions":[]}),
+    )
+    .await;
+    assert_eq!(s4, StatusCode::BAD_REQUEST, "{legacy}");
 }
 
 /// API Token 過期（expires_at）後失效：Session 端點與 /api/audits/query 都拒絕。
@@ -3654,7 +3660,7 @@ async fn api_token_expiry_enforced() {
         &app,
         "/api/admin/api-tokens",
         Some(&admin),
-        json!({"name":"expired","expires_at":format!("{}", now - 3600)}),
+        json!({"name":"expired","permissions":["users:list"],"expires_at":format!("{}", now - 3600)}),
     )
     .await;
     assert_eq!(s0, StatusCode::OK, "{created}");
@@ -5359,4 +5365,362 @@ async fn recording_upload_playback_and_access_control() {
             "missing {expected}: {actions:?}"
         );
     }
+}
+
+/// API 相容契約（差異第 7 項）：鎖住上游用戶端 1.5.5 的端點形狀與
+/// 授權邊界。清單權威來源為 upstream/api-contract.json。
+#[tokio::test]
+async fn client_api_contract_endpoints() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+    create_user(&app, &admin, "contract-user", "password123").await;
+    let (_, login) = post_json(
+        &app,
+        "/api/login",
+        None,
+        json!({"username":"contract-user","password":"password123","id":"contract-device","uuid":"u","type":"account",
+               "deviceInfo":{"os":"Windows","type":"client","name":"PC"}}),
+    )
+    .await;
+    assert_eq!(login["type"], "access_token", "{login}");
+    // 上游 Rust AuthBody 要求 user.info 必填
+    assert!(login["user"]["info"].is_object(), "{login}");
+    assert!(login["user"]["info"]["login_device_whitelist"].is_array());
+    let token = login["access_token"].as_str().unwrap().to_string();
+    let token = token.as_str();
+
+    // login-options：JSON 字串陣列（未設定 OIDC 時為空）
+    let (s, opts) = get_json(&app, "/api/login-options", None).await;
+    assert_eq!(s, StatusCode::OK, "{opts}");
+    assert!(opts.is_array(), "{opts}");
+
+    // currentUser：頂層即 user 物件
+    let (s, me) = post_json(
+        &app,
+        "/api/currentUser",
+        Some(token),
+        json!({"id":"contract-device","uuid":"u"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{me}");
+    assert_eq!(me["name"], "contract-user", "{me}");
+    assert!(me["info"].is_object(), "{me}");
+    assert!(me["verifier"].is_string(), "{me}");
+
+    // ab/settings、personal、shared/profiles、peers（GET 舊版）
+    let (s, settings) = post_json(&app, "/api/ab/settings", Some(token), json!({})).await;
+    assert_eq!(s, StatusCode::OK, "{settings}");
+    assert_eq!(settings["max_peer_one_ab"], 0);
+    let (_, personal) = post_json(&app, "/api/ab/personal", Some(token), json!({})).await;
+    let guid = personal["guid"].as_str().unwrap().to_string();
+    let guid = guid.as_str();
+    let (s, shared) = post_json(
+        &app,
+        "/api/ab/shared/profiles?current=1&pageSize=100",
+        Some(token),
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{shared}");
+    assert!(
+        shared["total"].is_number() && shared["data"].is_array(),
+        "{shared}"
+    );
+    let (s, all_peers) = get_json(&app, "/api/ab/peers", Some(token)).await;
+    assert_eq!(s, StatusCode::OK, "{all_peers}");
+    assert!(all_peers["profiles"].is_array(), "{all_peers}");
+
+    // tag add/update/rename/delete 全形狀（成功 200 空 body）
+    let (s, v) = post_json(
+        &app,
+        &format!("/api/ab/tag/add/{guid}"),
+        Some(token),
+        json!({"name":"work","color":4280391411_u64}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(v.is_null());
+    let (s, v) = put_json(
+        &app,
+        &format!("/api/ab/tag/update/{guid}"),
+        Some(token),
+        json!({"name":"work","color":123}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(v.is_null());
+    let (s, v) = put_json(
+        &app,
+        &format!("/api/ab/tag/rename/{guid}"),
+        Some(token),
+        json!({"old":"work","new":"office"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, tags) = post_json(
+        &app,
+        &format!("/api/ab/tags/{guid}"),
+        Some(token),
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{tags}");
+    assert_eq!(tags[0]["name"], "office");
+    assert_eq!(tags[0]["color"], 123);
+    let (s, v) = delete_json_body(
+        &app,
+        &format!("/api/ab/tag/{guid}"),
+        Some(token),
+        json!(["office"]),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(v.is_null());
+
+    // legacy GET /api/ab 雙重編碼
+    let (s, legacy) = get_json(&app, "/api/ab", Some(token)).await;
+    assert_eq!(s, StatusCode::OK, "{legacy}");
+    assert!(legacy["licensed_devices"].is_number(), "{legacy}");
+    let inner: Value =
+        serde_json::from_str(legacy["data"].as_str().expect("data 必須是字串")).unwrap();
+    assert!(
+        inner["peers"].is_array() && inner["tags"].is_array(),
+        "{inner}"
+    );
+    assert!(
+        inner["tag_colors"].is_string(),
+        "tag_colors 必須再字串化：{inner}"
+    );
+
+    // sysinfo / sysinfo_ver 純文字契約
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/sysinfo")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({"id":"contract-device","uuid":"u","os":"Windows","hostname":"PC","version":"1.5.5"})
+                .to_string(),
+        ))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(String::from_utf8_lossy(&bytes), "SYSINFO_UPDATED");
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/sysinfo_ver")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(!bytes.is_empty());
+
+    // device-group/accessible 分頁形狀
+    let (s, groups) = get_json(
+        &app,
+        "/api/device-group/accessible?current=1&pageSize=100",
+        Some(token),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{groups}");
+    assert!(
+        groups["total"].is_number() && groups["data"].is_array(),
+        "{groups}"
+    );
+
+    // switch-grant：無簽章/未知設備回 accepted=false + server_time（非 401）
+    let (s, grant) = post_json(
+        &app,
+        "/api/switch-grant",
+        None,
+        json!({"id":"contract-device","switch_code_verifier":"x","timestamp":"1700000000","signature":"AAAA"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{grant}");
+    assert_eq!(grant["accepted"], false, "{grant}");
+    assert!(grant["server_time"].is_number(), "{grant}");
+
+    // plugin-sign stub 與 logout
+    let (s, v) = post_json(&app, "/api/plugin-sign", Some(token), json!({})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, _) = post_json(&app, "/api/plugin-sign", None, json!({})).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, v) = post_json(
+        &app,
+        "/api/logout",
+        Some(token),
+        json!({"id":"contract-device","uuid":"u"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    // audit file/alarm 上傳（無認證、200 空 body）
+    for (path, body) in [
+        (
+            "/api/audit/file",
+            json!({"id":"contract-device","uuid":"u","peer_id":"peer-9","conn_id":3,"type":0,
+                   "path":"/tmp","is_file":false,"info":"{\"ip\":\"1.2.3.4\",\"num\":1,\"files\":[[\"a.txt\",10]]}",
+                   "nonce":"11111111-2222-4333-8444-555555555555"}),
+        ),
+        (
+            "/api/audit/alarm",
+            json!({"id":"contract-device","uuid":"u","typ":0,"info":"{\"ip\":\"1.2.3.4\"}","conn_id":3,
+                   "nonce":"11111111-2222-4333-8444-666666666666"}),
+        ),
+    ] {
+        let (s, v) = post_json(&app, path, None, body).await;
+        assert_eq!(s, StatusCode::OK, "{path} {v}");
+        assert!(v.is_null(), "{path} 成功必須空 body");
+    }
+
+    // audit conn/active + PUT /api/audit 備註流程
+    let (s, v) = post_json(
+        &app,
+        "/api/audit/conn",
+        None,
+        json!({"id":"contract-device","uuid":"u","action":"new","ip":"1.2.3.4","conn_id":9,
+               "session_id":18446744073709551615_u64,"nonce":"11111111-2222-4333-8444-777777777777"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    // 未登入不可查 guid
+    let (s, _) = get_json(
+        &app,
+        "/api/audit/conn/active?id=contract-device&session_id=18446744073709551615&conn_type=0",
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, active) = get_json(
+        &app,
+        "/api/audit/conn/active?id=contract-device&session_id=18446744073709551615&conn_type=0",
+        Some(token),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{active}");
+    let audit_guid = active
+        .as_str()
+        .expect("回應必須是 JSON 字串 guid")
+        .to_string();
+    assert!(!audit_guid.is_empty());
+    // 查無 session → 404 信封
+    let (s, missing) = get_json(
+        &app,
+        "/api/audit/conn/active?id=contract-device&session_id=999999&conn_type=0",
+        Some(token),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{missing}");
+    assert!(missing["error"].is_string());
+    // PUT 更新備註；未登入 401；未知 guid 404
+    let (s, _) = put_json(
+        &app,
+        "/api/audit",
+        None,
+        json!({"guid":audit_guid,"note":"x"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, v) = put_json(
+        &app,
+        "/api/audit",
+        Some(token),
+        json!({"guid":audit_guid,"note":"contract note"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, v) = put_json(
+        &app,
+        "/api/audit",
+        Some(token),
+        json!({"guid":"00000000-0000-4000-8000-000000000000","note":"x"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+    assert!(v["error"].is_string());
+    // 備註已落到審計列
+    let (_, logs) = get_json(&app, "/api/audits/conn", Some(&admin)).await;
+    assert!(
+        logs["logs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["note"] == "contract note"),
+        "{logs}"
+    );
+    // 主控端備註形狀 {id, session_id, note} 更新同一列、不新增列
+    let before = logs["logs"].as_array().unwrap().len();
+    let (s, v) = post_json(
+        &app,
+        "/api/audit/conn",
+        None,
+        json!({"id":"contract-device","session_id":18446744073709551615_u64,"note":"controller note"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (_, logs) = get_json(&app, "/api/audits/conn", Some(&admin)).await;
+    assert_eq!(logs["logs"].as_array().unwrap().len(), before, "{logs}");
+    assert!(
+        logs["logs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["note"] == "controller note"),
+        "{logs}"
+    );
+
+    // users?accessible：API token 無 users:list scope 必須 403，有 scope 才可
+    let (_, created) = post_json(
+        &app,
+        "/api/admin/api-tokens",
+        Some(&admin),
+        json!({"name":"no-scope","permissions":["logs:view"]}),
+    )
+    .await;
+    let scoped_out = created["token"].as_str().unwrap().to_string();
+    let (s, v) = get_json(
+        &app,
+        "/api/users?current=1&pageSize=100&accessible=&status=1",
+        Some(&scoped_out),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    let (_, created) = post_json(
+        &app,
+        "/api/admin/api-tokens",
+        Some(&admin),
+        json!({"name":"with-scope","permissions":["users:list"]}),
+    )
+    .await;
+    let scoped_in = created["token"].as_str().unwrap().to_string();
+    let (s, v) = get_json(
+        &app,
+        "/api/users?current=1&pageSize=100&accessible=&status=1",
+        Some(&scoped_in),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(v["data"].is_array(), "{v}");
+
+    // 錯誤信封：畸形 JSON / 未知路徑 / 方法不符
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/login")
+        .header("content-type", "application/json")
+        .body(Body::from("{not json"))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        String::from_utf8_lossy(&bytes),
+        r#"{"error":"Bad request"}"#
+    );
+    let (s, v) = get_json(&app, "/api/does-not-exist", Some(token)).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert_eq!(v["error"], "Not found");
+    let (s, v) = get_json(&app, "/api/login", None).await;
+    assert_eq!(s, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(v["error"], "Method not allowed");
 }

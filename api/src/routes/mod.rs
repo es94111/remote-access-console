@@ -22,6 +22,8 @@ pub mod admin_users;
 pub mod client;
 pub mod client_builds;
 pub mod compliance;
+#[cfg(test)]
+mod contract_tests;
 pub mod managed;
 mod oidc_login;
 pub mod recordings;
@@ -188,6 +190,9 @@ pub struct AppState {
     pub(crate) recording_uploads: std::sync::Arc<tokio::sync::Semaphore>,
     /// 用戶端安裝包並行上傳上限（防多路 spool 塞爆磁碟）
     pub(crate) build_uploads: std::sync::Arc<tokio::sync::Semaphore>,
+    /// switch-grant 已用簽章（簽章 -> 過期時間），防時間窗內重放。
+    pub(crate) switch_grant_seen:
+        std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, i64>>>,
 }
 
 impl AppState {
@@ -207,6 +212,9 @@ impl AppState {
             build_storage,
             recording_uploads: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
             build_uploads: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
+            switch_grant_seen: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
         }
     }
 }
@@ -232,7 +240,7 @@ pub fn build_router(state: AppState) -> axum::Router {
         .route("/api/logout", post(client::logout))
         .route("/api/currentUser", post(client::current_user))
         .route("/api/ab/get", post(client::ab_get))
-        .route("/api/ab", post(client::ab_set))
+        .route("/api/ab", get(client::ab_get_legacy).post(client::ab_set))
         .route("/api/heartbeat", post(client::heartbeat))
         .route("/api/sysinfo", post(client::sysinfo))
         .route("/api/sysinfo_ver", post(client::sysinfo_ver))
@@ -317,6 +325,8 @@ pub fn build_router(state: AppState) -> axum::Router {
         .route("/api/internal/core/relay", post(managed::relay_admission))
         .route("/api/internal/core/relay-link", post(managed::relay_link))
         .route("/api/audit/conn", post(client::audit_conn))
+        .route("/api/audit/conn/active", get(client::audit_conn_active))
+        .route("/api/audit", put(client::audit_update_note))
         .route("/api/audit/file", post(client::audit_file))
         .route("/api/audit/alarm", post(client::audit_alarm))
         .route("/api/audit/console", post(client::audit_console))
@@ -719,6 +729,12 @@ pub fn build_router(state: AppState) -> axum::Router {
         .route("/api/compliance", get(compliance::compliance_page))
         .route("/api/compliance/source.zip", get(compliance::source_zip))
         .route("/api/compliance/AGPL-3.0.txt", get(compliance::agpl_text))
+        // 未註冊路徑／方法不符也回統一錯誤信封（官方用戶端只解析 {"error": ...}）
+        .fallback(|| async { ApiError::not_found("Not found") })
+        .method_not_allowed_fallback(|| async {
+            ApiError::from_status_message(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed")
+        })
+        .layer(axum::middleware::from_fn(crate::error::error_envelope))
         .with_state(state)
 }
 

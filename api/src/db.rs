@@ -460,6 +460,35 @@ pub(crate) async fn run_migrations(
     // 連線備註欄（主控端可加備註，有權限者可編輯）
     ensure_column(pool, "audit_logs", "note", "ADD COLUMN note TEXT").await?;
 
+    // 審計列 guid：用戶端以 GET /api/audit/conn/active 取得後，
+    // 再以 PUT /api/audit 更新備註（上游 model.dart / dialog.dart）。
+    ensure_column(pool, "audit_logs", "guid", "ADD COLUMN guid VARCHAR(36)").await?;
+    ensure_index(
+        pool,
+        "audit_logs",
+        "uq_audit_guid",
+        "ADD UNIQUE INDEX uq_audit_guid (guid)",
+    )
+    .await?;
+
+    // 連線 session_id（u64 隨機值，以字串存）：conn/active 與主控端備註
+    // 以 (target_device, session_id) 查列，避免對 detail 做 JSON_EXTRACT
+    // 全表掃描（未認證端點可觸發，屬 DoS 面）。
+    ensure_column(
+        pool,
+        "audit_logs",
+        "session_id",
+        "ADD COLUMN session_id VARCHAR(20)",
+    )
+    .await?;
+    ensure_index(
+        pool,
+        "audit_logs",
+        "idx_audit_target_session",
+        "ADD INDEX idx_audit_target_session (target_device, session_id)",
+    )
+    .await?;
+
     // API token：程式化查詢稽核日誌用
     sqlx::query(
         r#"

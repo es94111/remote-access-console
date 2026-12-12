@@ -16,8 +16,9 @@
 | 自訂用戶端設定與部署封裝 | 已提供 | 產生時會優先讀取目前伺服器設定；偵測不正確時才手動覆寫。可產生 `config.json`、可匯入的伺服器配置字串，以及 Windows、Linux、macOS 的套用指令。另可產生 Windows x64 ZIP：內含未改寫的官方 MSI 與安裝後自動套用 ID、Relay、API、公開金鑰的啟動器。 |
 | 自訂客戶端二進位建置（用戶端產生器） | 已提供 | 後台「用戶端產生器」一鍵產生：選平台、品牌名稱可覆寫、伺服器設定自動帶入並預覽，佇列進度／失敗原因即時顯示，可取消、重試、刪除；安裝檔有效期（預設 30 天）與總容量配額（預設 10 GiB），下載寫入審計。自設工作站建置及簽署 Windows x64 MSI 與 Apple Silicon DMG 並提供對應原始碼，不經官方 build service。Mac 最低版本為 27.2。見 [CLIENT_BUILDER.md](CLIENT_BUILDER.md)。 |
 | Rendezvous 層 ACL、停用設備、查看／中斷活動連線 | 受管模式支援 | 同時使用受管連線核心及已部署的受控端，可在直連或中繼時執行 ACL，並從主控台中斷工作階段。 |
+| API 相容性防護 | 已提供 | 用戶端相容端點有契約清單（`upstream/api-contract.json`，含上游呼叫點與已知差異）、CI 契約測試（路由／授權邊界／錯誤信封／回應形狀）與上游變化偵測腳本；相容矩陣與升級檢查清單見 [API_COMPATIBILITY.md](API_COMPATIBILITY.md)。已知差異：錄影上傳為自訂認證協定、heartbeat 一般模式不下發策略、switch-grant 僅受管設備可通過。 |
 | API 權杖與 CLI 指派 | 部分提供 | 可設定權限與效期，支援審計查詢、CLI 指派、部署與受管操作。各端點也會檢查建立者目前的權限及設備範圍。 |
-| 工作階段錄影儲存 | 已提供（延伸） | 用戶端以 `POST /api/record` 上傳 MP4／WebM 錄影（官方用戶端尚無上傳協定，本專案自訂），後台可依權限與角色範圍查詢、播放、下載、刪除；保存天數、單檔與總容量上限可設定，逾期自動清理，存取寫入審計。預設關閉，儲存目錄與備份見 [RECORDINGS.md](RECORDINGS.md)。 |
+| 工作階段錄影儲存 | 已提供（延伸） | 用戶端以 `POST /api/record` 上傳 MP4／WebM 錄影（上游無認證 chunk 協定疑似不可達，本專案改用需登入的自訂協定），後台可依權限與角色範圍查詢、播放、下載、刪除；保存天數、單檔與總容量上限可設定，逾期自動清理，存取寫入審計。預設關閉，儲存目錄與備份見 [RECORDINGS.md](RECORDINGS.md)。 |
 | Web Client 與 WSS 反向代理 | 受管模式支援 | Web Client 經 WSS 反代（`/ws/id`、`/ws/relay`）連入受管核心，走與原生控制端相同的登入、ACL、停用設備、控制角色與審計；活動連線可查看（標示 Web）並中斷。須設定 `RUSTDESK_MANAGED_WS_SECRET` 並由 TLS 終止反代注入，未設定時受管 WebSocket 保持關閉。Web Client 靜態檔仍需自行建置部署（見 `scripts/fetch-web-client.sh`）。 |
 
 ## 部署時的選擇

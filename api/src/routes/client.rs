@@ -41,12 +41,43 @@ pub struct LoginRequest {
     pub deviceInfo: Option<Value>,
 }
 
+/// 用戶端 user 物件。欄位對應上游 Dart `UserPayload`（hbbs.dart）與
+/// Rust `AuthBody`（hbbs_http/account.rs）：後者要求 `user.info` 必填，
+/// 缺少會讓 OIDC native 登入整體解析失敗，故一律附上。
 #[derive(Serialize)]
 pub struct UserPayload {
     pub name: String,
     pub display_name: String,
     pub avatar: String,
+    pub email: String,
+    pub note: String,
     pub status: i8,
+    pub is_admin: bool,
+    pub info: Value,
+}
+
+/// 上游 `user.info` 的形狀（account.rs UserInfo）。本專案不實作
+/// email 通知與登入裝置白名單，回空值但保持型別正確。
+pub fn user_info() -> Value {
+    json!({
+        "email_verification": false,
+        "email_alarm_notification": false,
+        "login_device_whitelist": [],
+        "other": {},
+    })
+}
+
+pub fn user_payload(user: &User) -> UserPayload {
+    UserPayload {
+        name: user.name.clone(),
+        display_name: user.display_name.clone(),
+        avatar: user.avatar.clone(),
+        email: user.email.clone(),
+        note: user.note.clone().unwrap_or_default(),
+        status: user.status,
+        is_admin: user.is_admin,
+        info: user_info(),
+    }
 }
 
 #[derive(Serialize)]
@@ -277,12 +308,7 @@ async fn login_response(
     let resp = LoginResponse {
         access_token: token,
         r#type: "access_token".into(),
-        user: UserPayload {
-            name: user.name,
-            display_name: user.display_name,
-            avatar: user.avatar,
-            status: user.status,
-        },
+        user: user_payload(&user),
     };
     Ok(Json(json!(resp)))
 }
@@ -575,17 +601,14 @@ pub async fn current_user(
         .await?
         .ok_or_else(|| ApiError::unauthorized("Invalid token"))?;
 
-    let user_payload = json!({
-        "name": user.name,
-        "display_name": user.display_name,
-        "avatar": user.avatar,
-        "status": user.status,
-    });
-
     // verifier：官方為 token 簽章；個人版回簡單字串即可（用戶端 verify_login 目前 stub 為 true）。
     let verifier = "self-signed-verifier";
-
-    Ok(Json(json!({ "user": user_payload, "verifier": verifier })))
+    let mut payload = serde_json::to_value(user_payload(&user)).unwrap_or_else(|_| json!({}));
+    payload["verifier"] = json!(verifier);
+    // 相容既有呼叫端（舊版包裝格式與整合測試）：巢狀 user 同步提供。
+    let nested = payload.clone();
+    payload["user"] = nested;
+    Ok(Json(payload))
 }
 
 // ---------- 通訊錄 ----------
@@ -600,12 +623,87 @@ pub async fn ab_get(
     Ok(Json(json!({ "data": data, "updated_at": updated_at })))
 }
 
+/// Legacy GET 通訊錄（Flutter 在 personal 端點 404 時的 fallback，
+/// ab_model.dart `loadLegacyAb`）。回應 `{licensed_devices, data}`，
+/// `data` 為雙重編碼字串，內層 `tag_colors` 再多一層字串化。
+pub async fn ab_get_legacy(
+    State(state): State<AppState>,
+    auth: AuthUser,
+) -> Result<Json<Value>, ApiError> {
+    let (data, _) = load_ab(&state, auth.0.sub).await?;
+    Ok(Json(json!({
+        "licensed_devices": 0,
+        "data": legacy_ab_data(&data),
+    })))
+}
+
+/// 把個人通訊錄 blob 正規化為 legacy 內層格式字串：
+/// `{tags: [名稱], peers: [...], tag_colors: "<字串化 {tag: color}>"}`。
+/// blob 內的 tags 可能是字串或 {name, color} 物件，兩種都要吃。
+fn legacy_ab_data(data: &str) -> String {
+    let blob: Value = serde_json::from_str(data).unwrap_or_else(|_| json!({}));
+    let mut colors = match &blob["tag_colors"] {
+        Value::Object(map) => map.clone(),
+        Value::String(encoded) => {
+            serde_json::from_str::<serde_json::Map<String, Value>>(encoded).unwrap_or_default()
+        }
+        _ => serde_json::Map::new(),
+    };
+    let mut tags: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if let Some(raw) = blob["tags"].as_array() {
+        for tag in raw {
+            if let Some(name) = tag.as_str() {
+                if seen.insert(name.to_owned()) {
+                    tags.push(name.to_owned());
+                }
+            } else if let Some(name) = tag.get("name").and_then(Value::as_str) {
+                if seen.insert(name.to_owned()) {
+                    tags.push(name.to_owned());
+                }
+                if let Some(color) = tag.get("color") {
+                    colors
+                        .entry(name.to_owned())
+                        .or_insert_with(|| color.clone());
+                }
+            }
+        }
+    }
+    let peers = if blob["peers"].is_array() {
+        blob["peers"].clone()
+    } else {
+        json!([])
+    };
+    json!({
+        "tags": tags,
+        "peers": peers,
+        "tag_colors": Value::Object(colors).to_string(),
+    })
+    .to_string()
+}
+
 /// 儲存通訊錄。body {data: "<JSON string>"}。
 pub async fn ab_set(
     State(state): State<AppState>,
     auth: AuthUser,
     Json(body): Json<AbSetRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    // 限制 blob 大小與形狀，避免超大/畸形通訊錄造成儲存與解析 DoS。
+    if body.data.len() > 1024 * 1024 {
+        return Err(ApiError::payload_too_large("通訊錄資料過大"));
+    }
+    if !body.data.is_empty() {
+        let parsed: Value = serde_json::from_str(&body.data)
+            .map_err(|_| ApiError::bad_request("通訊錄資料不是合法 JSON"))?;
+        if !parsed.is_object() {
+            return Err(ApiError::bad_request("通訊錄資料格式無效"));
+        }
+        let peers = parsed["peers"].as_array().map_or(0, Vec::len);
+        let tags = parsed["tags"].as_array().map_or(0, Vec::len);
+        if peers > 10_000 || tags > 10_000 {
+            return Err(ApiError::payload_too_large("通訊錄筆數過多"));
+        }
+    }
     let ab = find_or_create_ab(&state, auth.0.sub).await?;
 
     // 覆寫此使用者的通訊錄內容（個人版單一資料列）
@@ -926,13 +1024,97 @@ pub async fn plugin_sign(
     Ok(Json(json!({})))
 }
 
-/// 設備授權開關（switch grant）。個人版直接允許。
+/// Switch grant（上游 hbbs_http/sync.rs `switch_grant`）：用戶端切換
+/// 控制方向前，以裝置 Ed25519 金鑰簽章請求授權，不帶 Bearer token。
+/// body `{id, switch_code_verifier, timestamp, signature}`，簽章訊息為
+/// `"switch-grant\0{id}\0{verifier}\0{timestamp}"`；回應
+/// `{accepted: bool, server_time?: i64}`，時間偏差過大時用戶端會以
+/// server_time 重簽重試一次。僅受管設備（managed_devices 有公鑰）能通過
+/// 驗證；未知設備、簽章錯誤一律 accepted=false（fail-closed）。
 pub async fn switch_grant(
-    State(_state): State<AppState>,
-    _auth: AuthUser,
-    Json(_body): Json<Value>,
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    Ok(Json(json!({ "granted": true })))
+    let server_time = time::OffsetDateTime::now_utc().unix_timestamp();
+    let denied = Json(json!({ "accepted": false, "server_time": server_time }));
+    let (Some(id), Some(verifier), Some(timestamp), Some(signature)) = (
+        body["id"].as_str(),
+        body["switch_code_verifier"].as_str(),
+        body["timestamp"].as_str(),
+        body["signature"].as_str(),
+    ) else {
+        return Ok(denied);
+    };
+    if id.is_empty()
+        || id.chars().count() > 64
+        || verifier.len() > 128
+        || signature.len() > 128
+        || id.contains('\0')
+        || verifier.contains('\0')
+    {
+        return Ok(denied);
+    }
+    let Ok(ts) = timestamp.parse::<i64>() else {
+        return Ok(denied);
+    };
+    if (server_time - ts).abs() > 300 {
+        return Ok(denied);
+    }
+    let row: Option<(Vec<u8>,)> = sqlx::query_as(
+        "SELECT md.public_key FROM managed_devices md
+         JOIN devices d ON d.id = md.device_id
+         LEFT JOIN users u ON u.id = d.owner_user_id
+         WHERE BINARY d.guid = ? AND d.status != 0
+           AND (d.owner_user_id IS NULL OR u.status != 0)",
+    )
+    .bind(id)
+    .fetch_optional(&state.pool)
+    .await
+    .unwrap_or(None);
+    let Some((public_key,)) = row else {
+        return Ok(denied);
+    };
+    if !verify_switch_grant(&public_key, id, verifier, timestamp, signature) {
+        return Ok(denied);
+    }
+    // 重放防護：同一簽章在時間窗內只接受一次（記憶體快取，過期清理）。
+    {
+        let mut seen = state
+            .switch_grant_seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        seen.retain(|_, expiry| *expiry > server_time);
+        if seen.insert(signature.to_owned(), ts + 300).is_some() {
+            return Ok(denied);
+        }
+    }
+    Ok(Json(
+        json!({ "accepted": true, "server_time": server_time }),
+    ))
+}
+
+fn verify_switch_grant(
+    public_key: &[u8],
+    id: &str,
+    verifier: &str,
+    timestamp: &str,
+    signature_b64: &str,
+) -> bool {
+    use base64::Engine;
+    let Ok(key_bytes) = <[u8; 32]>::try_from(public_key) else {
+        return false;
+    };
+    let Ok(key) = ed25519_dalek::VerifyingKey::from_bytes(&key_bytes) else {
+        return false;
+    };
+    let Ok(sig_bytes) = base64::engine::general_purpose::STANDARD.decode(signature_b64) else {
+        return false;
+    };
+    let Ok(sig) = ed25519_dalek::Signature::from_slice(&sig_bytes) else {
+        return false;
+    };
+    let message = format!("switch-grant\0{id}\0{verifier}\0{timestamp}");
+    key.verify_strict(message.as_bytes(), &sig).is_ok()
 }
 
 // ---------- 設備註冊（CLI / 部署 token） ----------
@@ -1341,6 +1523,106 @@ pub async fn audit_console(
     Ok(StatusCode::OK)
 }
 
+#[derive(Default, Deserialize)]
+pub struct AuditActiveQuery {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub conn_type: Option<i64>,
+}
+
+/// GET /api/audit/conn/active（上游 model.dart `_queryAuditGuid`）：
+/// 主控端連線後以對端 id + session_id 查該連線審計列的 guid，
+/// 回應為 JSON 字串字面值（如 `"\"uuid\""`），查無回 404
+/// （用戶端非 200 立即停止重試）。需登入（Bearer）。
+pub async fn audit_conn_active(
+    State(state): State<AppState>,
+    _auth: AuthUser,
+    Query(query): Query<AuditActiveQuery>,
+) -> Result<Json<Value>, ApiError> {
+    // 上游 session_id 為完整 u64 隨機值（client.rs rand::random），
+    // 超出 i64 範圍者以字串比對 detail 內的 JSON 數字。
+    let session_id: u64 = query
+        .session_id
+        .parse()
+        .map_err(|_| ApiError::bad_request("session_id 無效"))?;
+    let session_id = session_id.to_string();
+    if query.id.is_empty() || query.id.chars().count() > 64 {
+        return Err(ApiError::bad_request("id 無效"));
+    }
+    let row: Option<(String,)> = sqlx::query_as(
+        "SELECT guid FROM audit_logs
+         WHERE kind = 'conn' AND target_device = ? AND session_id = ?
+           AND guid IS NOT NULL
+           AND created_at > UTC_TIMESTAMP() - INTERVAL 7 DAY
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(&query.id)
+    .bind(session_id)
+    .fetch_optional(&state.pool)
+    .await?;
+    match row {
+        Some((guid,)) => Ok(Json(json!(guid))),
+        None => Err(ApiError::not_found("audit not found")),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct AuditNoteRequest {
+    #[serde(default)]
+    pub guid: String,
+    #[serde(default)]
+    pub note: String,
+}
+
+/// PUT /api/audit（上游 dialog.dart `updateAuditNoteByGuid`）：
+/// 連線結束後主控端以 guid 更新備註。需登入；guid 為不可猜測的
+/// UUID 且只能經 conn/active（需登入 + session_id）取得，視為能力憑證，
+/// 故不另限目標設備擁有者（主控端通常不是被控端擁有者）。
+pub async fn audit_update_note(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(body): Json<AuditNoteRequest>,
+) -> Result<StatusCode, ApiError> {
+    if body.guid.is_empty() || body.guid.chars().count() > 36 {
+        return Err(ApiError::bad_request("guid 無效"));
+    }
+    let note: String = body.note.chars().take(500).collect();
+    // 僅允許更新近期連線的備註，縮小 guid 洩漏後的竄改窗。
+    let result = sqlx::query(
+        "UPDATE audit_logs SET note = ? WHERE guid = ? AND kind = 'conn'
+         AND created_at > UTC_TIMESTAMP() - INTERVAL 7 DAY",
+    )
+    .bind(&note)
+    .bind(&body.guid)
+    .execute(&state.pool)
+    .await?;
+    if result.rows_affected() == 0 {
+        // MySQL 預設 rows_affected 只算實際變更列；備註相同時為 0，
+        // 需再確認列是否存在，避免誤回 404。
+        let exists: Option<(i64,)> = sqlx::query_as(
+            "SELECT id FROM audit_logs WHERE guid = ? AND kind = 'conn'
+             AND created_at > UTC_TIMESTAMP() - INTERVAL 7 DAY",
+        )
+        .bind(&body.guid)
+        .fetch_optional(&state.pool)
+        .await?;
+        if exists.is_none() {
+            return Err(ApiError::not_found("audit not found"));
+        }
+    }
+    super::log_console(
+        &state.pool,
+        auth.0.sub,
+        "audit_note_update",
+        &format!("更新連線審計備註 {}", body.guid),
+    )
+    .await;
+    Ok(StatusCode::OK)
+}
+
 /// 讀取 hbbs 公開金鑰：環境變數 `HBBS_PUBLIC_KEY` 優先，其次 settings 表 `hbbs_public_key`
 /// （後台「設定」頁可寫入）。供 config.json 與配置字串使用。
 pub(crate) async fn hbbs_public_key(state: &AppState) -> String {
@@ -1711,6 +1993,34 @@ async fn apply_deployment_preset(
 
 /// 寫入審計日誌。
 async fn insert_audit(state: &AppState, kind: &str, body: &Value) -> Result<(), ApiError> {
+    // 主控端備註形狀（ui_session_interface.rs）：POST /api/audit/conn
+    // body {id: 對端 id, session_id, note}，無 nonce/action/peer。
+    // 這不是新事件，而是把備註寫到該連線既有的審計列。
+    if kind == "conn"
+        && body.get("nonce").is_none()
+        && body.get("action").is_none()
+        && body.get("peer").is_none()
+    {
+        if let (Some(id), Some(session_id), Some(note)) = (
+            body.get("id").and_then(Value::as_str),
+            body.get("session_id").and_then(Value::as_u64),
+            body.get("note").and_then(Value::as_str),
+        ) {
+            let note: String = note.chars().take(500).collect();
+            let _ = sqlx::query(
+                "UPDATE audit_logs SET note = ?
+                 WHERE kind = 'conn' AND target_device = ? AND session_id = ?
+                   AND created_at > UTC_TIMESTAMP() - INTERVAL 7 DAY
+                 ORDER BY id DESC LIMIT 1",
+            )
+            .bind(&note)
+            .bind(id)
+            .bind(session_id.to_string())
+            .execute(&state.pool)
+            .await;
+            return Ok(());
+        }
+    }
     // RustDesk 在被控端背景服務上傳審計事件，這類請求不帶帳號 JWT。
     // 以事件內的本機 RustDesk ID 對應已登記設備與擁有者。
     let target = audit_id(body.get("id").and_then(Value::as_str));
@@ -1788,13 +2098,20 @@ async fn insert_audit(state: &AppState, kind: &str, body: &Value) -> Result<(), 
     } else {
         None
     };
+    let session_id = body
+        .get("session_id")
+        .and_then(Value::as_u64)
+        .map(|v| v.to_string());
+    let guid = uuid::Uuid::new_v4().to_string();
     sqlx::query(
-        "INSERT INTO audit_logs (user_id, device_id, kind, action, detail, nonce, note,
+        "INSERT INTO audit_logs (guid, session_id, user_id, device_id, kind, action, detail, nonce, note,
                                  source_device, target_device, device_name_snapshot, target_owner_id,
                                  source_ip, primary_auth, two_factor, connection_state)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON DUPLICATE KEY UPDATE nonce = VALUES(nonce), note = COALESCE(VALUES(note), note)",
     )
+    .bind(&guid)
+    .bind(&session_id)
     .bind(user_id).bind(device_id).bind(kind).bind(&action).bind(&detail).bind(nonce).bind(note)
     .bind(source_device).bind(target).bind(target_name).bind(user_id).bind(source_ip)
     .bind(primary_auth).bind(two_factor).bind(connection_state)
@@ -2130,9 +2447,9 @@ pub async fn saml_acs(
     use base64::Engine;
     let xml_bytes = base64::engine::general_purpose::STANDARD
         .decode(&form.saml_response)
-        .map_err(|e| ApiError::bad_request(format!("SAMLResponse 解碼失敗: {e}")))?;
-    let xml = String::from_utf8(xml_bytes)
-        .map_err(|e| ApiError::bad_request(format!("SAMLResponse 非 UTF-8: {e}")))?;
+        .map_err(|_| ApiError::bad_request("SAMLResponse 解碼失敗"))?;
+    let xml =
+        String::from_utf8(xml_bytes).map_err(|_| ApiError::bad_request("SAMLResponse 非 UTF-8"))?;
 
     // 驗簽：用 IdP cert 驗證 Response/Assertion 的 XMLDSig 簽章。
     // 安全關鍵：未驗簽的 SAML Response 可偽造登入任一帳號。
@@ -2140,9 +2457,8 @@ pub async fn saml_acs(
     let verified_id = match verify_saml_signature(&xml, &saml.cert) {
         Ok(id) => id,
         Err(e) => {
-            return Err(ApiError::bad_request(format!(
-                "SAML 簽章驗證失敗，拒絕登入: {e}"
-            )))
+            tracing::warn!("SAML 簽章驗證失敗: {e}");
+            return Err(ApiError::bad_request("SAML 簽章驗證失敗，拒絕登入"));
         }
     };
 
@@ -2209,11 +2525,14 @@ pub async fn saml_acs(
     )))
 }
 
+/// IdP 以標準欄位名 `SAMLResponse`／`RelayState` POST 回呼；
+/// 舊版誤用 snake_case 導致標準 IdP 回呼一律被拒。保留舊名為 alias，
+/// 相容任何已依舊名設定的自訂整合。
 #[derive(serde::Deserialize)]
 pub struct SamlAcsForm {
-    #[serde(default)]
+    #[serde(default, rename = "SAMLResponse", alias = "saml_response")]
     pub saml_response: String,
-    #[serde(default)]
+    #[serde(default, rename = "RelayState", alias = "relay_state")]
     pub relay_state: String,
 }
 
@@ -2865,5 +3184,97 @@ l+NfNPn+/QtqG8zH7EMYmpZXIs73VuJNMfiEetmybpfnAQ==
             err.to_string().contains("簽章驗證不符"),
             "應由簽章驗證階段拒絕（而非憑證解析階段）：{err}"
         );
+    }
+
+    #[test]
+    fn legacy_ab_data_double_encodes_tag_colors() {
+        let blob = json!({
+            "peers": [{"id": "123", "alias": "a"}],
+            "tags": [{"name": "work", "color": 4278190335u64}, "home"],
+            "tag_colors": {"home": 123},
+        })
+        .to_string();
+        let inner: Value = serde_json::from_str(&legacy_ab_data(&blob)).unwrap();
+        assert_eq!(inner["tags"], json!(["work", "home"]));
+        assert_eq!(inner["peers"][0]["id"], "123");
+        // tag_colors 必須是字串化 JSON（上游二次 decode）
+        let colors: Value = serde_json::from_str(inner["tag_colors"].as_str().unwrap()).unwrap();
+        assert_eq!(colors["home"], 123);
+        assert_eq!(colors["work"], 4278190335u64);
+        // 空/壞 blob 不 panic
+        let inner: Value = serde_json::from_str(&legacy_ab_data("")).unwrap();
+        assert_eq!(inner["peers"], json!([]));
+        assert_eq!(inner["tags"], json!([]));
+    }
+
+    #[test]
+    fn switch_grant_signature_verification() {
+        use base64::Engine;
+        use ed25519_dalek::{Signer, SigningKey};
+        let signing = SigningKey::from_bytes(&[7u8; 32]);
+        let public = signing.verifying_key().to_bytes();
+        let message = format!(
+            "switch-grant\0{}\0{}\0{}",
+            "device-1", "verifier-x", "1700000000"
+        );
+        let sig = signing.sign(message.as_bytes());
+        let sig_b64 = base64::engine::general_purpose::STANDARD.encode(sig.to_bytes());
+        assert!(verify_switch_grant(
+            &public,
+            "device-1",
+            "verifier-x",
+            "1700000000",
+            &sig_b64
+        ));
+        // 竄改 id / verifier / timestamp / 簽章皆拒絕
+        assert!(!verify_switch_grant(
+            &public,
+            "device-2",
+            "verifier-x",
+            "1700000000",
+            &sig_b64
+        ));
+        assert!(!verify_switch_grant(
+            &public,
+            "device-1",
+            "verifier-y",
+            "1700000000",
+            &sig_b64
+        ));
+        assert!(!verify_switch_grant(
+            &public,
+            "device-1",
+            "verifier-x",
+            "1700000001",
+            &sig_b64
+        ));
+        assert!(!verify_switch_grant(
+            &public,
+            "device-1",
+            "verifier-x",
+            "1700000000",
+            "AAAA"
+        ));
+        assert!(!verify_switch_grant(
+            &[0u8; 16],
+            "device-1",
+            "verifier-x",
+            "1700000000",
+            &sig_b64
+        ));
+    }
+
+    #[test]
+    fn saml_acs_form_accepts_standard_field_names() {
+        // rename 對任何 serde 格式生效；axum Form 走同一組欄位名
+        let form: SamlAcsForm =
+            serde_json::from_str(r#"{"SAMLResponse":"abc","RelayState":"xyz"}"#).unwrap();
+        assert_eq!(form.saml_response, "abc");
+        assert_eq!(form.relay_state, "xyz");
+        // 舊 snake_case alias 相容
+        let form: SamlAcsForm =
+            serde_json::from_str(r#"{"saml_response":"abc","relay_state":"xyz"}"#).unwrap();
+        assert_eq!(form.saml_response, "abc");
+        assert_eq!(form.relay_state, "xyz");
     }
 }
