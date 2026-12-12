@@ -77,6 +77,13 @@ const ACTION_LABELS: Record<string, string> = {
   strategy_assign: '指派策略',
   strategy_unassign: '取消指派策略',
   strategy_duplicate: '複製策略',
+  // console — 錄影
+  recording_upload: '上傳錄影',
+  recording_view: '播放錄影',
+  recording_download: '下載錄影',
+  recording_delete: '刪除錄影',
+  recording_settings: '變更錄影設定',
+  recording_retention_cleanup: '錄影保存期限清理',
   // console — 2FA
   tfa_enable: '啟用 2FA',
   tfa_disable: '停用 2FA',

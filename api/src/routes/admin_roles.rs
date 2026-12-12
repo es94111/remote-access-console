@@ -220,6 +220,24 @@ pub(crate) fn perm_catalog() -> Vec<PermGroup> {
             ],
         },
         PermGroup {
+            key: "recordings",
+            label: "工作階段錄影",
+            perms: vec![
+                Perm {
+                    key: "recordings:view",
+                    label: "查詢/播放/下載（角色範圍內）",
+                },
+                Perm {
+                    key: "recordings:delete",
+                    label: "刪除（角色範圍內）",
+                },
+                Perm {
+                    key: "recordings:manage",
+                    label: "啟用與保存/容量設定",
+                },
+            ],
+        },
+        PermGroup {
             key: "client-builds",
             label: "原生安裝檔",
             perms: vec![Perm {

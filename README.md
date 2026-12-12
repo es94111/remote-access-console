@@ -209,6 +209,7 @@ npm run build # 產出 dist/
 | `HBBS_PUBLIC_KEY` | - | hbbs 公開金鑰（`data/hbbs/id_ed25519.pub` 內容，後台未設定時作為 fallback；寫入 config.json 與配置字串） |
 | `MAXMIND_LICENSE_KEY` | - | MaxMind 免費 license key；未設則用 DB-IP 免費庫（地理位置 relay 用） |
 | `GEOIP_DB_PATH` | /data/geoip/GeoLite2-Country.mmdb | GeoIP mmdb 路徑（容器內） |
+| `RUSTDESK_RECORDING_DIR` | /data/recordings | 工作階段錄影儲存目錄（容器內絕對路徑；功能預設關閉，於後台啟用，見 docs/RECORDINGS.md） |
 | `GEOIP_SOURCE` | auto | GeoIP 來源：auto / maxmind / dbip |
 | `SMTP_PROVIDER` | smtp | 寄信提供者（smtp/zeabur） |
 | `ZEABUR_API_KEY` | - | Zeabur Email API 金鑰（後台未設定時作為 fallback） |

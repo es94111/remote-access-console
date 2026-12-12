@@ -914,15 +914,8 @@ fn page_bounds(query: &PageQuery, total: usize) -> (usize, usize) {
     (start, page_size)
 }
 
-// ---------- 錄影 / 外掛簽章 / 設備授權開關（stub） ----------
-
-/// 錄影上傳。個人版不儲存錄影，回成功即可。
-pub async fn record(
-    State(_state): State<AppState>,
-    _auth: AuthUser,
-) -> Result<Json<Value>, ApiError> {
-    Ok(Json(json!({})))
-}
+// ---------- 外掛簽章 / 設備授權開關（stub） ----------
+// 錄影上傳見 routes::recordings（POST /api/record）。
 
 /// 外掛簽章。個人版不發行外掛，回成功。
 pub async fn plugin_sign(

@@ -24,6 +24,7 @@ pub mod client_builds;
 pub mod compliance;
 pub mod managed;
 mod oidc_login;
+pub mod recordings;
 
 use axum::extract::{FromRef, FromRequestParts};
 use axum::http::request::Parts;
@@ -183,6 +184,8 @@ pub struct AppState {
     pub(crate) relay_health: admin_relay::RelayHealth,
     pub(crate) core_token: Option<String>,
     pub(crate) build_storage: Option<client_builds::BuildStorage>,
+    /// 錄影並行上傳上限（防多支大檔同時 spool 塞爆磁碟）
+    pub(crate) recording_uploads: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
 impl AppState {
@@ -200,6 +203,7 @@ impl AppState {
             relay_health: admin_relay::RelayHealth::default(),
             core_token,
             build_storage,
+            recording_uploads: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
         }
     }
 }
@@ -235,7 +239,21 @@ pub fn build_router(state: AppState) -> axum::Router {
             get(client::accessible_device_groups),
         )
         .route("/api/switch-grant", post(client::switch_grant))
-        .route("/api/record", post(client::record))
+        .route("/api/record", post(recordings::upload))
+        .route("/api/admin/recordings", get(recordings::list))
+        .route(
+            "/api/admin/recordings/settings",
+            get(recordings::get_settings).post(recordings::set_settings),
+        )
+        .route(
+            "/api/admin/recordings/{id}/playback-token",
+            post(recordings::playback_token),
+        )
+        .route(
+            "/api/admin/recordings/{id}/content",
+            get(recordings::content),
+        )
+        .route("/api/admin/recordings/{id}", delete(recordings::delete))
         .route("/api/plugin-sign", post(client::plugin_sign))
         .route("/api/client-config", get(client::client_config))
         .route(

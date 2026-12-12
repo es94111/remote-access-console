@@ -741,6 +741,7 @@ pub(crate) async fn run_migrations(pool: &MySqlPool) -> anyhow::Result<()> {
     )
     .await?;
     crate::routes::client_builds::migrate(pool).await?;
+    crate::routes::recordings::migrate(pool).await?;
     if sqlx::query_scalar::<_, String>(
         "SELECT svalue FROM settings WHERE skey = 'audit_snapshot_migration_v1'",
     )

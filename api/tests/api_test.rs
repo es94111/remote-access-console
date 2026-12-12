@@ -44,6 +44,7 @@ async fn test_app_with(configure: impl FnOnce(&mut Config)) -> axum::Router {
         core_token: None,
         build_token: None,
         artifact_dir: None,
+        recording_dir: "/tmp/test-recordings".into(),
     };
     configure(&mut cfg);
     let pool = db::init_pool(&cfg).await.expect("初始化測試資料庫失敗");
@@ -63,6 +64,7 @@ async fn reset_tables(pool: &sqlx::MySqlPool) {
         "client_login_challenges",
         "managed_sessions",
         "managed_client_builds",
+        "session_recordings",
         "managed_nonces",
         "managed_enrollments",
         "managed_devices",
@@ -4785,4 +4787,281 @@ async fn database_datetime_preserves_mysql_datetime_and_timestamp() {
         serde_json::to_value(row).unwrap(),
         json!(["2026-03-08T07:30:10.100010", "2026-03-08T07:30:10.100010"])
     );
+}
+
+/// 錄影儲存：啟用前拒絕、未授權拒絕、偽裝格式拒絕、跨使用者 IDOR 拒絕、
+/// 播放簽章 + Range、下載標頭、刪除與審計。
+#[tokio::test]
+async fn recording_upload_playback_and_access_control() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = test_app_with(|config| {
+        config.recording_dir = dir.path().to_owned();
+    })
+    .await;
+    let admin = get_admin_token(&app).await;
+
+    let mut mp4 = Vec::new();
+    mp4.extend_from_slice(&24u32.to_be_bytes());
+    mp4.extend_from_slice(b"ftypisom");
+    mp4.extend_from_slice(&[0u8; 64]);
+
+    let upload = |token: Option<String>, content_type: &'static str, body: Vec<u8>| {
+        let app = app.clone();
+        async move {
+            let mut req = Request::builder()
+                .method("POST")
+                .uri("/api/record")
+                .header("content-type", content_type)
+                .header("x-recording-filename", "../../evil<script>.mp4")
+                .header("x-recording-peer-id", "123456789")
+                .header("x-recording-direction", "outgoing");
+            if let Some(token) = token {
+                req = req.header("authorization", format!("Bearer {token}"));
+            }
+            let resp = app
+                .oneshot(req.body(Body::from(body)).unwrap())
+                .await
+                .unwrap();
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            (
+                status,
+                serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+            )
+        }
+    };
+
+    // 未授權上傳 → 401；未啟用時管理員上傳 → 403（fail-closed）
+    assert_eq!(
+        upload(None, "video/mp4", mp4.clone()).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        upload(Some(admin.clone()), "video/mp4", mp4.clone())
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+
+    // 啟用（單檔 1 MiB、配額 1 MiB，方便驗證配額）
+    let (status, settings) = post_json(
+        &app,
+        "/api/admin/recordings/settings",
+        Some(&admin),
+        json!({"enabled":true,"retention_days":30,"max_file_bytes":1048576,"quota_bytes":1048576}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{settings}");
+    assert_eq!(settings["enabled"], true);
+
+    // 偽裝格式（HTML 冒充 mp4）與格式不符 → 400
+    assert_eq!(
+        upload(
+            Some(admin.clone()),
+            "video/mp4",
+            b"<html><script>alert(1)</script></html>padding".to_vec()
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        upload(Some(admin.clone()), "video/webm", mp4.clone())
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    // 不屬於自己的設備 → 403
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/record")
+                .header("authorization", format!("Bearer {admin}"))
+                .header("content-type", "video/mp4")
+                .header("x-recording-device-id", "no-such-device")
+                .body(Body::from(mp4.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // 正常上傳 → 201，檔案以 UUID 名落檔，原始檔名已清理
+    let (status, created) = upload(Some(admin.clone()), "video/mp4", mp4.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_string();
+    assert!(dir.path().join(format!("{id}.mp4")).exists());
+    let (status, list) = get_json(&app, "/api/admin/recordings", Some(&admin)).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list["total"], 1);
+    assert_eq!(list["recordings"][0]["original_name"], "evilscript.mp4");
+    assert_eq!(list["recordings"][0]["peer_id"], "123456789");
+
+    // 跨使用者：具 recordings:view 個人角色的使用者看不到管理員的錄影，
+    // 直接存取內容／播放 token／刪除皆被拒（404，不洩漏存在）。
+    let other_guid = create_user(&app, &admin, "rec-viewer", "pass1234").await;
+    let (_, role) = post_json(
+        &app,
+        "/api/admin/roles",
+        Some(&admin),
+        json!({"name":"RecViewer","perms":"recordings:view,recordings:delete","role_type":"individual"}),
+    )
+    .await;
+    let role_guid = role["guid"].as_str().unwrap().to_string();
+    let (status, _) = post_json(
+        &app,
+        &format!("/api/users/{other_guid}/role"),
+        Some(&admin),
+        json!({"role_guid": role_guid}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, login) = post_json(
+        &app,
+        "/api/admin/login",
+        None,
+        json!({"username":"rec-viewer","password":"pass1234"}),
+    )
+    .await;
+    let other = login["access_token"].as_str().unwrap().to_string();
+    let (status, other_list) = get_json(&app, "/api/admin/recordings", Some(&other)).await;
+    assert_eq!(status, StatusCode::OK, "{other_list}");
+    assert_eq!(other_list["total"], 0);
+    assert_eq!(
+        post_json(
+            &app,
+            &format!("/api/admin/recordings/{id}/playback-token"),
+            Some(&other),
+            json!({})
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/admin/recordings/{id}"))
+                .header("authorization", format!("Bearer {other}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    // 無權限使用者（未指派角色）→ 403
+    create_user(&app, &admin, "rec-noperm", "pass1234").await;
+    let (_, login) = post_json(
+        &app,
+        "/api/admin/login",
+        None,
+        json!({"username":"rec-noperm","password":"pass1234"}),
+    )
+    .await;
+    let noperm = login["access_token"].as_str().unwrap().to_string();
+    assert_eq!(
+        get_json(&app, "/api/admin/recordings", Some(&noperm))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+
+    // 播放簽章 URL：Range 請求回 206 與正確片段；竄改 token → 401
+    let (status, playback) = post_json(
+        &app,
+        &format!("/api/admin/recordings/{id}/playback-token"),
+        Some(&admin),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{playback}");
+    let url = playback["url"].as_str().unwrap().to_string();
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(&url)
+                .header("range", "bytes=4-11")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        resp.headers()["content-range"],
+        format!("bytes 4-11/{}", mp4.len())
+    );
+    assert_eq!(resp.headers()["x-content-type-options"], "nosniff");
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&bytes[..], b"ftypisom");
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("{url}x"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    // 無認證直接存取 → 401
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/admin/recordings/{id}/content"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 配額：再上傳一支超過剩餘配額的大檔 → 413
+    let mut big = mp4.clone();
+    big.resize(1024 * 1024, 0);
+    assert_eq!(
+        upload(Some(admin.clone()), "video/mp4", big).await.0,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+
+    // 刪除：檔案與紀錄皆移除；審計含上傳／播放／刪除
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/admin/recordings/{id}"))
+                .header("authorization", format!("Bearer {admin}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(!dir.path().join(format!("{id}.mp4")).exists());
+    let (_, list) = get_json(&app, "/api/admin/recordings", Some(&admin)).await;
+    assert_eq!(list["total"], 0);
+    let (_, logs) = get_json(&app, "/api/audits/console?limit=100", Some(&admin)).await;
+    let actions: Vec<&str> = logs["logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|log| log["action"].as_str())
+        .collect();
+    for expected in ["recording_upload", "recording_view", "recording_delete"] {
+        assert!(
+            actions.contains(&expected),
+            "missing {expected}: {actions:?}"
+        );
+    }
 }
