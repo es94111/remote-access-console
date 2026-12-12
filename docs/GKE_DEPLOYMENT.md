@@ -49,8 +49,8 @@ GKE 的 `LoadBalancer` Service 會建立 L4 passthrough Network Load Balancer；
 4. 本專案原始碼：
 
 ```bash
-git clone https://github.com/es94111/RustDesk-_Server.git
-cd RustDesk-_Server
+git clone https://github.com/es94111/remote-access-console.git
+cd remote-access-console
 ```
 
 本教學的 L4 設定使用 `networking.gke.io/l4-regional-external`，需要 GKE `1.33.1-gke.1779000` 以上。新建 Autopilot 叢集通常已符合；既有叢集請先確認版本。
