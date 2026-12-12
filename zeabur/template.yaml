@@ -89,7 +89,7 @@ spec:
       template: PREBUILT_V2
       spec:
         source:
-          image: mysql:8.0.46
+          image: mysql:8.4.13.1
         ports:
           - id: database
             port: 3306

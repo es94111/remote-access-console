@@ -62,6 +62,7 @@ Mac 受控端和 iPhone 控制端的首版建置與實機驗收步驟見 [Apple 
 
 - GKE 用 `kubectl kustomize deploy/gke-managed` 產生受管清單。將覆疊中的 `registry.example.com` 三個映像換成這次建置的私有映像。沿用目前的 `rustdesk-data` PVC 及公開金鑰。確認 `rustdesk-config` 提供 `ID_SERVER`、`API_SERVER`、`HBBS_PUBLIC_KEY` 和 `RELAY_SERVER`。從 Secret `rustdesk-managed-secrets` 提供核心 token，可選填工作站 token。現有 GKE 原始清單可繼續用於 OSS 模式。
 - Zeabur 依 [受管模式設定](../zeabur/managed.md) 使用私有映像與環境變數。
+- GKE 與 Zeabur 範本的 MySQL 皆為 8.4 LTS（8.0 已於 2026 年 4 月 EOL）；既有 8.0 資料卷升級是原地單向、不可降回，升級前先備份。
 - API 在啟動時新增資料表和欄位。需要退回 OSS 模式時，保留升級後的 MySQL 備份與原先的 hbbs 金鑰，讓受控端依照驗收前記錄的版本與伺服器位址重新切換。舊版 OSS 環境無法驗證受控端的連線許可。
 
 ## 身分與寄信
