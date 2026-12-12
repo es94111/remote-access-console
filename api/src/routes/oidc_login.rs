@@ -733,7 +733,7 @@ mod tests {
         let pool = sqlx::MySqlPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
             .await
             .unwrap();
-        crate::db::run_migrations(&pool).await.unwrap();
+        crate::db::run_migrations(&pool, 30).await.unwrap();
         let subject = uuid::Uuid::new_v4().to_string();
         let claims: Claims = serde_json::from_value(json!({
             "iss": "https://idp.example.test",

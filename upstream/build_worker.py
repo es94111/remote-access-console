@@ -341,7 +341,7 @@ def package(source, installer, target, job, output):
                 archive.write(path, str(PurePosixPath("source", "rustdesk", *Path(relative).parts)))
 
 
-def build(job, target, directory):
+def build(job, target, directory, progress=lambda stage, percent: None):
     config = job["config"]
     if target == "macos-arm64" and config.get("minimum_macos") != MACOS_MINIMUM_VERSION:
         raise RuntimeError(f"Mac jobs must request minimum macOS {MACOS_MINIMUM_VERSION}")
@@ -356,12 +356,15 @@ def build(job, target, directory):
     })
     source = directory / "rustdesk"
     checkout("client", source)
+    progress("preparing", 15)
     prepare_client(source, config, target, env)
+    progress("building", 30)
     if target == "windows-x64":
         installer = build_windows(source, config["app_name"], env)
     else:
         installer = build_macos(source, config["app_name"], env)
     output = directory / "managed.zip"
+    progress("packaging", 88)
     package(source, installer, target, job, output)
     return output
 
@@ -380,11 +383,26 @@ def upload_with_retry(origin, token, route, lease, artifact, checksum):
             time.sleep(2 * (retry + 1))
 
 
+def report_progress(origin, token, job, stage, percent):
+    """Best-effort progress/heartbeat; abort if the job was cancelled (403)."""
+    try:
+        request(origin, token, f"{job['id']}/progress", data={"stage": stage, "percent": percent},
+                lease=job["lease"])
+    except urllib.error.HTTPError as error:
+        if error.code == 403:
+            raise RuntimeError("build job was cancelled or lease expired") from error
+    except Exception:
+        pass
+
+
 def run_job(origin, token, job, target):
     try:
+        report_progress(origin, token, job, "preparing", 5)
         with tempfile.TemporaryDirectory(prefix="rustdesk-build-") as temporary:
-            artifact = build(job, target, Path(temporary))
+            artifact = build(job, target, Path(temporary),
+                             progress=lambda stage, percent: report_progress(origin, token, job, stage, percent))
             sha256 = file_hash(artifact)
+            report_progress(origin, token, job, "uploading", 95)
             response = upload_with_retry(origin, token, f"{job['id']}/artifact", job["lease"], artifact, sha256)
             if response["sha256"] != sha256:
                 raise RuntimeError("Uploaded artifact checksum did not match")
@@ -392,7 +410,9 @@ def run_job(origin, token, job, target):
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.CalledProcessError) as error:
         print(f"Build {job['id']} failed: {error}", file=sys.stderr, flush=True)
         try:
-            request(origin, token, f"{job['id']}/failure", lease=job["lease"])
+            request(origin, token, f"{job['id']}/failure",
+                    data={"detail": f"{type(error).__name__}: {error}"[:512]},
+                    lease=job["lease"])
         except OSError as report_error:
             print(f"Unable to report failure: {report_error}", file=sys.stderr, flush=True)
         return False

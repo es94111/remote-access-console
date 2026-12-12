@@ -44,7 +44,7 @@ const NAV: NavItem[] = [
   { to: '/alarm-rules', label: '告警規則', icon: 'alert', perm: 'alerts:manage' },
   { to: '/invites', label: '邀請', icon: 'mail', perm: 'users:invite' },
   { to: '/account-security', label: '帳號安全', icon: 'shield', perm: '' },
-  { to: '/client-builds', label: '原生安裝檔', icon: 'system', perm: 'client-builds:manage' },
+  { to: '/client-builds', label: '用戶端產生器', icon: 'system', perm: 'client-builds:manage' },
   { to: '/settings', label: '設定', icon: 'settings', perm: 'settings:view' },
 ];
 

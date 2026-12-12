@@ -239,7 +239,7 @@ pub(crate) fn perm_catalog() -> Vec<PermGroup> {
         },
         PermGroup {
             key: "client-builds",
-            label: "原生安裝檔",
+            label: "用戶端產生器",
             perms: vec![Perm {
                 key: "client-builds:manage",
                 label: "申請建置與下載簽署安裝檔",

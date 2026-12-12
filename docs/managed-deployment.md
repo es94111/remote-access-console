@@ -91,7 +91,7 @@ Nginx 終止 TLS 時同理在 `/ws/id`、`/ws/relay` 兩個 location 以 `proxy_
 
 ## 原生簽署工作站
 
-1. API 配置 `RUSTDESK_BUILD_TOKEN` 與持久化的 `RUSTDESK_ARTIFACT_DIR`。主控台使用「原生安裝檔」的建置權限。每筆工作固定當時的品牌、ID Server、API Server 和 hbbs 公開金鑰。品牌圖示採 PNG，輸入尺寸上限為 2048 × 2048。
+1. API 配置 `RUSTDESK_BUILD_TOKEN` 與持久化的 `RUSTDESK_ARTIFACT_DIR`（選填 `RUSTDESK_BUILD_RETENTION_DAYS` 保留天數預設 30、`RUSTDESK_BUILD_QUOTA_BYTES` 總容量上限預設 10 GiB）。主控台「用戶端產生器」使用 `client-builds:manage` 權限：送出前預覽品牌與伺服器設定、名稱可覆寫，建置進度與失敗原因即時顯示，可取消／重試／刪除，安裝檔逾期自動清理。每筆工作固定當時的品牌、ID Server、API Server 和 hbbs 公開金鑰。品牌圖示採 PNG，輸入尺寸上限為 2048 × 2048。操作與協定細節見 [CLIENT_BUILDER.md](CLIENT_BUILDER.md)。
 2. 對工作站提供專用的 **私有 HTTPS** 入口，將 `/api/internal/client-builds/*` 轉發給 API，支援最多 600 MiB 的串流上傳和最多 300 秒的請求。主控台的公開反向代理封鎖 `/api/internal/`。工作站不需要 `RUSTDESK_CORE_TOKEN`。
 3. 準備 Windows x64 或 Apple Silicon 工作站，使用 Python 3.11 以上、Git、Pillow（有品牌 PNG 時）、原生 Rust 和 vcpkg。依鎖定的原始碼準備 vcpkg 相依套件、Flutter SDK、`cargo-expand 1.0.95` 與 `flutter_rust_bridge_codegen 1.80.1`（啟用 `uuid`）。Windows 的 Flutter 3.24.5 需套用上游的下拉選單修補。Mac 工作站需將 GNU sed 放在 PATH 前方，並準備 CocoaPods 和 create-dmg。[鎖定的 RustDesk 上游工作流程](https://github.com/rustdesk/rustdesk/blob/c8fcee54fa301850cbe22190e0c2dc38ba4f67bf/.github/workflows/flutter-build.yml)
 4. 依平台配置憑證，從各原生工作站執行 `python3 upstream/build_worker.py`，或用 `--once` 只取一個工作。

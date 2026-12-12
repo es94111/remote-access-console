@@ -59,6 +59,9 @@ async fn run_server() -> anyhow::Result<()> {
     tokio::spawn(rustdesk_api::routes::recordings::maintenance_loop(
         state.clone(),
     ));
+    tokio::spawn(rustdesk_api::routes::client_builds::maintenance_loop(
+        state.clone(),
+    ));
     if cfg
         .core_token
         .as_ref()

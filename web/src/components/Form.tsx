@@ -93,6 +93,7 @@ export function CheckField({ label, hint, ...rest }: CheckFieldProps) {
 
 interface SubmitButtonProps {
   loading?: boolean;
+  disabled?: boolean;
   children: ReactNode;
   loadingText?: string;
   block?: boolean;
@@ -101,9 +102,9 @@ interface SubmitButtonProps {
 }
 
 /** 送出中停用按鈕並顯示進度，避免重複提交。 */
-export function SubmitButton({ loading, children, loadingText = '處理中…', block, form }: SubmitButtonProps) {
+export function SubmitButton({ loading, disabled, children, loadingText = '處理中…', block, form }: SubmitButtonProps) {
   return (
-    <button type="submit" form={form} className={`btn btn--primary${block ? ' btn--block' : ''}`} disabled={loading}>
+    <button type="submit" form={form} className={`btn btn--primary${block ? ' btn--block' : ''}`} disabled={loading || disabled}>
       {loading && <span className="btn__spinner" aria-hidden="true" />}
       {loading ? loadingText : children}
     </button>
