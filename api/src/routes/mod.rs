@@ -186,6 +186,8 @@ pub struct AppState {
     pub(crate) build_storage: Option<client_builds::BuildStorage>,
     /// 錄影並行上傳上限（防多支大檔同時 spool 塞爆磁碟）
     pub(crate) recording_uploads: std::sync::Arc<tokio::sync::Semaphore>,
+    /// 用戶端安裝包並行上傳上限（防多路 spool 塞爆磁碟）
+    pub(crate) build_uploads: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
 impl AppState {
@@ -204,6 +206,7 @@ impl AppState {
             core_token,
             build_storage,
             recording_uploads: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
+            build_uploads: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
         }
     }
 }
@@ -261,8 +264,24 @@ pub fn build_router(state: AppState) -> axum::Router {
             get(client_builds::list).post(client_builds::create),
         )
         .route(
+            "/api/admin/client-builds/preview",
+            get(client_builds::preview),
+        )
+        .route(
             "/api/admin/client-builds/{id}/download",
             get(client_builds::download),
+        )
+        .route(
+            "/api/admin/client-builds/{id}/cancel",
+            post(client_builds::cancel),
+        )
+        .route(
+            "/api/admin/client-builds/{id}/retry",
+            post(client_builds::retry),
+        )
+        .route(
+            "/api/admin/client-builds/{id}",
+            delete(client_builds::delete_build),
         )
         .route(
             "/api/internal/client-builds/claim",
@@ -275,6 +294,10 @@ pub fn build_router(state: AppState) -> axum::Router {
         .route(
             "/api/internal/client-builds/{id}/failure",
             post(client_builds::failure),
+        )
+        .route(
+            "/api/internal/client-builds/{id}/progress",
+            post(client_builds::progress),
         )
         .route("/api/devices/cli", post(client::devices_cli))
         .route("/api/devices/deploy", post(client::devices_deploy))

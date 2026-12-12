@@ -36,6 +36,10 @@ pub struct Config {
     pub core_token: Option<String>,
     pub build_token: Option<String>,
     pub artifact_dir: Option<std::path::PathBuf>,
+    /// 用戶端安裝檔保留天數（RUSTDESK_BUILD_RETENTION_DAYS，預設 30；0 = 不自動過期）
+    pub build_retention_days: i64,
+    /// 用戶端安裝檔總容量上限 bytes（RUSTDESK_BUILD_QUOTA_BYTES，預設 10 GiB；0 = 不限）
+    pub build_quota_bytes: u64,
     /// 錄影儲存目錄（RUSTDESK_RECORDING_DIR，預設 /data/recordings；須為絕對路徑）
     pub recording_dir: std::path::PathBuf,
 }
@@ -91,6 +95,22 @@ impl Config {
             core_token: env::var("RUSTDESK_CORE_TOKEN").ok(),
             build_token: env::var("RUSTDESK_BUILD_TOKEN").ok(),
             artifact_dir: env::var_os("RUSTDESK_ARTIFACT_DIR").map(Into::into),
+            build_retention_days: match env::var("RUSTDESK_BUILD_RETENTION_DAYS") {
+                Ok(value) => value
+                    .trim()
+                    .parse::<i64>()
+                    .map(|days| days.clamp(0, 3650))
+                    .map_err(|_| {
+                        anyhow::anyhow!("RUSTDESK_BUILD_RETENTION_DAYS 必須為 0–3650 的整數天數")
+                    })?,
+                Err(_) => 30,
+            },
+            build_quota_bytes: match env::var("RUSTDESK_BUILD_QUOTA_BYTES") {
+                Ok(value) => value.trim().parse::<u64>().map_err(|_| {
+                    anyhow::anyhow!("RUSTDESK_BUILD_QUOTA_BYTES 必須為非負整數 bytes")
+                })?,
+                Err(_) => 10 * 1024 * 1024 * 1024,
+            },
             recording_dir: env::var_os("RUSTDESK_RECORDING_DIR")
                 .map(Into::into)
                 .unwrap_or_else(|| "/data/recordings".into()),

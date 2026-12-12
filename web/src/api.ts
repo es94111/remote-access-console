@@ -662,10 +662,27 @@ export const api = {
 
   // 自訂用戶端設定下載
   listClientBuilds() {
-    return request<{ configured: boolean; builds: ClientBuild[] }>('/admin/client-builds');
+    return request<{ configured: boolean; builds: ClientBuild[]; retention_days: number; quota_bytes: number; usage_bytes: number }>('/admin/client-builds');
   },
-  createClientBuild(platform: ClientBuildPlatform) {
-    return request<{ id: string }>('/admin/client-builds', { method: 'POST', body: JSON.stringify({ platform }) });
+  previewClientBuild(platform: ClientBuildPlatform, appName: string) {
+    const params = new URLSearchParams({ platform });
+    if (appName.trim()) params.set('app_name', appName.trim());
+    return request<ClientBuildPreview>(`/admin/client-builds/preview?${params.toString()}`);
+  },
+  createClientBuild(platform: ClientBuildPlatform, appName = '') {
+    return request<{ id: string }>('/admin/client-builds', {
+      method: 'POST',
+      body: JSON.stringify({ platform, ...(appName.trim() ? { app_name: appName.trim() } : {}) }),
+    });
+  },
+  cancelClientBuild(id: string) {
+    return request<{ id: string; status: string }>(`/admin/client-builds/${encodeURIComponent(id)}/cancel`, { method: 'POST', body: '{}' });
+  },
+  retryClientBuild(id: string) {
+    return request<{ id: string }>(`/admin/client-builds/${encodeURIComponent(id)}/retry`, { method: 'POST', body: '{}' });
+  },
+  deleteClientBuild(id: string) {
+    return request<unknown>(`/admin/client-builds/${encodeURIComponent(id)}`, { method: 'DELETE' });
   },
   async downloadClientBuild(id: string) {
     const token = getToken();
@@ -950,13 +967,35 @@ export type ClientBuildPlatform = 'windows-x64' | 'macos-arm64';
 export interface ClientBuild {
   id: string;
   platform: ClientBuildPlatform | 'macos-x64';
-  status: 'queued' | 'building' | 'ready' | 'failed';
+  status: 'queued' | 'building' | 'ready' | 'failed' | 'cancelled' | 'expired';
   app_name: string;
+  requested_by: number;
+  attempts: number;
+  progress_stage: string | null;
+  progress_percent: number | null;
   created_at: string;
   finished_at: string | null;
+  expires_at: string | null;
   sha256: string | null;
   size_bytes: number | null;
+  download_count: number;
   failure: string | null;
+  failure_detail: string | null;
+}
+export interface ClientBuildPreview {
+  configured: boolean;
+  platform: ClientBuildPlatform;
+  app_name: string;
+  has_logo: boolean;
+  logo_data: string;
+  id_server: string;
+  api_server: string;
+  key_fingerprint: string;
+  minimum_macos: string | null;
+  retention_days: number;
+  quota_bytes: number;
+  usage_bytes: number;
+  warnings: string[];
 }
 export interface RelayGeoipStatus {
   available: boolean;

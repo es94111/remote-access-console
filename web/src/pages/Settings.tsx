@@ -508,7 +508,7 @@ export default function Settings() {
                 </div>
                 <input
                   type="file"
-                  accept="image/png,image/jpeg,image/svg+xml"
+                  accept="image/png,image/jpeg,image/webp,image/gif"
                   className="input"
                   onChange={(e) => {
                     const file = e.target.files?.[0];
@@ -531,7 +531,7 @@ export default function Settings() {
                   </button>
                 )}
               </div>
-              <p className="field__hint">建議 ≤ 64×64 PNG/SVG，≤ 100KB。會以 data URI 存入設定，不需額外檔案空間。</p>
+              <p className="field__hint">建議 ≤ 64×64 PNG，≤ 100KB（不接受 SVG；用戶端建置僅支援 PNG）。會以 data URI 存入設定，不需額外檔案空間。</p>
             </div>
             <Field label="主題色" value={branding.primary_color} onChange={(e) => setBranding({ ...branding, primary_color: e.target.value })} placeholder="#2563eb" hint="套用到按鈕、連結等 accent；留空則使用預設。" mono />
             <div className="row" style={{ alignItems: 'center', gap: 'var(--space-3)' }}>

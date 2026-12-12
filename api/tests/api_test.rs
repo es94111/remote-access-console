@@ -44,6 +44,8 @@ async fn test_app_with(configure: impl FnOnce(&mut Config)) -> axum::Router {
         core_token: None,
         build_token: None,
         artifact_dir: None,
+        build_retention_days: 30,
+        build_quota_bytes: 10 * 1024 * 1024 * 1024,
         recording_dir: "/tmp/test-recordings".into(),
     };
     configure(&mut cfg);
@@ -4672,6 +4674,299 @@ async fn client_build_queue_claim_upload_and_download() {
     assert_eq!(rebuilt["id"], arm_building.to_string());
     assert_eq!(rebuilt["config"]["minimum_macos"], "27.2");
     assert_ne!(rebuilt["lease"], old_lease.to_string());
+}
+
+#[tokio::test]
+async fn client_builder_ux_preview_progress_cancel_retry_delete_and_limits() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    const WORKER: &str = "test-only-client-builder-token-long-enough";
+    let dir = tempfile::tempdir().unwrap();
+    let app = test_app_with(|config| {
+        config.build_token = Some(WORKER.into());
+        config.artifact_dir = Some(dir.path().to_owned());
+        config.id_server = "id.example.invalid:21116".into();
+        config.api_server = "https://desk.example.invalid".into();
+        config.hbbs_public_key = STANDARD.encode(
+            ed25519_dalek::SigningKey::from_bytes(&[23; 32])
+                .verifying_key()
+                .as_bytes(),
+        );
+    })
+    .await;
+    let admin = get_admin_token(&app).await;
+
+    // 未授權：一律 401；無權限使用者 403。
+    for (method_path, body) in [
+        (
+            "/api/admin/client-builds",
+            json!({"platform":"windows-x64"}),
+        ),
+        (
+            "/api/admin/client-builds/preview?platform=windows-x64",
+            json!({}),
+        ),
+    ] {
+        let status = if method_path.contains("preview") {
+            get_json(&app, method_path, None).await.0
+        } else {
+            post_json(&app, method_path, None, body).await.0
+        };
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{method_path}");
+    }
+    create_user(&app, &admin, "builder-noperm", "password123").await;
+    let (_, login) = post_json(
+        &app,
+        "/api/admin/login",
+        None,
+        json!({"username":"builder-noperm","password":"password123"}),
+    )
+    .await;
+    let noperm = login["access_token"].as_str().unwrap();
+    assert_eq!(
+        post_json(
+            &app,
+            "/api/admin/client-builds",
+            Some(noperm),
+            json!({"platform":"windows-x64"})
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        get_json(&app, "/api/admin/client-builds", Some(noperm))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+
+    // 預覽：帶入伺服器設定與指紋，無警告。
+    let (status, preview) = get_json(
+        &app,
+        "/api/admin/client-builds/preview?platform=windows-x64",
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["id_server"], "id.example.invalid:21116");
+    assert_eq!(preview["api_server"], "https://desk.example.invalid");
+    assert_eq!(preview["key_fingerprint"].as_str().unwrap().len(), 16);
+    assert!(preview["warnings"].as_array().unwrap().is_empty());
+
+    // 注入字串品牌名稱一律 400。
+    for name in ["../evil", "a;rm -rf", "a$(id)", "-flag", "CON", "a..b"] {
+        assert_eq!(
+            post_json(
+                &app,
+                "/api/admin/client-builds",
+                Some(&admin),
+                json!({"platform":"windows-x64","app_name":name})
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST,
+            "{name} 應被拒"
+        );
+    }
+
+    // 建立（含名稱覆寫）→ 重複進行中工作被拒 → 取消 → 工作站領不到。
+    let (status, created) = post_json(
+        &app,
+        "/api/admin/client-builds",
+        Some(&admin),
+        json!({"platform":"windows-x64","app_name":"My Desk"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{created}");
+    let id = created["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        post_json(
+            &app,
+            "/api/admin/client-builds",
+            Some(&admin),
+            json!({"platform":"windows-x64","app_name":"My Desk"})
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    // 進行中不可刪除、不可重試。
+    assert_eq!(
+        delete_json(
+            &app,
+            &format!("/api/admin/client-builds/{id}"),
+            Some(&admin)
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        post_json(
+            &app,
+            &format!("/api/admin/client-builds/{id}/retry"),
+            Some(&admin),
+            json!({})
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    let (status, cancelled) = post_json(
+        &app,
+        &format!("/api/admin/client-builds/{id}/cancel"),
+        Some(&admin),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{cancelled}");
+    assert_eq!(
+        post_json(
+            &app,
+            "/api/internal/client-builds/claim",
+            Some(WORKER),
+            json!({"platform":"windows-x64"})
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+
+    // 重試已取消工作 → 新紀錄 → 領取 → 進度回報（錯誤 lease／階段被拒）。
+    let (status, retried) = post_json(
+        &app,
+        &format!("/api/admin/client-builds/{id}/retry"),
+        Some(&admin),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{retried}");
+    let retry_id = retried["id"].as_str().unwrap().to_string();
+    assert_ne!(retry_id, id);
+    let (status, job) = post_json(
+        &app,
+        "/api/internal/client-builds/claim",
+        Some(WORKER),
+        json!({"platform":"windows-x64"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{job}");
+    assert_eq!(job["config"]["app_name"], "My Desk");
+    let lease = job["lease"].as_str().unwrap().to_string();
+    let progress = |lease: &str, body: Value| {
+        let app = app.clone();
+        let lease = lease.to_string();
+        let retry_id = retry_id.clone();
+        async move {
+            let request = Request::builder()
+                .method("POST")
+                .uri(format!("/api/internal/client-builds/{retry_id}/progress"))
+                .header("authorization", format!("Bearer {WORKER}"))
+                .header("x-build-lease", lease)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            app.oneshot(request).await.unwrap().status()
+        }
+    };
+    assert_eq!(
+        progress(
+            &uuid::Uuid::new_v4().to_string(),
+            json!({"stage":"building","percent":30})
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        progress(&lease, json!({"stage":"pwned","percent":30})).await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        progress(&lease, json!({"stage":"building","percent":101})).await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        progress(&lease, json!({"stage":"building","percent":30})).await,
+        StatusCode::NO_CONTENT
+    );
+    let (_, list) = get_json(&app, "/api/admin/client-builds", Some(&admin)).await;
+    let row = list["builds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == retry_id)
+        .unwrap();
+    assert_eq!(row["status"], "building");
+    assert_eq!(row["progress_stage"], "building");
+    assert_eq!(row["progress_percent"], 30);
+
+    // 失敗回報含說明（token 樣式字串被遮蔽）→ 清單可見 → 刪除。
+    let request = Request::builder()
+        .method("POST")
+        .uri(format!("/api/internal/client-builds/{retry_id}/failure"))
+        .header("authorization", format!("Bearer {WORKER}"))
+        .header("x-build-lease", &lease)
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({"detail":"signtool failed Bearer abcdefghijklmnopqrstuvwxyz0123456789"})
+                .to_string(),
+        ))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(request).await.unwrap().status(),
+        StatusCode::NO_CONTENT
+    );
+    let (_, list) = get_json(&app, "/api/admin/client-builds", Some(&admin)).await;
+    let row = list["builds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == retry_id)
+        .unwrap();
+    assert_eq!(row["status"], "failed");
+    assert_eq!(row["failure"], "worker_failed");
+    let detail = row["failure_detail"].as_str().unwrap();
+    assert!(detail.contains("signtool failed"), "{detail}");
+    assert!(
+        !detail.contains("abcdefghijklmnopqrstuvwxyz0123456789"),
+        "{detail}"
+    );
+    assert_eq!(
+        delete_json(
+            &app,
+            &format!("/api/admin/client-builds/{retry_id}"),
+            Some(&admin)
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+
+    // 佇列上限：同一使用者最多 3 個進行中。
+    for index in 0..3 {
+        assert_eq!(
+            post_json(
+                &app,
+                "/api/admin/client-builds",
+                Some(&admin),
+                json!({"platform":"windows-x64","app_name":format!("Desk {index}")})
+            )
+            .await
+            .0,
+            StatusCode::ACCEPTED
+        );
+    }
+    assert_eq!(
+        post_json(
+            &app,
+            "/api/admin/client-builds",
+            Some(&admin),
+            json!({"platform":"macos-arm64","app_name":"Desk Overflow"})
+        )
+        .await
+        .0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
 }
 
 #[tokio::test]

@@ -18,6 +18,27 @@ const K_LOGIN_SUBTITLE: &str = "branding_login_subtitle";
 /// logo data URI 最大長度（base64，約對應 ~75KB 圖檔）。
 const LOGO_MAX_BYTES: usize = 100_000;
 
+/// 驗證 logo data URI：格式白名單 + base64 可解 + 魔術位元組相符。
+fn valid_logo_data_uri(logo: &str) -> bool {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let Some((mime, data)) = logo
+        .strip_prefix("data:")
+        .and_then(|rest| rest.split_once(";base64,"))
+    else {
+        return false;
+    };
+    let Ok(bytes) = STANDARD.decode(data) else {
+        return false;
+    };
+    match mime {
+        "image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "image/jpeg" => bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
+        "image/gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
+        "image/webp" => bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP",
+        _ => false,
+    }
+}
+
 /// 公開品牌設定（登入頁與前端啟動時讀取，無需登入）。
 #[derive(Serialize)]
 pub struct BrandingPublic {
@@ -68,6 +89,12 @@ pub async fn public_branding(
     let logo_url = get_setting(&state.pool, K_LOGO_DATA)
         .await
         .unwrap_or_default();
+    // 舊資料若為 SVG 等不合規格式，公開端點不再回傳（管理端仍可讀取更換）。
+    let logo_url = if logo_url.is_empty() || valid_logo_data_uri(&logo_url) {
+        logo_url
+    } else {
+        String::new()
+    };
     let primary_color = get_setting(&state.pool, K_PRIMARY_COLOR)
         .await
         .unwrap_or_default();
@@ -122,9 +149,12 @@ pub async fn set_branding(
                 logo.len()
             )));
         }
-        // 僅接受 data URI（image/*）；允許空字串代表清空
-        if !logo.is_empty() && !logo.starts_with("data:image/") {
-            return Err(ApiError::bad_request("logo 必須為圖片 data URI"));
+        // 僅接受點陣圖 data URI 並驗證魔術位元組；SVG 可夾帶 script，
+        // 一律拒絕，避免儲存型 XSS。允許空字串代表清空。
+        if !logo.is_empty() && !valid_logo_data_uri(logo) {
+            return Err(ApiError::bad_request(
+                "logo 必須為 PNG／JPEG／WebP／GIF 圖片 data URI（不接受 SVG）",
+            ));
         }
         set_setting(&state.pool, K_LOGO_DATA, logo).await?;
     }

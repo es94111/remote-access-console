@@ -13,7 +13,7 @@ pub async fn init_pool(cfg: &Config) -> anyhow::Result<MySqlPool> {
         .await?;
 
     // 執行內建 SQL 遷移（建表）
-    run_migrations(&pool).await?;
+    run_migrations(&pool, cfg.build_retention_days).await?;
 
     // 確保初始管理員存在
     ensure_admin(&pool, cfg).await?;
@@ -26,7 +26,10 @@ pub async fn seed_admin(pool: &MySqlPool, cfg: &Config) -> anyhow::Result<()> {
     ensure_admin(pool, cfg).await
 }
 
-pub(crate) async fn run_migrations(pool: &MySqlPool) -> anyhow::Result<()> {
+pub(crate) async fn run_migrations(
+    pool: &MySqlPool,
+    build_retention_days: i64,
+) -> anyhow::Result<()> {
     sqlx::query(
         r#"
         CREATE TABLE IF NOT EXISTS users (
@@ -740,7 +743,7 @@ pub(crate) async fn run_migrations(pool: &MySqlPool) -> anyhow::Result<()> {
         "ADD COLUMN controller_via VARCHAR(16) NOT NULL DEFAULT 'native'",
     )
     .await?;
-    crate::routes::client_builds::migrate(pool).await?;
+    crate::routes::client_builds::migrate(pool, build_retention_days).await?;
     crate::routes::recordings::migrate(pool).await?;
     if sqlx::query_scalar::<_, String>(
         "SELECT svalue FROM settings WHERE skey = 'audit_snapshot_migration_v1'",
