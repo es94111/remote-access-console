@@ -4,7 +4,7 @@ Mac 是受控端，交付一份 Apple Silicon `arm64` DMG，適用於 M1 或更�
 
 ## 建置工作站
 
-準備一台 Apple Silicon Mac，安裝 Xcode 27.2 與對應的 macOS、iOS SDK、Flutter 3.44.9、Rust 1.99.1、Python 3.11 以上、Pillow、CocoaPods、CMake、Ninja、NASM、Yasm 與 pkg-config。把 GNU sed 的 `gnubin` 放在 PATH 前方，並將 `VCPKG_ROOT` 指向已完成 bootstrap 的 vcpkg 工作目錄。建置採用 RustDesk 1.5.3 鎖定的 vcpkg 基準 `9e593bb18ea69cc5095e012465dcd675a822ed0d`。Mac 另需 create-dmg。[Xcode 支援版本](https://developer.apple.com/xcode/system-requirements/) · [鎖定的 RustDesk 建置環境](https://github.com/rustdesk/rustdesk/blob/95cca3f661f635b3cc85c04935fe8d96d8f432ef/.github/workflows/flutter-build.yml)
+準備一台 Apple Silicon Mac，安裝 Xcode 27.2 與對應的 macOS、iOS SDK、Flutter 3.44.9、Rust 1.99.1、Python 3.11 以上、Pillow、CocoaPods、CMake、Ninja、NASM、Yasm 與 pkg-config。把 GNU sed 的 `gnubin` 放在 PATH 前方，並將 `VCPKG_ROOT` 指向已完成 bootstrap 的 vcpkg 工作目錄。建置採用 RustDesk 1.5.5 鎖定的 vcpkg 基準 `9e593bb18ea69cc5095e012465dcd675a822ed0d`。Mac 另需 create-dmg。[Xcode 支援版本](https://developer.apple.com/xcode/system-requirements/) · [鎖定的 RustDesk 建置環境](https://github.com/rustdesk/rustdesk/blob/c8fcee54fa301850cbe22190e0c2dc38ba4f67bf/.github/workflows/flutter-build.yml)
 
 ```sh
 rustup target add aarch64-apple-ios

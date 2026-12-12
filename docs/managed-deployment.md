@@ -7,7 +7,7 @@
 > 部署時請確認該路徑可被連線使用者存取，不要以防火牆或反向代理封鎖。
 
 
-受控端使用本專案建置的 RustDesk 1.5.3。控制端可沿用官方 RustDesk 1.5.3，設定同一組 ID Server、HTTPS API Server 和 hbbs 公開金鑰後登入。受管模式使用 UDP 向 hbbs 註冊並傳送心跳，遠端連線使用 TCP P2P 或受管 hbbr 的 TCP 中繼。未登入的操作者僅能連到明確勾選訪客存取的設備。
+受控端使用本專案建置的 RustDesk 1.5.5。控制端可沿用官方 RustDesk 1.5.5，設定同一組 ID Server、HTTPS API Server 和 hbbs 公開金鑰後登入。受管模式使用 UDP 向 hbbs 註冊並傳送心跳，遠端連線使用 TCP P2P 或受管 hbbr 的 TCP 中繼。未登入的操作者僅能連到明確勾選訪客存取的設備。
 
 ## Docker Compose 測試環境
 
@@ -44,7 +44,7 @@ docker compose -p rustdesk-wire-check -f upstream/tests/compose.yaml up --build 
 
 1. API 配置 `RUSTDESK_BUILD_TOKEN` 與持久化的 `RUSTDESK_ARTIFACT_DIR`。主控台使用「原生安裝檔」的建置權限。每筆工作固定當時的品牌、ID Server、API Server 和 hbbs 公開金鑰。品牌圖示採 PNG，輸入尺寸上限為 2048 × 2048。
 2. 對工作站提供專用的 **私有 HTTPS** 入口，將 `/api/internal/client-builds/*` 轉發給 API，支援最多 600 MiB 的串流上傳和最多 300 秒的請求。主控台的公開反向代理封鎖 `/api/internal/`。工作站不需要 `RUSTDESK_CORE_TOKEN`。
-3. 準備 Windows x64 或 Apple Silicon 工作站，使用 Python 3.11 以上、Git、Pillow（有品牌 PNG 時）、原生 Rust 和 vcpkg。依鎖定的原始碼準備 vcpkg 相依套件、Flutter SDK、`cargo-expand 1.0.95` 與 `flutter_rust_bridge_codegen 1.80.1`（啟用 `uuid`）。Windows 的 Flutter 3.24.5 需套用上游的下拉選單修補。Mac 工作站需將 GNU sed 放在 PATH 前方，並準備 CocoaPods 和 create-dmg。[鎖定的 RustDesk 上游工作流程](https://github.com/rustdesk/rustdesk/blob/95cca3f661f635b3cc85c04935fe8d96d8f432ef/.github/workflows/flutter-build.yml)
+3. 準備 Windows x64 或 Apple Silicon 工作站，使用 Python 3.11 以上、Git、Pillow（有品牌 PNG 時）、原生 Rust 和 vcpkg。依鎖定的原始碼準備 vcpkg 相依套件、Flutter SDK、`cargo-expand 1.0.95` 與 `flutter_rust_bridge_codegen 1.80.1`（啟用 `uuid`）。Windows 的 Flutter 3.24.5 需套用上游的下拉選單修補。Mac 工作站需將 GNU sed 放在 PATH 前方，並準備 CocoaPods 和 create-dmg。[鎖定的 RustDesk 上游工作流程](https://github.com/rustdesk/rustdesk/blob/c8fcee54fa301850cbe22190e0c2dc38ba4f67bf/.github/workflows/flutter-build.yml)
 4. 依平台配置憑證，從各原生工作站執行 `python3 upstream/build_worker.py`，或用 `--once` 只取一個工作。
 
 | 平台 | SDK | 簽署工作站環境變數 |

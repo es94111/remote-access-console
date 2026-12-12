@@ -1,6 +1,6 @@
 # Rust API 伺服器 - 多階段建置
 # 階段 1: 編譯
-FROM rust:1.100.0-trixie AS builder
+FROM rust:1.100.1-trixie AS builder
 WORKDIR /build
 # 先複製 Cargo 檔以利用快取
 COPY Cargo.toml Cargo.lock ./
