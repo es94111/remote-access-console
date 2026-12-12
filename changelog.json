@@ -1,6 +1,30 @@
 {
-  "currentVersion": "0.16.2",
+  "currentVersion": "0.17.0",
   "releases": [
+    {
+      "version": "0.17.0",
+      "date": "2026-12-12",
+      "title": "受管模式 Web Client 與 WSS 支援",
+      "type": "new",
+      "changes": [
+        {
+          "tag": "new",
+          "text": "受管模式新增 Web Client 經 WSS 連線：Web 連線與原生控制端共用同一套身分、ACL、設備停用、控制角色、工作階段中斷與審計授權路徑，活動連線與審計會標示 Web 來源。"
+        },
+        {
+          "tag": "improved",
+          "text": "受管 WebSocket 採 fail-closed：未設定至少 32 字元的 RUSTDESK_MANAGED_WS_SECRET 時完全關閉，啟用後只接受 TLS 終止反向代理注入正確密鑰與真實 IP 的連線；明文 WS 埠與 web 埠改綁 loopback，不得對外公開。"
+        },
+        {
+          "tag": "improved",
+          "text": "補齊 AGPL 原始碼提供、授權標示與商標聲明，管理介面新增法律聲明。"
+        },
+        {
+          "tag": "improved",
+          "text": "升級相依套件至最新穩定版（上游用戶端 1.5.5、Rust 與 Node 工具鏈等），GKE／Zeabur 範本 MySQL 由已停止維護的 8.0 升至 8.4.13.1；舊 8.0 資料卷升級為單向，升級前請先備份。"
+        }
+      ]
+    },
     {
       "version": "0.16.2",
       "date": "2026-11-30",
