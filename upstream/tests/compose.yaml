@@ -42,6 +42,7 @@ services:
     environment: &core
       RUSTDESK_MANAGED_MODE: "1"
       RUSTDESK_CORE_API: http://api:21114
+      RUSTDESK_MANAGED_WS_SECRET: wire-test-managed-ws-secret-0123456789
       RUSTDESK_CORE_TOKEN: fixture-only-wire-core-token-at-least-32
     volumes:
       - keys:/root

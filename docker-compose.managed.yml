@@ -5,18 +5,32 @@ services:
     pull_policy: build
     build:
       context: ./upstream
+    # Managed WebSocket (Web Client) is only reachable through the WSS
+    # reverse proxy on this host; never publish the plain WS ports.
+    ports: !override
+      - "21115:21115"
+      - "21116:21116"
+      - "21116:21116/udp"
+      - "127.0.0.1:21118:21118"
     environment:
       RUSTDESK_MANAGED_MODE: "1"
       RUSTDESK_CORE_API: http://api:21114
+      RUSTDESK_MANAGED_WS_SECRET: ${RUSTDESK_MANAGED_WS_SECRET:-}
+      RUSTDESK_MANAGED_WS_ORIGINS: ${RUSTDESK_MANAGED_WS_ORIGINS:-}
       RUSTDESK_CORE_TOKEN: ${RUSTDESK_CORE_TOKEN:?請設定受管連線核心的私密權杖}
   hbbr:
     image: rustdesk-managed-core:local
     pull_policy: never
     command: ["hbbr", "-k", "${HBBS_PUBLIC_KEY:?請使用既有 hbbs 的公開金鑰}"]
     volumes: !reset []
+    ports: !override
+      - "21117:21117"
+      - "127.0.0.1:21119:21119"
     environment:
       RUSTDESK_MANAGED_MODE: "1"
       RUSTDESK_CORE_API: http://api:21114
+      RUSTDESK_MANAGED_WS_SECRET: ${RUSTDESK_MANAGED_WS_SECRET:-}
+      RUSTDESK_MANAGED_WS_ORIGINS: ${RUSTDESK_MANAGED_WS_ORIGINS:-}
       RUSTDESK_CORE_TOKEN: ${RUSTDESK_CORE_TOKEN:?請設定受管連線核心的私密權杖}
       RUSTDESK_RELAY_PUBLIC_HOST: ${RUSTDESK_RELAY_PUBLIC_HOST:?請設定用戶端可連線的中繼位址}
     depends_on:
@@ -32,3 +46,8 @@ services:
       RUSTDESK_ARTIFACT_DIR: /data/managed-builds
     volumes:
       - ./data/managed-builds:/data/managed-builds
+  web:
+    # The console and API must only be reachable through the TLS-terminating
+    # proxy on this host, never as plain HTTP on the network.
+    ports: !override
+      - "127.0.0.1:8080:80"

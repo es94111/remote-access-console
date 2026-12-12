@@ -10,12 +10,15 @@ index 8da29a2..96f3f62 100644
  mod database;
 diff --git a/src/managed_core.rs b/src/managed_core.rs
 new file mode 100644
-index 0000000..0b75eae
+index 0000000..de070ad
 --- /dev/null
 +++ b/src/managed_core.rs
-@@ -0,0 +1,169 @@
+@@ -0,0 +1,435 @@
++use std::collections::{HashMap, VecDeque};
 +use std::net::{IpAddr, SocketAddr};
-+use std::time::Duration;
++use std::sync::atomic::{AtomicU32, Ordering};
++use std::sync::Mutex;
++use std::time::{Duration, Instant};
 +
 +use hbb_common::bytes::Bytes;
 +use hbb_common::protobuf::{Message, UnknownValueRef};
@@ -79,18 +82,55 @@ index 0000000..0b75eae
 +    Ok(result["managed"] == true)
 +}
 +
++/// Per-source-IP attempt budget for managed authorization calls. A legit
++/// controller retries a handful of times per connection; anything beyond
++/// this is credential guessing or session spam against the API.
++fn attempt_allowed(kind: &'static str, ip: IpAddr, limit: usize) -> bool {
++    static ATTEMPTS: once_cell::sync::Lazy<Mutex<HashMap<(&'static str, IpAddr), VecDeque<Instant>>>> =
++        once_cell::sync::Lazy::new(Default::default);
++    let now = Instant::now();
++    let mut attempts = ATTEMPTS.lock().unwrap();
++    if attempts.len() > 10_000 {
++        attempts.retain(|_, times| {
++            times
++                .back()
++                .is_some_and(|last| now.duration_since(*last) < Duration::from_secs(60))
++        });
++    }
++    let times = attempts.entry((kind, ip)).or_default();
++    while times
++        .front()
++        .is_some_and(|first| now.duration_since(*first) >= Duration::from_secs(60))
++    {
++        times.pop_front();
++    }
++    if times.len() >= limit {
++        return false;
++    }
++    times.push_back(now);
++    true
++}
++
 +pub(crate) async fn authorize(
 +    target: &str,
 +    token: &str,
 +    source: SocketAddr,
 +    relay: Option<&str>,
 +    host: Option<&str>,
++    via_websocket: bool,
 +) -> ResultType<Value> {
++    if !attempt_allowed("authorize", source.ip(), 60) {
++        hbb_common::bail!("Managed authorization rate limit exceeded");
++    }
 +    call(
 +        "authorize",
 +        json!({
 +            "target": target, "token": token, "source_ip": source.ip(),
-+            "relay_uuid": relay, "relay_host": host, "relay_required": relay.is_some(),
++            "relay_uuid": relay, "relay_host": host,
++            // A browser controller can only reach the controlled device through
++            // a relay, so a WebSocket punch request also requires a live relay.
++            "relay_required": relay.is_some() || via_websocket,
++            "via_websocket": via_websocket,
 +        }),
 +    )
 +    .await
@@ -112,6 +152,9 @@ index 0000000..0b75eae
 +}
 +
 +pub async fn relay_allowed(uuid: &str, ip: IpAddr) -> bool {
++    if !attempt_allowed("relay", ip, 120) {
++        return false;
++    }
 +    let Ok(host) = std::env::var("RUSTDESK_RELAY_PUBLIC_HOST") else {
 +        return false;
 +    };
@@ -183,11 +226,300 @@ index 0000000..0b75eae
 +        Ok((false, Some(raw)))
 +    }
 +}
++
++/// Header the TLS-terminating reverse proxy injects to prove a WebSocket
++/// connection arrived through it over WSS. The proxy must overwrite any
++/// client-supplied value; the core never accepts managed WebSocket traffic
++/// without it, so the plain WS ports stay unusable even if exposed.
++pub const WS_SECRET_HEADER: &str = "x-managed-ws-secret";
++
++fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
++    use sodiumoxide::crypto::hash::sha256;
++    let digest_a = sha256::hash(a);
++    let digest_b = sha256::hash(b);
++    digest_a
++        .0
++        .iter()
++        .zip(digest_b.0.iter())
++        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
++        == 0
++}
++
++/// Verify a managed-mode WebSocket handshake that a reverse proxy forwarded.
++///
++/// Returns the real client IP the proxy reported. Every condition must hold:
++/// a configured proxy secret of at least 32 characters matches the injected
++/// header, the proxy asserts the client leg used HTTPS, the reported client
++/// IP is a single parseable address, and—when an origin allowlist is
++/// configured—the `Origin` header matches one entry exactly. The login
++/// token is confidential on the browser-to-proxy TLS leg; the proxy-to-core
++/// leg is plain WebSocket inside the operator's trusted network, so that
++/// segment must stay isolated (loopback or cluster-internal only).
++pub fn verify_ws_proxy(headers: &tungstenite::http::HeaderMap) -> Option<IpAddr> {
++    let secret = std::env::var("RUSTDESK_MANAGED_WS_SECRET").ok()?;
++    let origins = std::env::var("RUSTDESK_MANAGED_WS_ORIGINS").unwrap_or_default();
++    verify_ws_proxy_with(&secret, &origins, headers)
++}
++
++fn verify_ws_proxy_with(
++    secret: &str,
++    origins: &str,
++    headers: &tungstenite::http::HeaderMap,
++) -> Option<IpAddr> {
++    if secret.len() < 32
++        || secret
++            .bytes()
++            .collect::<std::collections::HashSet<u8>>()
++            .len()
++            < 8
++    {
++        return None;
++    }
++    let supplied = headers.get(WS_SECRET_HEADER)?.to_str().ok()?;
++    if !constant_time_eq(secret.as_bytes(), supplied.as_bytes()) {
++        return None;
++    }
++    if headers.get("x-forwarded-proto")?.to_str().ok()? != "https" {
++        return None;
++    }
++    let allowed: Vec<&str> = origins
++        .split(',')
++        .map(str::trim)
++        .filter(|origin| !origin.is_empty())
++        .collect();
++    if !allowed.is_empty() {
++        let origin = headers.get("origin")?.to_str().ok()?;
++        if !allowed.contains(&origin) {
++            return None;
++        }
++    }
++    let ip: IpAddr = headers.get("x-real-ip")?.to_str().ok()?.trim().parse().ok()?;
++    if ip.is_unspecified() || ip.is_multicast() {
++        return None;
++    }
++    Some(ip)
++}
++
++/// Synthetic source port for a proxied WebSocket connection. Upstream used
++/// port 0 for every proxied client, so simultaneous controllers sharing one
++/// public IP overwrote each other's rendezvous sink and negotiated session.
++/// A unique port per connection keeps those maps collision-free; the range
++/// stays below the usual ephemeral range of native controllers.
++pub fn next_ws_port() -> u16 {
++    // Random, not sequential: a predictable port would let an attacker
++    // address rendezvous messages at another controller's session.
++    let bytes = sodiumoxide::randombytes::randombytes(2);
++    10_000 + (u16::from_le_bytes([bytes[0], bytes[1]]) % 20_000)
++}
++
++/// Bounds concurrent WebSocket connections per core process so handshake
++/// floods cannot exhaust memory or file descriptors.
++pub struct WsConnectionGuard;
++
++pub fn acquire_ws_connection() -> Option<WsConnectionGuard> {
++    const MAX: u32 = 1024;
++    let active = ws_active();
++    let mut current = active.load(Ordering::Relaxed);
++    loop {
++        if current >= MAX {
++            return None;
++        }
++        match active.compare_exchange_weak(current, current + 1, Ordering::Relaxed, Ordering::Relaxed)
++        {
++            Ok(_) => return Some(WsConnectionGuard),
++            Err(actual) => current = actual,
++        }
++    }
++}
++
++impl Drop for WsConnectionGuard {
++    fn drop(&mut self) {
++        ws_active().fetch_sub(1, Ordering::Relaxed);
++    }
++}
++
++fn ws_active() -> &'static AtomicU32 {
++    static ACTIVE: AtomicU32 = AtomicU32::new(0);
++    &ACTIVE
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use tungstenite::http::HeaderMap;
++
++    const SECRET: &str = "test-only-managed-ws-secret-0123456789";
++
++    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
++        let mut map = HeaderMap::new();
++        for (name, value) in pairs {
++            map.insert(
++                tungstenite::http::header::HeaderName::from_bytes(name.as_bytes()).unwrap(),
++                value.parse().unwrap(),
++            );
++        }
++        map
++    }
++
++    fn valid() -> HeaderMap {
++        headers(&[
++            (WS_SECRET_HEADER, SECRET),
++            ("x-forwarded-proto", "https"),
++            ("x-real-ip", "203.0.113.7"),
++        ])
++    }
++
++    #[test]
++    fn accepts_verified_proxy_handshake() {
++        assert_eq!(
++            verify_ws_proxy_with(SECRET, "", &valid()).map(|ip| ip.to_string()),
++            Some("203.0.113.7".to_owned())
++        );
++    }
++
++    #[test]
++    fn rejects_missing_or_wrong_secret() {
++        let missing = headers(&[("x-forwarded-proto", "https"), ("x-real-ip", "203.0.113.7")]);
++        assert!(verify_ws_proxy_with(SECRET, "", &missing).is_none());
++        let wrong = headers(&[
++            (WS_SECRET_HEADER, "attacker-guessed-secret-value-012345"),
++            ("x-forwarded-proto", "https"),
++            ("x-real-ip", "203.0.113.7"),
++        ]);
++        assert!(verify_ws_proxy_with(SECRET, "", &wrong).is_none());
++        // A short configured secret disables managed WebSocket entirely.
++        assert!(verify_ws_proxy_with("short", "", &valid()).is_none());
++    }
++
++    #[test]
++    fn rejects_plain_http_and_spoofed_real_ip() {
++        let plain = headers(&[
++            (WS_SECRET_HEADER, SECRET),
++            ("x-forwarded-proto", "http"),
++            ("x-real-ip", "203.0.113.7"),
++        ]);
++        assert!(verify_ws_proxy_with(SECRET, "", &plain).is_none());
++        for bad_ip in ["203.0.113.7, 198.51.100.2", "not-an-ip", "0.0.0.0", "::"] {
++            let spoofed = headers(&[
++                (WS_SECRET_HEADER, SECRET),
++                ("x-forwarded-proto", "https"),
++                ("x-real-ip", bad_ip),
++            ]);
++            assert!(verify_ws_proxy_with(SECRET, "", &spoofed).is_none(), "{bad_ip}");
++        }
++    }
++
++    #[test]
++    fn enforces_origin_allowlist_when_configured() {
++        let origins = "https://desk.example.com, https://rustdesk.com";
++        assert!(verify_ws_proxy_with(SECRET, origins, &valid()).is_none());
++        let mut allowed = valid();
++        allowed.insert("origin", "https://desk.example.com".parse().unwrap());
++        assert!(verify_ws_proxy_with(SECRET, origins, &allowed).is_some());
++        let mut evil = valid();
++        evil.insert("origin", "https://desk.example.com.evil.test".parse().unwrap());
++        assert!(verify_ws_proxy_with(SECRET, origins, &evil).is_none());
++    }
++
++    #[test]
++    fn attempt_budget_is_enforced_per_ip() {
++        let ip: IpAddr = "192.0.2.99".parse().unwrap();
++        let other: IpAddr = "192.0.2.100".parse().unwrap();
++        for _ in 0..3 {
++            assert!(attempt_allowed("test", ip, 3));
++        }
++        assert!(!attempt_allowed("test", ip, 3));
++        assert!(attempt_allowed("test", other, 3));
++        assert!(attempt_allowed("test-other-kind", ip, 3));
++    }
++
++    #[test]
++    fn ws_ports_are_random_and_below_ephemeral_range() {
++        let ports: Vec<u16> = (0..1000).map(|_| next_ws_port()).collect();
++        let unique: std::collections::HashSet<u16> = ports.iter().copied().collect();
++        // Random over 20,000 values: expect the vast majority distinct.
++        assert!(unique.len() > 900, "{}", unique.len());
++        assert!(ports.iter().all(|port| (10_000..30_000).contains(port)));
++    }
++
++    #[test]
++    fn ws_connection_guard_releases_capacity() {
++        let guard = acquire_ws_connection().expect("capacity available");
++        drop(guard);
++        assert!(acquire_ws_connection().is_some());
++    }
++}
 diff --git a/src/relay_server.rs b/src/relay_server.rs
-index 0ec190a..1b52cf8 100644
+index 0ec190a..b718656 100644
 --- a/src/relay_server.rs
 +++ b/src/relay_server.rs
-@@ -431,6 +431,11 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
+@@ -398,23 +398,55 @@ async fn make_pair(
+     ws: bool,
+ ) -> ResultType<()> {
+     if ws {
++        let Some(_ws_guard) = hbbs::managed_core::acquire_ws_connection() else {
++            hbb_common::bail!("too many websocket connections");
++        };
+         use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
++        let managed_ws = hbbs::managed_core::relay_managed();
+         let callback = |req: &Request, response: Response| {
+             let headers = req.headers();
+-            let real_ip = headers
+-                .get("X-Real-IP")
+-                .or_else(|| headers.get("X-Forwarded-For"))
+-                .and_then(|header_value| header_value.to_str().ok());
+-            if let Some(ip) = real_ip {
+-                if ip.contains('.') {
+-                    addr = format!("{ip}:0").parse().unwrap_or(addr);
+-                } else {
+-                    addr = format!("[{ip}]:0").parse().unwrap_or(addr);
++            if managed_ws {
++                // Relay admission compares the source IP with the authorized
++                // session, so the reported client IP is only trusted from a
++                // TLS-terminating proxy that injects the shared secret.
++                match hbbs::managed_core::verify_ws_proxy(headers) {
++                    Some(ip) => addr.set_ip(ip),
++                    None => {
++                        log::warn!("managed relay websocket handshake rejected from {}", addr);
++                        return Err(tungstenite::http::Response::builder()
++                            .status(403)
++                            .body(Some(
++                                "managed websocket proxy verification failed".to_owned(),
++                            ))
++                            .unwrap());
++                    }
++                }
++            } else {
++                let real_ip = headers
++                    .get("X-Real-IP")
++                    .or_else(|| headers.get("X-Forwarded-For"))
++                    .and_then(|header_value| header_value.to_str().ok());
++                if let Some(ip) = real_ip {
++                    if let Ok(ip) = ip.trim().parse() {
++                        addr.set_ip(ip);
++                    }
+                 }
+             }
+             Ok(response)
+         };
+-        let ws_stream = tokio_tungstenite::accept_hdr_async(stream, callback).await?;
++        let config = tungstenite::protocol::WebSocketConfig {
++            max_send_queue: Some(64),
++            max_message_size: Some(16 * 1024 * 1024),
++            max_frame_size: Some(16 * 1024 * 1024),
++            accept_unmasked_frames: false,
++        };
++        let ws_stream = timeout(
++            10_000,
++            tokio_tungstenite::accept_hdr_async_with_config(stream, callback, Some(config)),
++        )
++        .await
++        .map_err(|_| hbb_common::anyhow::anyhow!("websocket handshake timed out"))??;
++        addr.set_port(hbbs::managed_core::next_ws_port());
+         make_pair_(ws_stream, addr, key, limiter).await;
+     } else {
+         make_pair_(FramedStream::from(stream, addr), addr, key, limiter).await;
+@@ -431,6 +463,11 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
                      log::warn!("Relay authentication failed from {} - invalid key", addr);
                      return;
                  }
@@ -199,8 +531,47 @@ index 0ec190a..1b52cf8 100644
                  if !rf.uuid.is_empty() {
                      let mut peer = PEERS.lock().await.remove(&rf.uuid);
                      if let Some(peer) = peer.as_mut() {
+@@ -487,7 +524,9 @@ async fn relay(
+         tokio::select! {
+             res = peer.recv() => {
+                 if let Some(Ok(bytes)) = res {
+-                    last_recv_time = std::time::Instant::now();
++                    if !bytes.is_empty() {
++                        last_recv_time = std::time::Instant::now();
++                    }
+                     let nb = bytes.len() * 8;
+                     if blacked || downgrade {
+                         blacklist_limiter.consume(nb).await;
+@@ -506,7 +545,9 @@ async fn relay(
+             },
+             res = stream.recv() => {
+                 if let Some(Ok(bytes)) = res {
+-                    last_recv_time = std::time::Instant::now();
++                    if !bytes.is_empty() {
++                        last_recv_time = std::time::Instant::now();
++                    }
+                     let nb = bytes.len() * 8;
+                     if blacked || downgrade {
+                         blacklist_limiter.consume(nb).await;
+@@ -623,7 +664,15 @@ impl StreamTrait for tokio_tungstenite::WebSocketStream<TcpStream> {
+                         tungstenite::Message::Binary(bytes) => {
+                             Some(Ok(bytes[..].into())) // to-do: poor performance
+                         }
+-                        _ => Some(Ok(BytesMut::new())),
++                        tungstenite::Message::Ping(_) | tungstenite::Message::Pong(_) => {
++                            Some(Ok(BytesMut::new()))
++                        }
++                        // Session traffic is binary protobuf; a text frame
++                        // is never legitimate and must not reach the peer.
++                        _ => Some(Err(Error::new(
++                            std::io::ErrorKind::InvalidData,
++                            "non-binary websocket frame",
++                        ))),
+                     }
+                 }
+                 Err(err) => Some(Err(Error::new(std::io::ErrorKind::Other, err.to_string()))),
 diff --git a/src/rendezvous_server.rs b/src/rendezvous_server.rs
-index dff45eb..df5991a 100644
+index dff45eb..8c56a92 100644
 --- a/src/rendezvous_server.rs
 +++ b/src/rendezvous_server.rs
 @@ -1,3 +1,4 @@
@@ -221,7 +592,7 @@ index dff45eb..df5991a 100644
  pub struct RendezvousServer {
      tcp_punch: Arc<Mutex<HashMap<SocketAddr, Sink>>>,
 +    registration: Arc<Mutex<HashMap<String, SocketAddr>>>,
-+    negotiated: Arc<Mutex<HashMap<SocketAddr, (serde_json::Value, SocketAddr, Instant)>>>,
++    negotiated: Arc<Mutex<HashMap<SocketAddr, (serde_json::Value, SocketAddr, Instant, bool)>>>,
      pm: PeerMap,
      tx: Sender,
      relay_servers: Arc<RelayServers>,
@@ -303,7 +674,7 @@ index dff45eb..df5991a 100644
                      // there maybe several attempt, so sink can be none
                      if let Some(sink) = sink.take() {
                          self.tcp_punch.lock().await.insert(try_into_v4(addr), sink);
-@@ -498,14 +529,33 @@ impl RendezvousServer {
+@@ -498,14 +529,34 @@ impl RendezvousServer {
                      if let Some(peer) = self.pm.get_in_memory(&rf.id).await {
                          let mut msg_out = RendezvousMessage::new();
                          rf.socket_addr = AddrMangle::encode(addr).into();
@@ -311,7 +682,7 @@ index dff45eb..df5991a 100644
                          let peer_addr = peer.read().await.socket_addr;
 +                        if managed::enabled() {
 +                            if !encrypted && !rf.token.is_empty() { return false; }
-+                            let Ok(permit) = managed::authorize(&rf.id, &rf.token, try_into_v4(addr), Some(&rf.uuid), Some(&rf.relay_server)).await else {
++                            let Ok(permit) = managed::authorize(&rf.id, &rf.token, try_into_v4(addr), Some(&rf.uuid), Some(&rf.relay_server), ws).await else {
 +                                return false;
 +                            };
 +                            let Some(key) = self.inner.sk.as_ref() else { return false; };
@@ -322,8 +693,8 @@ index dff45eb..df5991a 100644
 +                                return false;
 +                            }
 +                            let mut negotiated = self.negotiated.lock().await;
-+                            negotiated.retain(|_, (_, _, time)| time.elapsed().as_secs() < 45);
-+                            negotiated.insert(try_into_v4(addr), (permit, peer_addr, Instant::now()));
++                            negotiated.retain(|_, (_, _, time, _)| time.elapsed().as_secs() < 45);
++                            negotiated.insert(try_into_v4(addr), (permit, peer_addr, Instant::now(), ws));
 +                        }
 +                        msg_out.set_request_relay(rf);
                          self.tx.send(Data::Msg(msg_out.into(), peer_addr)).ok();
@@ -331,6 +702,7 @@ index dff45eb..df5991a 100644
                      return true;
                  }
                  Some(rendezvous_message::Union::RelayResponse(mut rr)) => {
++                    if ws && managed::enabled() { return false; }
                      let addr_b = AddrMangle::decode(&rr.socket_addr);
 +                    if managed::enabled() && (!encrypted || !self.allow_relay_response(addr_b, addr, &mut rr).await) {
 +                        return false;
@@ -338,7 +710,7 @@ index dff45eb..df5991a 100644
                      rr.socket_addr = Default::default();
                      let id = rr.id();
                      if !id.is_empty() {
-@@ -513,7 +563,7 @@ impl RendezvousServer {
+@@ -513,7 +564,7 @@ impl RendezvousServer {
                          rr.set_pk(pk);
                      }
                      let mut msg_out = RendezvousMessage::new();
@@ -347,7 +719,7 @@ index dff45eb..df5991a 100644
                          if self.is_lan(addr_b) {
                              // https://github.com/rustdesk/rustdesk-server/issues/24
                              rr.relay_server = self.inner.local_ip.clone();
-@@ -523,6 +573,11 @@ impl RendezvousServer {
+@@ -523,11 +574,18 @@ impl RendezvousServer {
                      }
                      msg_out.set_relay_response(rr);
                      allow_err!(self.send_to_tcp_sync(msg_out, addr_b).await);
@@ -358,13 +730,59 @@ index dff45eb..df5991a 100644
 +                    }
                  }
                  Some(rendezvous_message::Union::PunchHoleSent(phs)) => {
++                    if managed::enabled() && (ws || !encrypted) { return false; }
                      allow_err!(self.handle_hole_sent(phs, addr, None).await);
-@@ -688,6 +743,19 @@ impl RendezvousServer {
+                 }
+                 Some(rendezvous_message::Union::LocalAddr(la)) => {
++                    if managed::enabled() && (ws || !encrypted) { return false; }
+                     allow_err!(self.handle_local_addr(la, addr, None).await);
+                 }
+                 Some(rendezvous_message::Union::TestNatRequest(tar)) => {
+@@ -613,6 +671,18 @@ impl RendezvousServer {
+     ) -> ResultType<()> {
+         // punch hole sent from B, tell A that B is ready to be connected
+         let addr_a = AddrMangle::decode(&phs.socket_addr);
++        if managed::enabled()
++            && self
++                .negotiated
++                .lock()
++                .await
++                .get(&try_into_v4(addr_a))
++                .is_some_and(|(_, _, _, via_ws)| *via_ws)
++        {
++            // A browser controller only ever waits for RelayResponse;
++            // never let an unauthenticated hole-sent consume its sink.
++            return Ok(());
++        }
+         log::debug!(
+             "{} punch hole response to {:?} from {:?}",
+             if socket.is_none() { "TCP" } else { "UDP" },
+@@ -647,6 +717,16 @@ impl RendezvousServer {
+     ) -> ResultType<()> {
+         // relay local addrs of B to A
+         let addr_a = AddrMangle::decode(&la.socket_addr);
++        if managed::enabled()
++            && self
++                .negotiated
++                .lock()
++                .await
++                .get(&try_into_v4(addr_a))
++                .is_some_and(|(_, _, _, via_ws)| *via_ws)
++        {
++            return Ok(());
++        }
+         log::debug!(
+             "{} local addrs response to {:?} from {:?}",
+             if socket.is_none() { "TCP" } else { "UDP" },
+@@ -688,6 +768,22 @@ impl RendezvousServer {
              });
              return Ok((msg_out, None));
          }
++        if ws {
++            ph.nat_type = NatType::SYMMETRIC.into();
++        }
 +        let permit = if managed::enabled() {
-+            match managed::authorize(&ph.id, &ph.token, try_into_v4(addr), None, None).await {
++            match managed::authorize(&ph.id, &ph.token, try_into_v4(addr), None, None, ws).await {
 +                Ok(permit) => Some(permit),
 +                Err(_) => {
 +                    let mut response = RendezvousMessage::new();
@@ -379,7 +797,7 @@ index dff45eb..df5991a 100644
          let id = ph.id;
          // punch hole request from A, relay to B,
          // check if in same intranet first,
-@@ -727,15 +795,20 @@ impl RendezvousServer {
+@@ -727,15 +823,20 @@ impl RendezvousServer {
              let mut msg_out = RendezvousMessage::new();
              let peer_is_lan = self.is_lan(peer_addr);
              let is_lan = self.is_lan(addr);
@@ -403,7 +821,7 @@ index dff45eb..df5991a 100644
                  && (peer_is_lan && is_lan || {
                      match (peer_addr, addr) {
                          (SocketAddr::V4(a), SocketAddr::V4(b)) => a.ip() == b.ip(),
-@@ -743,7 +816,8 @@ impl RendezvousServer {
+@@ -743,7 +844,8 @@ impl RendezvousServer {
                          _ => false,
                      }
                  });
@@ -413,7 +831,7 @@ index dff45eb..df5991a 100644
              if same_intranet {
                  log::debug!(
                      "Fetch local addr {:?} {:?} request from {:?}",
-@@ -751,11 +825,14 @@ impl RendezvousServer {
+@@ -751,11 +853,14 @@ impl RendezvousServer {
                      peer_addr,
                      addr
                  );
@@ -433,7 +851,7 @@ index dff45eb..df5991a 100644
              } else {
                  log::debug!(
                      "Punch hole {:?} {:?} request from {:?}",
-@@ -763,12 +840,20 @@ impl RendezvousServer {
+@@ -763,12 +868,20 @@ impl RendezvousServer {
                      peer_addr,
                      addr
                  );
@@ -455,12 +873,12 @@ index dff45eb..df5991a 100644
 +            if let Some(permit) = permit {
 +                if secret.is_none() { hbb_common::bail!("Managed core requires a configured server signing key"); }
 +                let mut negotiated = self.negotiated.lock().await;
-+                negotiated.retain(|_, (_, _, time)| time.elapsed().as_secs() < 45);
-+                negotiated.insert(try_into_v4(addr), (permit, peer_addr, Instant::now()));
++                negotiated.retain(|_, (_, _, time, _)| time.elapsed().as_secs() < 45);
++                negotiated.insert(try_into_v4(addr), (permit, peer_addr, Instant::now(), ws));
              }
              Ok((msg_out, Some(peer_addr)))
          } else {
-@@ -823,6 +908,7 @@ impl RendezvousServer {
+@@ -823,6 +936,7 @@ impl RendezvousServer {
          if let Some(sink) = sink.as_mut() {
              if let Ok(bytes) = msg.write_to_bytes() {
                  match sink {
@@ -468,27 +886,127 @@ index dff45eb..df5991a 100644
                      Sink::TcpStream(s) => {
                          allow_err!(s.send(Bytes::from(bytes)).await);
                      }
-@@ -1148,6 +1234,10 @@ impl RendezvousServer {
+@@ -1148,39 +1262,114 @@ impl RendezvousServer {
          key: &str,
          ws: bool,
      ) -> ResultType<()> {
-+        if managed::enabled() {
-+            if ws { hbb_common::bail!("Managed core requires the authenticated native TCP transport"); }
++        if managed::enabled() && !ws {
 +            return self.handle_managed_listener(stream, addr, key).await;
 +        }
          let mut sink;
          if ws {
++            let Some(_ws_guard) = managed::acquire_ws_connection() else {
++                hbb_common::bail!("too many websocket connections");
++            };
              use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
-@@ -1171,7 +1261,7 @@ impl RendezvousServer {
-             sink = Some(Sink::Ws(a));
-             while let Ok(Some(Ok(msg))) = timeout(30_000, b.next()).await {
-                 if let tungstenite::Message::Binary(bytes) = msg {
--                    if !self.handle_tcp(&bytes, &mut sink, addr, key, ws).await {
-+                    if !self.handle_tcp(&bytes, &mut sink, addr, key, ws, false).await {
-                         break;
++            let managed_ws = managed::enabled();
+             let callback = |req: &Request, response: Response| {
+                 let headers = req.headers();
+-                let real_ip = headers
+-                    .get("X-Real-IP")
+-                    .or_else(|| headers.get("X-Forwarded-For"))
+-                    .and_then(|header_value| header_value.to_str().ok());
+-                if let Some(ip) = real_ip {
+-                    if ip.contains('.') {
+-                        addr = format!("{ip}:0").parse().unwrap_or(addr);
+-                    } else {
+-                        addr = format!("[{ip}]:0").parse().unwrap_or(addr);
++                if managed_ws {
++                    // Only a TLS-terminating proxy that injects the shared
++                    // secret may present managed WebSocket controllers; the
++                    // reported client IP is trusted only after that check.
++                    match managed::verify_ws_proxy(headers) {
++                        Some(ip) => addr.set_ip(ip),
++                        None => {
++                            log::warn!("managed websocket handshake rejected from {}", addr);
++                            return Err(tungstenite::http::Response::builder()
++                                .status(403)
++                                .body(Some("managed websocket proxy verification failed".to_owned()))
++                                .unwrap());
++                        }
++                    }
++                } else {
++                    let real_ip = headers
++                        .get("X-Real-IP")
++                        .or_else(|| headers.get("X-Forwarded-For"))
++                        .and_then(|header_value| header_value.to_str().ok());
++                    if let Some(ip) = real_ip {
++                        if let Ok(ip) = ip.trim().parse() {
++                            addr.set_ip(ip);
++                        }
                      }
                  }
-@@ -1180,7 +1270,7 @@ impl RendezvousServer {
+                 Ok(response)
+             };
+-            let ws_stream = tokio_tungstenite::accept_hdr_async(stream, callback).await?;
++            // Rendezvous messages are small protobufs; cap them well below
++            // the tungstenite default so a single frame cannot exhaust memory.
++            let config = tungstenite::protocol::WebSocketConfig {
++                max_send_queue: Some(64),
++                max_message_size: Some(128 * 1024),
++                max_frame_size: Some(128 * 1024),
++                accept_unmasked_frames: false,
++            };
++            let ws_stream = timeout(
++                10_000,
++                tokio_tungstenite::accept_hdr_async_with_config(stream, callback, Some(config)),
++            )
++            .await
++            .map_err(|_| hbb_common::anyhow::anyhow!("websocket handshake timed out"))??;
++            // Proxied controllers share the proxy-facing IP; give each
++            // connection a unique synthetic port so rendezvous sinks and
++            // negotiated sessions of simultaneous controllers never collide.
++            let mut assigned = false;
++            for _ in 0..100 {
++                addr.set_port(managed::next_ws_port());
++                let candidate = try_into_v4(addr);
++                if !self.tcp_punch.lock().await.contains_key(&candidate)
++                    && !self.negotiated.lock().await.contains_key(&candidate)
++                {
++                    assigned = true;
++                    break;
++                }
++            }
++            if !assigned {
++                hbb_common::bail!("no free websocket rendezvous address");
++            }
+             let (a, mut b) = ws_stream.split();
+             sink = Some(Sink::Ws(a));
++            let mut messages = 0usize;
++            let started = Instant::now();
+             while let Ok(Some(Ok(msg))) = timeout(30_000, b.next()).await {
+-                if let tungstenite::Message::Binary(bytes) = msg {
+-                    if !self.handle_tcp(&bytes, &mut sink, addr, key, ws).await {
+-                        break;
++                if started.elapsed().as_secs() > 120 {
++                    break;
++                }
++                match msg {
++                    tungstenite::Message::Binary(bytes) => {
++                        messages += 1;
++                        if messages > 64 || bytes.is_empty() {
++                            break;
++                        }
++                        // A verified managed WebSocket arrived over WSS
++                        // through the trusted proxy, so the login token was
++                        // confidential on the browser-facing leg.
++                        if !self
++                            .handle_tcp(&bytes, &mut sink, addr, key, ws, managed_ws)
++                            .await
++                        {
++                            break;
++                        }
+                     }
++                    tungstenite::Message::Ping(_) | tungstenite::Message::Pong(_) => {
++                        messages += 1;
++                        if messages > 64 {
++                            break;
++                        }
++                    }
++                    _ => break,
+                 }
+             }
+         } else {
              let (a, mut b) = Framed::new(stream, BytesCodec::new()).split();
              sink = Some(Sink::TcpStream(a));
              while let Ok(Some(Ok(bytes))) = timeout(30_000, b.next()).await {
@@ -497,7 +1015,7 @@ index dff45eb..df5991a 100644
                      break;
                  }
              }
-@@ -1192,6 +1282,67 @@ impl RendezvousServer {
+@@ -1192,6 +1381,67 @@ impl RendezvousServer {
          Ok(())
      }
  
@@ -534,7 +1052,7 @@ index dff45eb..df5991a 100644
 +
 +    async fn allow_relay_response(&self, controller: SocketAddr, target: SocketAddr, reply: &mut RelayResponse) -> bool {
 +        let negotiated = self.negotiated.lock().await;
-+        let Some((permit, registered, when)) = negotiated.get(&try_into_v4(controller)) else { return false; };
++        let Some((permit, registered, when, _)) = negotiated.get(&try_into_v4(controller)) else { return false; };
 +        if try_into_v4(target).ip() != try_into_v4(*registered).ip() || when.elapsed().as_secs() >= 45 {
 +            return false;
 +        }
@@ -552,7 +1070,7 @@ index dff45eb..df5991a 100644
 +        }
 +        let mut negotiated = self.negotiated.lock().await;
 +        let candidate = try_into_v4(controller);
-+        if let Some((current, _, _)) = negotiated.get(&candidate) {
++        if let Some((current, _, _, _)) = negotiated.get(&candidate) {
 +            if current["session_id"] == permit["session_id"] {
 +                negotiated.remove(&candidate);
 +            }

@@ -39,7 +39,8 @@ pub(crate) async fn migrate(pool: &MySqlPool) -> anyhow::Result<()> {
         controller_id INT, controller_name VARCHAR(128), token_version INT, source_device VARCHAR(64),
         source_ip VARCHAR(45) NOT NULL, target_ip VARCHAR(45), state VARCHAR(16) NOT NULL DEFAULT 'pending',
         relay_uuid CHAR(36) UNIQUE, relay_host VARCHAR(256), relay_claims TINYINT NOT NULL DEFAULT 0,
-        local_id INT, transport VARCHAR(8), created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        local_id INT, transport VARCHAR(8), controller_via VARCHAR(16) NOT NULL DEFAULT 'native',
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
         last_seen DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, disconnect_at DATETIME,
         INDEX idx_managed_session_target (target_id, state), INDEX idx_managed_session_controller (controller_id, state)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4").execute(pool).await?;
@@ -330,6 +331,8 @@ pub struct Authorize {
     relay_host: Option<String>,
     #[serde(default)]
     relay_required: bool,
+    #[serde(default)]
+    via_websocket: bool,
 }
 
 #[derive(sqlx::FromRow)]
@@ -446,20 +449,34 @@ pub async fn core_authorize(
             .ok_or_else(|| ApiError::forbidden("受控設備尚未部署"))?;
     let operator = lookup_operator(&state, &mut tx, &body.token, body.source_ip).await?;
     if !eligible(&mut tx, operator.as_ref(), &device).await? {
+        tracing::warn!(
+            target = %body.target,
+            source_ip = %body.source_ip,
+            via_websocket = body.via_websocket,
+            controller = operator.as_ref().map(|user| user.id),
+            "managed connection authorization denied"
+        );
         return Err(ApiError::forbidden("此使用者無法連線到指定設備"));
     }
     if body.relay_required && relay_host.is_none() {
+        tracing::warn!(
+            target = %body.target,
+            source_ip = %body.source_ip,
+            via_websocket = body.via_websocket,
+            "managed connection denied: no live relay"
+        );
         return Err(ApiError::bad_gateway("中繼不可用"));
     }
     let permissions = control_permissions(&mut tx, operator.as_ref()).await?;
     let id = uuid::Uuid::new_v4().to_string();
     sqlx::query("INSERT INTO managed_sessions (id, target_device, target_id, target_owner_id, target_name,
-            controller_id, controller_name, token_version, source_ip, target_ip, relay_uuid, relay_host)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+            controller_id, controller_name, token_version, source_ip, target_ip, relay_uuid, relay_host, controller_via)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
         .bind(&id).bind(&device.guid).bind(device.id).bind(device.owner_user_id).bind(&device.name)
         .bind(operator.as_ref().map(|user| user.id)).bind(operator.as_ref().map(|user| &user.name))
         .bind(operator.as_ref().map(|user| user.token_version)).bind(body.source_ip.to_string())
         .bind(device.last_ip).bind(body.relay_uuid.map(|id| id.to_string())).bind(&relay_host)
+        .bind(if body.via_websocket { "websocket" } else { "native" })
         .execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(Json(
@@ -714,9 +731,9 @@ pub async fn event(
                     source_device = COALESCE(?, source_device), last_seen = UTC_TIMESTAMP() WHERE id = ?")
         .bind(next).bind(event.local_id).bind(transport).bind(peer).bind(&id).execute(&mut *tx).await?;
     sqlx::query("INSERT INTO audit_logs (user_id, device_id, kind, action, controller_name, source_device, target_device,
-                   device_name_snapshot, target_owner_id, source_ip, primary_auth, two_factor, connection_state, connection_ref)
+                   device_name_snapshot, target_owner_id, source_ip, primary_auth, two_factor, connection_state, connection_ref, controller_via)
         SELECT controller_id, target_id, 'conn', ?, controller_name, source_device, target_device,
-               target_name, target_owner_id, source_ip, ?, ?, ?, id FROM managed_sessions WHERE id = ?")
+               target_name, target_owner_id, source_ip, ?, ?, ?, id, controller_via FROM managed_sessions WHERE id = ?")
         .bind(format!("session_{next}")).bind(event.primary_auth.filter(|v| (1..=4).contains(v)))
         .bind(event.two_factor.filter(|v| (1..=2).contains(v))).bind(if next == "active" { "authorized" } else { next })
         .bind(&id).execute(&mut *tx).await?;
@@ -732,6 +749,7 @@ pub struct ActiveSession {
     controller_name: Option<String>,
     source_ip: String,
     transport: Option<String>,
+    controller_via: String,
     state: String,
     created_at: String,
 }
@@ -746,7 +764,7 @@ pub async fn list_sessions(
     super::admin_audits::check_logs_access(&state, &session).await?;
     let scope = super::load_scope(&state.pool, session.sub, session.is_admin).await;
     let global = session.is_admin || scope.has_global;
-    let rows = sqlx::query_as("SELECT s.id, s.target_device, s.target_name, s.controller_name, s.source_ip, s.transport,
+    let rows = sqlx::query_as("SELECT s.id, s.target_device, s.target_name, s.controller_name, s.source_ip, s.transport, s.controller_via,
         CASE WHEN s.disconnect_at IS NOT NULL AND s.state IN ('pending','active') THEN
             IF(s.disconnect_at < TIMESTAMPADD(SECOND, -15, UTC_TIMESTAMP()), 'timeout', 'disconnecting')
             WHEN s.state = 'active' AND s.last_seen < TIMESTAMPADD(SECOND, -35, UTC_TIMESTAMP()) THEN 'offline'

@@ -321,7 +321,7 @@ kubectl -n rustdesk get service
 
 1. 先量測 hbbr 的實際中繼流量；提高直接打洞成功率通常比壓低少量 CPU 更有效。
 2. 依監控結果調整 `resources.requests`，但不要低到造成 API、MySQL 或 Relay 被 CPU throttling。
-3. 不需要 Web Client 時，可移除 21118／21119；這不一定減少 forwarding rule 基本費，但會縮小暴露面。
+3. 不需要 Web Client 時，可移除 21118／21119；這不一定減少 forwarding rule 基本費，但會縮小暴露面。受管模式（`deploy/gke-managed`）已自動從對外 L4 Service 移除 21118／21119，Web Client 經 admin-edge 的 WSS 進入，須在 `rustdesk-managed-secrets` 設定 `RUSTDESK_MANAGED_WS_SECRET`（核心與 admin-edge 共用），見[受管模式部署指南](managed-deployment.md)。
 4. 不再使用時要刪除 Load Balancer、固定 IP、磁碟與叢集，避免空閒資源持續計費。
 
 ### WebSocket 反代

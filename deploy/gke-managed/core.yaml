@@ -16,6 +16,7 @@ spec:
             - { name: hbbs-nat, containerPort: 21115, protocol: TCP }
             - { name: hbbs-tcp, containerPort: 21116, protocol: TCP }
             - { name: hbbs-udp, containerPort: 21116, protocol: UDP }
+            - { name: hbbs-ws, containerPort: 21118, protocol: TCP }
           startupProbe:
             $patch: replace
             tcpSocket:
@@ -38,6 +39,14 @@ spec:
                 secretKeyRef:
                   name: rustdesk-managed-secrets
                   key: RUSTDESK_CORE_TOKEN
+            - name: RUSTDESK_MANAGED_WS_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: rustdesk-managed-secrets
+                  key: RUSTDESK_MANAGED_WS_SECRET
+                  optional: true
+            - name: RUSTDESK_MANAGED_WS_ORIGINS
+              value: ""
         - name: hbbr
           image: registry.example.com/rustdesk/managed-core:replace-me
           command: ["hbbr", "-k", "$(HBBS_PUBLIC_KEY)"]
@@ -51,6 +60,14 @@ spec:
                 secretKeyRef:
                   name: rustdesk-managed-secrets
                   key: RUSTDESK_CORE_TOKEN
+            - name: RUSTDESK_MANAGED_WS_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: rustdesk-managed-secrets
+                  key: RUSTDESK_MANAGED_WS_SECRET
+                  optional: true
+            - name: RUSTDESK_MANAGED_WS_ORIGINS
+              value: ""
             - name: RUSTDESK_RELAY_PUBLIC_HOST
               valueFrom:
                 configMapKeyRef:
@@ -64,6 +81,8 @@ spec:
           ports:
             - name: hbbr-tcp
               containerPort: 21117
+            - name: hbbr-ws
+              containerPort: 21119
           readinessProbe:
             tcpSocket:
               port: 21117

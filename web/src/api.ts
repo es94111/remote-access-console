@@ -143,6 +143,7 @@ export interface ManagedSession {
   controller_name: string | null;
   source_ip: string;
   transport: string | null;
+  controller_via: string;
   state: string;
   created_at: string;
 }

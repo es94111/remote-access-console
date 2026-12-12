@@ -9,6 +9,7 @@ RUN cargo build --locked --release --bin hbbs --bin hbbr
 
 FROM build AS smoke
 COPY tests/managed_wire.rs /build/examples/managed_wire.rs
+RUN cargo test --locked --lib managed_core::tests
 RUN cargo build --locked --release --example managed_wire
 
 FROM debian:bookworm-slim AS runtime
