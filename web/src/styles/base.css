@@ -306,3 +306,12 @@ code, kbd, samp, .mono {
     transition-duration: 0.01ms !important;
   }
 }
+
+/* 商標與授權聲明（登入頁與側邊欄共用） */
+.legal-notice {
+  font-size: var(--text-xs);
+  color: var(--fg-subtle);
+  line-height: 1.6;
+}
+.legal-notice a { color: inherit; text-decoration: underline; }
+.sidebar__legal { padding: var(--space-2) var(--space-3); }

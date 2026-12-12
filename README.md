@@ -415,3 +415,16 @@ API 映像使用精簡的 Debian 13 執行環境。可執行 `docker compose exe
 
 - **一般模式**使用官方 OSS hbbs／hbbr 處理連線流量，管理 API 負責登入、通訊錄、設備與後台管理。若需要瀏覽器控制，可自行建置 Web Client 並透過 `/web/` 和 WebSocket 反向代理連線。
 - **受管模式**搭配本專案的 hbbs／hbbr 和已部署的受控端，可在連線過程執行 ACL、策略同步、控制角色及管理端中斷。[受管部署指南](docs/managed-deployment.md)
+
+## 授權
+
+本專案為非官方自架專案，未獲 RustDesk / Purslane Tech Pte. Ltd. 背書；
+RustDesk 為其商標。管理功能為自行重新實作，不使用 RustDesk Server Pro
+的程式碼或授權。
+
+- 自有程式碼保留一切權利，見 [LICENSE](LICENSE)。
+- RustDesk 用戶端、rustdesk-server、hbb_common 為 AGPL-3.0 元件；
+  本專案的修改（`upstream/patches/`）同樣依 AGPL-3.0 提供。
+  第三方元件清單見 [NOTICE](NOTICE)。
+- 依 AGPL-3.0 §13，受管核心與自訂用戶端的對應原始碼可由後台合規頁
+  下載：`GET /api/compliance`（未登入可存取，含原始碼 ZIP 與授權全文）。

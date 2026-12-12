@@ -1,0 +1,11 @@
+本專案自有程式碼（api/、web/、scripts/、deploy/、zeabur/、docs/ 及
+upstream/ 下的建置腳本等，惟不含下列 AGPL-3.0 元件及其 patch 衍生部分）
+著作權歸專案作者所有，保留一切權利（all rights reserved）。
+未經作者事前書面同意，不得使用、複製、修改、散布或以其他方式利用。
+
+第三方元件依其各自授權條款使用，詳見 NOTICE。特別是：
+
+- RustDesk 用戶端、rustdesk-server、hbb_common 為 AGPL-3.0 授權，
+  本專案對其所作修改（upstream/patches/）同樣依 AGPL-3.0 提供，
+  對應原始碼可由後台合規頁（/api/compliance）下載；
+  AGPL-3.0 全文見 api/src/compliance/AGPL-3.0.txt。

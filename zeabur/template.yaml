@@ -38,7 +38,7 @@ spec:
 
     Self-hosted [RustDesk](https://rustdesk.com) remote desktop server, deployed with:
 
-    - **hbbs** / **hbbr** — the official RustDesk ID/rendezvous and relay servers ([rustdesk-server](https://github.com/rustdesk/rustdesk-server), GPL-3.0).
+    - **hbbs** / **hbbr** — the official RustDesk ID/rendezvous and relay servers ([rustdesk-server](https://github.com/rustdesk/rustdesk-server), AGPL-3.0).
     - **api** — a custom Rust API server for user/device management, backed by MySQL.
     - **web** — a web admin dashboard (nginx + static SPA) for managing users, devices and address books.
     - **mysql** — database for the API server.
@@ -80,7 +80,7 @@ spec:
 
     ## License
 
-    - `hbbs`/`hbbr` are the official RustDesk server binaries, licensed under GPL-3.0.
+    - `hbbs`/`hbbr` are the official RustDesk server binaries, licensed under AGPL-3.0.
       Source: https://github.com/rustdesk/rustdesk-server
     - The `api` and `web` services are custom components built for this deployment.
   services:
@@ -281,7 +281,7 @@ localization:
 
       自架的 [RustDesk](https://rustdesk.com) 遠端桌面伺服器，部署內容包含：
 
-      - **hbbs** / **hbbr** — 官方 RustDesk ID/中繼伺服器與轉發伺服器（[rustdesk-server](https://github.com/rustdesk/rustdesk-server)，GPL-3.0 授權）。
+      - **hbbs** / **hbbr** — 官方 RustDesk ID/中繼伺服器與轉發伺服器（[rustdesk-server](https://github.com/rustdesk/rustdesk-server)，AGPL-3.0 授權）。
       - **api** — 自製 Rust API 伺服器，負責使用者/裝置管理，資料存於 MySQL。
       - **web** — 網頁管理後台（nginx + 靜態 SPA），可管理使用者、裝置與通訊錄。
       - **mysql** — API 伺服器使用的資料庫。
@@ -318,7 +318,7 @@ localization:
 
       ## 授權
 
-      - `hbbs`/`hbbr` 為官方 RustDesk 伺服器執行檔，採 GPL-3.0 授權，原始碼：https://github.com/rustdesk/rustdesk-server
+      - `hbbs`/`hbbr` 為官方 RustDesk 伺服器執行檔，採 AGPL-3.0 授權，原始碼：https://github.com/rustdesk/rustdesk-server
       - `api` 與 `web` 為此部署自製的元件。
 
   zh-CN:
@@ -346,7 +346,7 @@ localization:
 
       自建的 [RustDesk](https://rustdesk.com) 远程桌面服务器，部署内容包含：
 
-      - **hbbs** / **hbbr** — 官方 RustDesk ID/中继服务器与转发服务器（[rustdesk-server](https://github.com/rustdesk/rustdesk-server)，GPL-3.0 许可）。
+      - **hbbs** / **hbbr** — 官方 RustDesk ID/中继服务器与转发服务器（[rustdesk-server](https://github.com/rustdesk/rustdesk-server)，AGPL-3.0 许可）。
       - **api** — 自制 Rust API 服务器，负责用户/设备管理，数据存于 MySQL。
       - **web** — 网页管理后台（nginx + 静态 SPA），可管理用户、设备与通讯录。
       - **mysql** — API 服务器使用的数据库。
@@ -383,7 +383,7 @@ localization:
 
       ## 许可
 
-      - `hbbs`/`hbbr` 为官方 RustDesk 服务器可执行文件，采用 GPL-3.0 许可，源码：https://github.com/rustdesk/rustdesk-server
+      - `hbbs`/`hbbr` 为官方 RustDesk 服务器可执行文件，采用 AGPL-3.0 许可，源码：https://github.com/rustdesk/rustdesk-server
       - `api` 与 `web` 为此部署自制的组件。
 
   ja-JP:
@@ -411,7 +411,7 @@ localization:
 
       セルフホスト型の [RustDesk](https://rustdesk.com) リモートデスクトップサーバーです。構成:
 
-      - **hbbs** / **hbbr** — 公式の RustDesk ID/ランデブーサーバーとリレーサーバー（[rustdesk-server](https://github.com/rustdesk/rustdesk-server)、GPL-3.0）。
+      - **hbbs** / **hbbr** — 公式の RustDesk ID/ランデブーサーバーとリレーサーバー（[rustdesk-server](https://github.com/rustdesk/rustdesk-server)、AGPL-3.0）。
       - **api** — ユーザー/デバイス管理用の自作 Rust API サーバー（MySQL を使用）。
       - **web** — Web 管理ダッシュボード（nginx + 静的 SPA）。ユーザー、デバイス、アドレス帳を管理。
       - **mysql** — API サーバー用データベース。
@@ -452,7 +452,7 @@ localization:
 
       ## ライセンス
 
-      - `hbbs`/`hbbr` は公式の RustDesk サーバーバイナリで、GPL-3.0 ライセンスです。ソース: https://github.com/rustdesk/rustdesk-server
+      - `hbbs`/`hbbr` は公式の RustDesk サーバーバイナリで、AGPL-3.0 ライセンスです。ソース: https://github.com/rustdesk/rustdesk-server
       - `api` と `web` はこのデプロイ用に作成された独自コンポーネントです。
 
   es-ES:
@@ -482,7 +482,7 @@ localization:
 
       Servidor de escritorio remoto [RustDesk](https://rustdesk.com) autoalojado, desplegado con:
 
-      - **hbbs** / **hbbr** — los servidores oficiales de RustDesk para rendezvous/ID y relay ([rustdesk-server](https://github.com/rustdesk/rustdesk-server), GPL-3.0).
+      - **hbbs** / **hbbr** — los servidores oficiales de RustDesk para rendezvous/ID y relay ([rustdesk-server](https://github.com/rustdesk/rustdesk-server), AGPL-3.0).
       - **api** — un servidor API en Rust personalizado para gestionar usuarios/dispositivos, respaldado por MySQL.
       - **web** — un panel de administración web (nginx + SPA estática) para gestionar usuarios, dispositivos y libretas de direcciones.
       - **mysql** — base de datos para el servidor API.
@@ -526,7 +526,7 @@ localization:
 
       ## Licencia
 
-      - `hbbs`/`hbbr` son los binarios oficiales del servidor RustDesk, con licencia GPL-3.0.
+      - `hbbs`/`hbbr` son los binarios oficiales del servidor RustDesk, con licencia AGPL-3.0.
         Código fuente: https://github.com/rustdesk/rustdesk-server
       - Los servicios `api` y `web` son componentes personalizados creados para este despliegue.
 
@@ -557,7 +557,7 @@ localization:
 
       Server remote desktop [RustDesk](https://rustdesk.com) self-hosted, mencakup:
 
-      - **hbbs** / **hbbr** — server ID/rendezvous dan relay resmi RustDesk ([rustdesk-server](https://github.com/rustdesk/rustdesk-server), lisensi GPL-3.0).
+      - **hbbs** / **hbbr** — server ID/rendezvous dan relay resmi RustDesk ([rustdesk-server](https://github.com/rustdesk/rustdesk-server), lisensi AGPL-3.0).
       - **api** — server API Rust kustom untuk manajemen pengguna/perangkat, menggunakan MySQL.
       - **web** — dashboard admin web (nginx + SPA statis) untuk mengelola pengguna, perangkat, dan address book.
       - **mysql** — database untuk server API.
@@ -602,6 +602,6 @@ localization:
 
       ## Lisensi
 
-      - `hbbs`/`hbbr` adalah binari resmi server RustDesk, berlisensi GPL-3.0.
+      - `hbbs`/`hbbr` adalah binari resmi server RustDesk, berlisensi AGPL-3.0.
         Sumber: https://github.com/rustdesk/rustdesk-server
       - Layanan `api` dan `web` adalah komponen kustom yang dibuat untuk deployment ini.

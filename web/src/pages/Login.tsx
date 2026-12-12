@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { api, setSession, setToken } from '../api';
 import BrandMark from '../components/BrandMark';
+import LegalNotice from '../components/LegalNotice';
 import Icon from '../components/Icon';
 import { Alert } from '../components/Feedback';
 import { Field, SubmitButton } from '../components/Form';
@@ -178,6 +179,7 @@ export default function Login() {
         </form>
 
         <p className="auth__footer">連線失敗時請確認伺服器位址與網路狀態</p>
+        <LegalNotice className="auth__legal" />
       </div>
     </div>
   );

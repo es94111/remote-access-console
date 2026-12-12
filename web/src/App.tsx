@@ -5,6 +5,7 @@ import {
 } from './api';
 import { BrandingProvider, useBranding } from './context/BrandingContext';
 import BrandMark from './components/BrandMark';
+import LegalNotice from './components/LegalNotice';
 import Icon, { type IconName } from './components/Icon';
 import ThemeToggle from './components/ThemeToggle';
 import LoginPage from './pages/Login';
@@ -125,6 +126,7 @@ function Layout() {
             <Icon name="logout" />
             登出
           </button>
+          <LegalNotice className="sidebar__legal" />
         </div>
       </nav>
 

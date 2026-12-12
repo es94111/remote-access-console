@@ -1,0 +1,39 @@
+# 第三方元件與授權通知
+
+本專案為非官方的自架管理伺服器，未獲 RustDesk / Purslane Tech Pte. Ltd.
+背書；RustDesk 為其商標，本專案僅以描述相容性的方式提及該名稱。
+本專案不是 RustDesk Server Pro，不包含其程式碼、授權或簽章；
+管理功能為自行重新實作。
+
+## AGPL-3.0 元件
+
+下列元件依 GNU Affero General Public License v3.0 授權
+（全文：`api/src/compliance/AGPL-3.0.txt`）：
+
+- [rustdesk](https://github.com/rustdesk/rustdesk) 用戶端
+- [rustdesk-server](https://github.com/rustdesk/rustdesk-server)
+  （hbbs/hbbr，一般模式使用官方映像；受管模式使用本專案建置的修改版）
+- hbb_common（上述兩者的子模組）
+
+本專案對上述元件的修改位於 `upstream/patches/`，同樣依 AGPL-3.0 提供。
+上游鎖定 revision 見 `upstream/sources.json`。依 AGPL-3.0 §13，
+透過網路與修改版互動的使用者可由後台合規頁（`/api/compliance`，
+未登入可存取）下載對應原始碼（patch、鎖定 revision、建置腳本與授權全文）；
+Windows/macOS 用戶端安裝 ZIP 亦內含對應原始碼。
+
+## 其他第三方
+
+- MySQL：以官方 Docker 映像獨立容器運行，依其授權條款使用。
+- DB-IP lite 地理資料：CC BY 4.0，後台設定頁已標示出處
+  （https://db-ip.com/）。
+- MaxMind GeoLite2：僅在使用者自行提供 license key 時下載使用，
+  依 MaxMind GeoLite2 EULA。
+- Rust 相依套件：以 `api/Cargo.lock` 為準，各套件依其授權
+  （多為 MIT / Apache-2.0）使用；可由 crates.io 查詢個別授權。
+- npm 相依套件：以 `web/package-lock.json` 為準，各套件依其授權使用。
+- 官方 RustDesk Windows MSI（一鍵安裝包內）：由伺服器自 RustDesk
+  GitHub Release 取得，未修改位元內容與簽章，依 AGPL-3.0 散布。
+
+## 自有程式碼
+
+`api/`、`web/` 等自有程式碼保留一切權利，見 `LICENSE`。

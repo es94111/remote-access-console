@@ -1,0 +1,25 @@
+diff --git a/src/config.rs b/src/config.rs
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -72,7 +72,20 @@
+     static ref KEY_PAIR: Mutex<Option<KeyPair>> = Default::default();
+     static ref USER_DEFAULT_CONFIG: RwLock<(UserDefaultConfig, Instant)> = RwLock::new((UserDefaultConfig::load(), Instant::now()));
+     pub static ref NEW_STORED_PEER_CONFIG: Mutex<HashSet<String>> = Default::default();
+-    pub static ref DEFAULT_SETTINGS: RwLock<HashMap<String, String>> = Default::default();
++    pub static ref DEFAULT_SETTINGS: RwLock<HashMap<String, String>> = {
++        #[cfg(target_os = "ios")]
++        {
++            RwLock::new(IntoIterator::into_iter([
++                ("custom-rendezvous-server", option_env!("RUSTDESK_IOS_ID_SERVER")),
++                ("api-server", option_env!("RUSTDESK_IOS_API_SERVER")),
++                ("key", option_env!("RUSTDESK_IOS_PUBLIC_KEY")),
++            ])
++            .filter_map(|(key, value)| value.map(|value| (key.to_owned(), value.to_owned())))
++            .collect())
++        }
++        #[cfg(not(target_os = "ios"))]
++        Default::default()
++    };
+     pub static ref OVERWRITE_SETTINGS: RwLock<HashMap<String, String>> = Default::default();
+     pub static ref DEFAULT_DISPLAY_SETTINGS: RwLock<HashMap<String, String>> = Default::default();
+     pub static ref OVERWRITE_DISPLAY_SETTINGS: RwLock<HashMap<String, String>> = Default::default();
