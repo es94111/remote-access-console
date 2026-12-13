@@ -246,6 +246,10 @@ spec:
         volumes:
           - id: geoip
             dir: /data/geoip
+          # 工作階段錄影檔案；未掛卷時啟用錄影會寫入容器層、redeploy 即遺失。
+          # 與 MySQL 的 session_recordings 表一起備份（見 docs/UPGRADE_BACKUP_RESTORE.md）。
+          - id: recordings
+            dir: /data/recordings
         instructions:
           - title: GeoIP database
             content: The API stores the GeoIP database in this volume. Existing services need this volume attached at /data/geoip (or a redeploy); the first migration downloads the database once.
@@ -256,6 +260,12 @@ spec:
             default: mysql://${MYSQL_USER}:${MYSQL_PASSWORD}@${MYSQL_HOST}:${MYSQL_PORT}/${MYSQL_DATABASE}
           JWT_SECRET:
             default: ${PASSWORD}
+          # 選填專用加密金鑰（openssl rand -hex 32，須與 JWT_SECRET 不同）；
+          # 留空時由 JWT_SECRET 衍生。備份/還原時必須與資料庫一起保存。
+          SECRET_ENCRYPTION_KEY:
+            default: ""
+          RUSTDESK_RECORDING_DIR:
+            default: /data/recordings
           ADMIN_USER:
             default: admin
             expose: true

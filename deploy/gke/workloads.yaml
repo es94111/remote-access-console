@@ -231,6 +231,15 @@ spec:
                 secretKeyRef:
                   name: rustdesk-secrets
                   key: JWT_SECRET
+            # 選填專用加密金鑰（見 docs/KEY-ROTATION.md）；未在
+            # rustdesk-secrets 設定時視為未設定，由 JWT_SECRET 衍生。
+            # 備份/還原時必須與資料庫一起保存。
+            - name: SECRET_ENCRYPTION_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: rustdesk-secrets
+                  key: SECRET_ENCRYPTION_KEY
+                  optional: true
             - name: ADMIN_USER
               valueFrom:
                 configMapKeyRef:

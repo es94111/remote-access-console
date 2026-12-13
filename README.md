@@ -440,6 +440,8 @@ GeoIP 庫由 API 容器啟動時自動下載、每週更新：
 
 「設定 → 設定備份」可一鍵下載所有「設定層」（settings、管理角色、策略、控制角色、告警規則）為 JSON 附件；還原採冪等 upsert，不刪既有資料，不含使用者/設備/通訊錄等業務資料。建議升級前先下載備份。
 
+完整升級、備份、還原與遷移主機程序（MySQL、hbbs 金鑰、密鑰設定、錄影與建置產物，含 Compose 備份/還原腳本與 CI 演練）見[升級、備份、還原與遷移指南](docs/UPGRADE_BACKUP_RESTORE.md)。
+
 ### Health check
 
 公開端點 `GET /api/health` 回傳 `{ status, db, version }`（檢查 DB `SELECT 1`），供 Docker `HEALTHCHECK` 與負載平衡器探活使用，不需登入。

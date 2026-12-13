@@ -75,6 +75,10 @@ services:
     environment:
       DATABASE_URL: mysql://${MYSQL_USER:-rustdesk}:${MYSQL_PASSWORD:-rustdeskpass}@mysql:3306/${MYSQL_DATABASE:-rustdesk}
       JWT_SECRET: ${JWT_SECRET:?請在 .env 設定 JWT_SECRET}
+      # 選填專用加密金鑰（TOTP/整合密鑰，見 docs/KEY-ROTATION.md）；
+      # 未設定時由 JWT_SECRET 衍生。備份/還原時必須與資料庫一起保存，
+      # 遺失或更換會使既有密文無法解密。
+      SECRET_ENCRYPTION_KEY: ${SECRET_ENCRYPTION_KEY:-}
       ADMIN_USER: ${ADMIN_USER:-admin}
       ADMIN_PASS: ${ADMIN_PASS:?請在 .env 設定 ADMIN_PASS}
       LISTEN_ADDR: 0.0.0.0:21114

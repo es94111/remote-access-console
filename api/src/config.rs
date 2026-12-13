@@ -104,11 +104,30 @@ impl Config {
         // JWT_SECRET 相同。舊版短金鑰靜默退回 JWT 衍生、相同值又因同一域分離
         // 字串算出完全相同的金鑰，部署者以為已用專用金鑰，實際沒有。
         // 驗證失敗即啟動報錯（fail-closed），不要靜默降級。
-        let secret_encryption_key = env::var("SECRET_ENCRYPTION_KEY").ok();
+        // 空字串視為未設定：Compose/Zeabur 範本以 `${SECRET_ENCRYPTION_KEY:-}`
+        // 傳入，未填時容器內是空字串而非不存在，不應因此拒絕啟動。
+        let secret_encryption_key = env::var("SECRET_ENCRYPTION_KEY").ok().filter(|key| {
+            if key.trim().is_empty() {
+                // 範本以空字串傳入未設定的選填值；但若原本有專用金鑰
+                // 被誤清空，靜默退回 JWT 衍生會使舊密文失效，必須留痕。
+                eprintln!(
+                    "警告：SECRET_ENCRYPTION_KEY 為空，改由 JWT_SECRET 衍生加密金鑰；\
+                         若此部署原本使用專用金鑰，既有密文將無法解密"
+                );
+                false
+            } else {
+                true
+            }
+        });
         if let Some(key) = secret_encryption_key.as_deref() {
             if key.trim().len() < 32 {
                 anyhow::bail!(
                     "SECRET_ENCRYPTION_KEY 已設定但不足 32 字元，請改用 openssl rand -hex 32 產生的隨機值（或移除該變數，改由 JWT_SECRET 衍生）"
+                );
+            }
+            if is_known_weak_value(key) {
+                anyhow::bail!(
+                    "SECRET_ENCRYPTION_KEY 不可使用已知弱值／佔位值，請以 openssl rand -hex 32 產生隨機值"
                 );
             }
             if key.trim() == jwt_secret.trim() {

@@ -3169,9 +3169,10 @@ async fn alarm_rule_test_without_target_errors() {
     assert_eq!(s1, StatusCode::BAD_REQUEST, "{v1}");
 }
 
-/// 設備歷史：不存在設備回空陣列。
+/// 設備歷史：不存在設備回 404（E-11：不存在與範圍外統一回 404，
+/// 避免以狀態碼差異枚舉設備是否存在；舊版回 200 空陣列已刻意收緊）。
 #[tokio::test]
-async fn device_history_nonexistent_returns_empty() {
+async fn device_history_nonexistent_returns_not_found() {
     let app = test_app().await;
     let admin = get_admin_token(&app).await;
     let (s, v) = get_json(
@@ -3180,8 +3181,7 @@ async fn device_history_nonexistent_returns_empty() {
         Some(&admin),
     )
     .await;
-    assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(v["logs"].as_array().unwrap().len(), 0);
+    assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
 }
 
 /// 設定匯出 → 還原往返：匯出後還原，settings 與 alarm_rules 應還原。
@@ -4677,13 +4677,24 @@ async fn client_build_queue_claim_upload_and_download() {
     let lease = job["lease"].as_str().unwrap();
 
     use std::io::Write;
-    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-    zip.start_file("README", zip::write::SimpleFileOptions::default())
-        .unwrap();
-    zip.write_all(b"test artifact").unwrap();
-    let artifact = zip.finish().unwrap().into_inner();
+    // B-01：伺服器端 ZIP 結構驗證要求 Windows 產物頂層恰有一個 .msi、
+    // macOS 產物頂層恰有一個 .dmg，故兩平台須用各自形狀的 fixture，
+    // 不能再共用只有 README 的 ZIP（會被正確地以 400 拒絕）。
+    let make_artifact = |installer: &str| {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        zip.start_file("README", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"test artifact").unwrap();
+        zip.start_file(installer, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"test installer").unwrap();
+        zip.finish().unwrap().into_inner()
+    };
+    let artifact = make_artifact("rustdesk-managed-windows-x64.msi");
+    let mac_artifact = make_artifact("rustdesk-managed-macos-arm64.dmg");
     let digest = data_encoding::HEXLOWER.encode(&Sha256::digest(&artifact));
-    let request = |id: &str, method: &str, lease: &str, checksum: &str| {
+    let mac_digest = data_encoding::HEXLOWER.encode(&Sha256::digest(&mac_artifact));
+    let request = |id: &str, method: &str, lease: &str, checksum: &str, body: &[u8]| {
         Request::builder()
             .method(method)
             .uri(format!("/api/internal/client-builds/{id}/artifact"))
@@ -4691,7 +4702,7 @@ async fn client_build_queue_claim_upload_and_download() {
             .header("x-build-lease", lease)
             .header("x-build-sha256", checksum)
             .body(if method == "PUT" {
-                Body::from(artifact.clone())
+                Body::from(body.to_vec())
             } else {
                 Body::empty()
             })
@@ -4704,6 +4715,7 @@ async fn client_build_queue_claim_upload_and_download() {
             "PUT",
             &uuid::Uuid::new_v4().to_string(),
             &digest,
+            &artifact,
         ))
         .await
         .unwrap();
@@ -4711,7 +4723,7 @@ async fn client_build_queue_claim_upload_and_download() {
     for method in ["PUT", "GET", "PUT"] {
         let uploaded = app
             .clone()
-            .oneshot(request(id, method, lease, &digest))
+            .oneshot(request(id, method, lease, &digest, &artifact))
             .await
             .unwrap();
         assert_eq!(uploaded.status(), StatusCode::OK);
@@ -4792,7 +4804,13 @@ async fn client_build_queue_claim_upload_and_download() {
     let mac_lease = claimed["lease"].as_str().unwrap();
     assert_eq!(
         app.clone()
-            .oneshot(request(mac_id, "PUT", mac_lease, &digest))
+            .oneshot(request(
+                mac_id,
+                "PUT",
+                mac_lease,
+                &mac_digest,
+                &mac_artifact
+            ))
             .await
             .unwrap()
             .status(),
@@ -5197,8 +5215,12 @@ async fn native_oidc_polls_only_after_browser_second_factor() {
         .await
         .unwrap();
     let (secret, _) = rustdesk_api::tfa::generate_secret("oidc-fixture", "RustDesk").unwrap();
+    // v0.21 起 TOTP secret 以 enc:v1: 加密儲存，明文寫入 DB 會被
+    // totp_plaintext fail-closed 拒絕（OTP 永遠無效），fixture 須存加密值；
+    // 明文 secret 仍保留供下方產生 OTP。
+    let stored_secret = rustdesk_api::secret::encrypt_stored(&secret).unwrap();
     sqlx::query("UPDATE users SET tfa_secret = ?, tfa_enabled = TRUE, ip_whitelist = '10.0.0.0/8' WHERE guid = ?")
-        .bind(&secret)
+        .bind(&stored_secret)
         .bind(&user)
         .execute(&pool)
         .await
@@ -5250,6 +5272,14 @@ async fn native_oidc_polls_only_after_browser_second_factor() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+    // OTP 無效時 complete_mfa 也回 200（重顯表單），須以內容確認真的完成，
+    // 否則失敗只會延後表現為 poll 回 "No authed oidc is found"。
+    let mfa_body = response.into_body().collect().await.unwrap().to_bytes();
+    assert!(
+        String::from_utf8_lossy(&mfa_body).contains("SSO 登入完成"),
+        "MFA 應完成：{}",
+        String::from_utf8_lossy(&mfa_body)
+    );
     let (_, wrong_device) = get_json(&app, &format!("{poll}&uuid=another-device"), None).await;
     assert_eq!(wrong_device["error"], "No authed oidc is found");
     let (status, denied) = get_json(&app, &matching, None).await;
@@ -5751,19 +5781,12 @@ async fn client_api_contract_endpoints() {
     assert_eq!(grant["accepted"], false, "{grant}");
     assert!(grant["server_time"].is_number(), "{grant}");
 
-    // plugin-sign stub 與 logout
+    // plugin-sign stub（logout 移至測試最後：A-H7 起登出會遞增
+    // token_version 撤銷既有 JWT，之後同一 token 不可再用）
     let (s, v) = post_json(&app, "/api/plugin-sign", Some(token), json!({})).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     let (s, _) = post_json(&app, "/api/plugin-sign", None, json!({})).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
-    let (s, v) = post_json(
-        &app,
-        "/api/logout",
-        Some(token),
-        json!({"id":"contract-device","uuid":"u"}),
-    )
-    .await;
-    assert_eq!(s, StatusCode::OK, "{v}");
 
     // audit file/alarm 上傳（無認證、200 空 body）
     for (path, body) in [
@@ -5933,4 +5956,22 @@ async fn client_api_contract_endpoints() {
     let (s, v) = get_json(&app, "/api/login", None).await;
     assert_eq!(s, StatusCode::METHOD_NOT_ALLOWED);
     assert_eq!(v["error"], "Method not allowed");
+
+    // logout：成功後既有 JWT 立即失效（A-H7 撤銷語意）
+    let (s, v) = post_json(
+        &app,
+        "/api/logout",
+        Some(token),
+        json!({"id":"contract-device","uuid":"u"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, v) = post_json(
+        &app,
+        "/api/currentUser",
+        Some(token),
+        json!({"id":"contract-device","uuid":"u"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "{v}");
 }
