@@ -758,6 +758,10 @@ mod tests {
             .await
             .unwrap();
         crate::db::run_migrations(&pool, 30).await.unwrap();
+        // A-M5：JIT 預設關閉；本測試驗證的是開啟 JIT 時的自動建帳號競態。
+        crate::routes::admin_settings::set_setting(&pool, "sso_jit_enabled", "true")
+            .await
+            .unwrap();
         let subject = uuid::Uuid::new_v4().to_string();
         let claims: Claims = serde_json::from_value(json!({
             "iss": "https://idp.example.test",
@@ -790,5 +794,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(created, 1);
+        sqlx::query("DELETE FROM settings WHERE skey = 'sso_jit_enabled'")
+            .execute(&pool)
+            .await
+            .unwrap();
     }
 }

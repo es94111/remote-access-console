@@ -1,5 +1,7 @@
 # 受管連線與原生安裝檔
 
+> 升級／備份／還原（含受管模式的 COMPOSE_FILES 與建置產物）見 [UPGRADE_BACKUP_RESTORE.md](UPGRADE_BACKUP_RESTORE.md)。
+
 > 授權：受管核心 hbbs/hbbr 為修改自 AGPL-3.0 rustdesk-server 的程式。
 > 依 AGPL-3.0 §13，對應原始碼由 API 的合規頁提供：
 > `GET /api/compliance`（未登入可存取，經後台網域反代亦可達），

@@ -126,27 +126,13 @@ pub async fn create_token(
     let guid = uuid::Uuid::new_v4().to_string();
     // A-H2 / review2-A N1：token 改為 `rdt_<id>_<secret>` 格式，secret 只存 SHA-256
     // （可索引單列查詢）。舊設計每次驗證要對全表做最多 100 次 Argon2（未登入 CPU
-    // DoS，且第 101 個以後的 token 永遠比對不到）。先插列取 id，再以 id 產生 token
-    // 並存其 SHA-256。
+    // DoS，且第 101 個以後的 token 永遠比對不到）。
     // N1 回歸修正：絕對不要從已格式化的 token 字串反切 secret——base64url 字母表
     // 含 `_`，`rsplit('_')` 會在 secret 含 `_` 時（約 49%）取錯片段，導致新 token
-    // 永遠驗不過。改為保留未格式化的 secret 字串直接算雜湊；INSERT + UPDATE 在
-    // 同一交易內，UPDATE 失敗不留無效 token 列。
-    let mut tx = state.pool.begin().await?;
-    sqlx::query(
-        "INSERT INTO api_tokens (guid, name, token_hash, created_by, permissions, expires_at)
-         VALUES (?, ?, '', ?, ?, ?)",
-    )
-    .bind(&guid)
-    .bind(body.name.trim())
-    .bind(user.0.sub)
-    .bind(&perms)
-    .bind(expires)
-    .execute(&mut *tx)
-    .await?;
-    let token_id: i64 = sqlx::query_scalar("SELECT LAST_INSERT_ID()")
-        .fetch_one(&mut *tx)
-        .await?;
+    // 永遠驗不過。改為保留未格式化的 secret 字串直接算雜湊。
+    // secret 的 SHA-256 不依賴列 id，故先產生 secret、單一 INSERT 同時寫入
+    // token_sha256，再以 INSERT 結果的 id 組 token；不需交易 + UPDATE，
+    // 也不留「已插列但無效」的 token。
     let secret = {
         let mut bytes = [0u8; 32];
         use rand::Rng;
@@ -154,14 +140,26 @@ pub async fn create_token(
         use base64::Engine;
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
     };
-    let token = format!("rdt_{token_id}_{secret}");
     let sha256 = token_secret_sha256(&secret);
-    sqlx::query("UPDATE api_tokens SET token_sha256 = ? WHERE id = ?")
-        .bind(&sha256)
-        .bind(token_id)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
+    let inserted = sqlx::query(
+        "INSERT INTO api_tokens
+             (guid, name, token_hash, token_sha256, created_by, permissions, expires_at)
+         VALUES (?, ?, '', ?, ?, ?, ?)",
+    )
+    .bind(&guid)
+    .bind(body.name.trim())
+    .bind(&sha256)
+    .bind(user.0.sub)
+    .bind(&perms)
+    .bind(expires)
+    .execute(&state.pool)
+    .await?;
+    // 不要用 `SELECT LAST_INSERT_ID()` 以 i64 解碼：MySQL 該函式回傳
+    // BIGINT UNSIGNED，sqlx 的 i64 型別相容檢查會拒絕（i64 對
+    // BIGINT UNSIGNED），使建立 token 一律 500。改取 INSERT 結果的
+    // last_insert_id（u64），與 oidc_login::resolve_user 的既有寫法一致。
+    let token_id = inserted.last_insert_id() as i64;
+    let token = format!("rdt_{token_id}_{secret}");
     super::log_console(
         &state.pool,
         user.0.sub,

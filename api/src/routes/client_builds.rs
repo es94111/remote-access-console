@@ -834,10 +834,12 @@ async fn spool(
 /// B-01 server-side ZIP content validation (stopgap until workstation Ed25519
 /// signatures land; see CONSOLIDATED-FIXES.md). After spool, before marking
 /// ready, read only the central-directory metadata (no file extraction):
-/// - at most 1000 entries; reject absolute paths, `..`, backslash separators, symlinks
-/// - per-file and total uncompressed size caps, decompression-ratio cap (zip bomb)
-/// - Windows: exactly one .msi, no .exe/.dll/.sys/.bat/.ps1/.vbs/.js
-/// - macOS: exactly one .dmg
+///
+///   - at most 1000 entries; reject absolute paths, `..`, backslash separators, symlinks
+///   - per-file and total uncompressed size caps, decompression-ratio cap (zip bomb)
+///   - Windows: exactly one .msi, no .exe/.dll/.sys/.bat/.ps1/.vbs/.js
+///   - macOS: exactly one .dmg
+///
 /// A malicious workstation can still upload a structurally valid but malicious
 /// package; a pass only means the structure matches expectations. list/download
 /// expose artifact_checked so the UI can warn on unverified artifacts.
@@ -854,7 +856,7 @@ fn validate_artifact_zip(path: &FsPath, platform: &str) -> Result<(), ApiError> 
     let file = std::fs::File::open(path).map_err(|e| ApiError::internal(e.to_string()))?;
     let mut archive =
         zip::ZipArchive::new(file).map_err(|_| ApiError::bad_request("Invalid artifact ZIP"))?;
-    if archive.len() == 0 || archive.len() > MAX_ENTRIES {
+    if archive.is_empty() || archive.len() > MAX_ENTRIES {
         return Err(ApiError::bad_request("Invalid artifact ZIP entry count"));
     }
     let mut total_uncompressed: u64 = 0;
@@ -946,23 +948,19 @@ fn validate_artifact_zip(path: &FsPath, platform: &str) -> Result<(), ApiError> 
             }
         }
     }
+    // review2-B N-01：DB 內 macOS 平台實際存的是 MACOS_QUEUE
+    //（"macos-arm64-27.2"），舊版只比對 "macos-arm64" 永遠落入 `_`，
+    // .dmg 數量檢查是死碼。改為先正規化再比對。
     match platform {
-        "windows-x64" => {
-            if msi_count != 1 {
-                return Err(ApiError::bad_request(
-                    "Windows artifact must contain exactly one .msi",
-                ));
-            }
+        "windows-x64" if msi_count != 1 => {
+            return Err(ApiError::bad_request(
+                "Windows artifact must contain exactly one .msi",
+            ));
         }
-        // review2-B N-01：DB 內 macOS 平台實際存的是 MACOS_QUEUE
-        //（"macos-arm64-27.2"），舊版只比對 "macos-arm64" 永遠落入 `_`，
-        // .dmg 數量檢查是死碼。改為先正規化再比對。
-        MACOS_QUEUE | "macos-arm64" | "macos-x64" => {
-            if dmg_count != 1 {
-                return Err(ApiError::bad_request(
-                    "macOS artifact must contain exactly one .dmg",
-                ));
-            }
+        MACOS_QUEUE | "macos-arm64" | "macos-x64" if dmg_count != 1 => {
+            return Err(ApiError::bad_request(
+                "macOS artifact must contain exactly one .dmg",
+            ));
         }
         _ => {}
     }

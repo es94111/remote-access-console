@@ -1,5 +1,7 @@
 # Google Kubernetes Engine（GKE）部署教學
 
+> 升級／備份／還原的權威程序見 [UPGRADE_BACKUP_RESTORE.md](UPGRADE_BACKUP_RESTORE.md)；本文件保留 GKE 專屬步驟，兩者不一致時以權威指南為準。
+
 本教學會把此專案的 RustDesk Server 部署到 **GKE Autopilot**，適合個人或小型團隊先建立可用環境。完成後會得到：
 
 - 一個固定公網 IP，同時提供 RustDesk ID、打洞、Relay 與 HTTPS 管理後台。

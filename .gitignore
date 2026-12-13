@@ -25,3 +25,11 @@ Thumbs.db
 # Python
 __pycache__/
 *.pyc
+
+# 備份檔（含密鑰與個資，絕不提交）
+backups/
+rustdesk-backup-*.tar.gz*
+rustdesk-*.tar.gz
+rustdesk-secrets.yaml
+rustdesk-config.yaml
+rustdesk-mysql-*.sql

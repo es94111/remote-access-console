@@ -7,8 +7,12 @@
 
 ## 金鑰來源（重要）
 
-- 有設定 `SECRET_ENCRYPTION_KEY`（≥32 字元、不得與 `JWT_SECRET` 相同）時，
-  以專用金鑰加密；否則由 `JWT_SECRET` 衍生（域分離字串不同）。
+- 有設定 `SECRET_ENCRYPTION_KEY`（≥32 字元、不得與 `JWT_SECRET` 相同、
+  不得為已知弱值）時，以專用金鑰加密；未設定或為空字串時由
+  `JWT_SECRET` 衍生（域分離字串不同），空字串會在啟動 log 留警告。
+  Compose／GKE／Zeabur 範本皆已接線此變數（選填）；金鑰必須寫在
+  部署設定（`.env`／Secret／平台變數）內，備份時與資料庫一起保存，
+  見 [UPGRADE_BACKUP_RESTORE.md](UPGRADE_BACKUP_RESTORE.md)。
 - **輪換 `JWT_SECRET` 且未設定專用金鑰時，全部既有密文同時失效**：
   TOTP 使用者全部無法登入、SMTP/OIDC/LDAP/SAML 同時故障，
   解密失敗會寫警告日誌（`密鑰密文解密失敗`），密鑰值回空字串（fail-closed）。

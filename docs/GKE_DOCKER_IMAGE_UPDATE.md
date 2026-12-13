@@ -1,5 +1,7 @@
 # GKE Docker Image 更新與回復手冊
 
+> 升級／備份／還原的權威程序見 [UPGRADE_BACKUP_RESTORE.md](UPGRADE_BACKUP_RESTORE.md)；本文件保留 GKE 專屬步驟，兩者不一致時以權威指南為準。
+
 本手冊適用於目前的 RustDesk GKE 部署：
 
 | 項目 | 值 |

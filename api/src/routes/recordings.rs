@@ -386,11 +386,13 @@ async fn resolve_stored_path(dir: &FsPath, stored_name: &str) -> Option<PathBuf>
 /// 刪除用驗證（review2-B N-10、R3-04）：回傳**原始儲存路徑**（連結
 /// 本身），刪除時刪連結而非 canonical 目標——舊版刪 canonical 目標會
 /// 在儲存目錄內有 symlink 時刪掉另一支錄影的實體檔案。
-/// - 檔案本身是 symlink：直接回傳原始路徑。`remove_file` 刪連結本身，
-///   不跟隨目標，故目標在目錄外也不會誤刪實體檔；舊版遇 symlink 回 None，
-///   delete／清理刪了 DB 紀錄卻留下檔案，孤兒掃描亦永久跳過，檔案滯留。
-/// - 一般檔案：canonical 父目錄正確，且 canonical 路徑 ==
-///   儲存目錄.join(檔名) 才回傳。
+///
+///   - 檔案本身是 symlink：直接回傳原始路徑。`remove_file` 刪連結本身，
+///     不跟隨目標，故目標在目錄外也不會誤刪實體檔；舊版遇 symlink 回 None，
+///     delete／清理刪了 DB 紀錄卻留下檔案，孤兒掃描亦永久跳過，檔案滯留。
+///   - 一般檔案：canonical 父目錄正確，且 canonical 路徑 ==
+///     儲存目錄.join(檔名) 才回傳。
+///
 /// `content()` 開 canonical 檔維持現狀（讀取語意正確）。
 async fn resolve_stored_link(dir: &FsPath, stored_name: &str) -> Option<PathBuf> {
     let path = stored_path(dir, stored_name)?;

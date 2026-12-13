@@ -170,3 +170,29 @@ jobs:
           docker run --rm --volume "$RUNNER_TEMP/image.tar:/scan/image.tar:ro" \
             aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 \
             image --input /scan/image.tar --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1
+
+  backup-restore-drill:
+    name: Backup/restore drill
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # 演練以本次建置的映像起完整 compose 部署，灌入代表性資料後
+      # 備份 → 銷毀 → 還原 → 驗證（見 docs/UPGRADE_BACKUP_RESTORE.md）。
+      # 密鑰皆為腳本隨機產生的一次性測試值，不使用任何 repo secret。
+      - name: Build api and web images
+        shell: bash
+        run: |
+          docker build --pull --tag rustdesk-api:ci api
+          docker build --pull --tag rustdesk-web:ci web
+
+      - name: Run backup/restore drill
+        shell: bash
+        env:
+          API_IMAGE: rustdesk-api:ci
+          WEB_IMAGE: rustdesk-web:ci
+        run: bash scripts/backup-restore-drill.sh
