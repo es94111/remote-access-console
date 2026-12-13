@@ -32,7 +32,7 @@ def cmd_share(args):
     require_token(args)
     if not args.guid or not args.type or not args.target:
         raise CliError("share 需要 --guid、--type 與 --target")
-    out_json(api(args, f"/api/admin/ab/{args.guid}/share", "POST", {
+    out_json(api(args, f"/api/admin/ab/{quote(args.guid, safe="")}/share", "POST", {
         "share_type": args.type,
         "target": args.target,
         "perm": args.perm or "read",
@@ -43,7 +43,7 @@ def cmd_unshare(args):
     require_token(args)
     if not args.guid or not args.type or not args.target:
         raise CliError("unshare 需要 --guid、--type 與 --target")
-    out_json(api(args, f"/api/admin/ab/{args.guid}/unshare", "POST", {
+    out_json(api(args, f"/api/admin/ab/{quote(args.guid, safe="")}/unshare", "POST", {
         "share_type": args.type,
         "target": args.target,
         "perm": "",
@@ -52,14 +52,14 @@ def cmd_unshare(args):
 
 def cmd_permissions(args):
     require_token(args)
-    data = api(args, f"/api/admin/ab/{args.guid}/permissions")
+    data = api(args, f"/api/admin/ab/{quote(args.guid, safe="")}/permissions")
     for p in data if isinstance(data, list) else []:
         print(f"{p.get('share_type')}\t{p.get('perm')}\t{p.get('target_name') or ''}\t{p.get('target_guid') or ''}")
 
 
 def cmd_password(args):
     require_token(args)
-    out_json(api(args, f"/api/admin/ab/{args.guid}/password", "POST", {"password": args.password or ""}), args)
+    out_json(api(args, f"/api/admin/ab/{quote(args.guid, safe="")}/password", "POST", {"password": args.password or ""}), args)
 
 
 def cmd_content(args):

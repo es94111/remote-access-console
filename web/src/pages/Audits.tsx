@@ -57,7 +57,7 @@ export default function Audits() {
       anchor.href = url;
       anchor.download = `audits_${kind}.csv`;
       anchor.click();
-      URL.revokeObjectURL(url);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : '匯出 CSV 失敗');
     } finally {

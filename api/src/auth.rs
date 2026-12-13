@@ -3,6 +3,12 @@ use argon2::Argon2;
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
 
+/// JWT 有效期（秒）。原為 7 天：外洩 token 的有效窗口過長，且登出無法撤銷
+/// （見 client.rs logout），故縮短為 1 小時。後續計畫：導入可撤銷的 refresh
+/// token（rotation + reuse detection）後再評估是否放寬；目前用戶端需於到期
+/// 後重新登入。
+pub const JWT_TTL_SECS: usize = 3600;
+
 /// JWT claims，內含使用者 id、是否管理員、token 版本。
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Claims {
@@ -29,7 +35,7 @@ pub fn verify_password(password: &str, hash: &str) -> bool {
         .is_ok()
 }
 
-/// 簽發 JWT。exp 為秒數（預設 7 天）。ver 為 token_version。
+/// 簽發 JWT。exp 為秒數（預設見 JWT_TTL_SECS，1 小時）。ver 為 token_version。
 pub fn sign_token(
     secret: &str,
     user_id: i64,

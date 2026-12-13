@@ -24,6 +24,14 @@ pub(crate) async fn migrate(pool: &MySqlPool) -> anyhow::Result<()> {
         device_id INT PRIMARY KEY, token_hash CHAR(64) NOT NULL UNIQUE, allow_guest BOOLEAN NOT NULL,
         expires_at DATETIME NOT NULL, FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4").execute(pool).await?;
+    // E-08：票證可選綁定裝置（expected_uuid / expected_key_hash）。
+    // 有綁定時 enroll 須比對，防票證外洩後任意裝置冒名註冊。
+    for (col, ddl) in [
+        ("expected_uuid", "ADD COLUMN expected_uuid VARCHAR(128)"),
+        ("expected_key_hash", "ADD COLUMN expected_key_hash CHAR(64)"),
+    ] {
+        ensure_column(pool, "managed_enrollments", col, ddl).await?;
+    }
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS managed_nonces (
         device_id INT NOT NULL, nonce CHAR(36) NOT NULL, expires_at DATETIME NOT NULL,
@@ -47,11 +55,35 @@ pub(crate) async fn migrate(pool: &MySqlPool) -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn ensure_column(pool: &MySqlPool, table: &str, col: &str, ddl: &str) -> anyhow::Result<()> {
+    let exists: Option<i64> = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.COLUMNS
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?",
+    )
+    .bind(table)
+    .bind(col)
+    .fetch_optional(pool)
+    .await?;
+    if exists.is_some_and(|n| n > 0) {
+        return Ok(());
+    }
+    sqlx::query(sqlx::AssertSqlSafe(format!("ALTER TABLE `{table}` {ddl}")))
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 #[derive(Deserialize)]
 pub struct TicketRequest {
     device_id: String,
     #[serde(default)]
     allow_guest: bool,
+    /// 可選：綁定裝置 UUID（enroll 時須與裝置回報的 uuid 一致）。
+    #[serde(default)]
+    device_uuid: Option<String>,
+    /// 可選：綁定裝置 Ed25519 公鑰（base64，enroll 時須與 pk 一致）。
+    #[serde(default)]
+    public_key: Option<String>,
 }
 
 pub async fn issue_ticket(
@@ -94,15 +126,88 @@ pub async fn issue_ticket(
     .await?
     .ok_or_else(|| ApiError::forbidden("只有管理員可核准全新的設備"))?;
     let target = device.require_scope(&scope, session.sub)?;
+    // R2-N6（E-08）：票證綁定改為預設必填。優先順序：
+    // 1) 呼叫端明確提供 device_uuid / public_key → 用提供的綁定；
+    // 2) 未提供時，若該設備已有 managed_devices 紀錄（曾登記），自動綁定
+    //    已登記的 uuid／公鑰（重新部署仍只接受同一台裝置）；
+    // 3) 全新設備且無綁定：只有管理員可核發無綁定票證（首次部署時裝置
+    //    金鑰尚無從得知）；非管理員必須提供 device_uuid 或 public_key，
+    //    否則 400。無綁定票證仍只有 10 分鐘有效、用過即刪。
+    let mut expected_uuid = body
+        .device_uuid
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && v.len() <= 128)
+        .map(str::to_owned);
+    let mut expected_key_hash = match body.public_key.as_deref() {
+        Some(pk) if !pk.trim().is_empty() => {
+            let raw = STANDARD.decode(pk.trim()).ok().and_then(|v| {
+                <[u8; 32]>::try_from(v).ok().and_then(|bytes| {
+                    VerifyingKey::from_bytes(&bytes)
+                        .ok()
+                        .filter(|k| !k.is_weak())
+                        .map(|_| hash(&bytes))
+                })
+            });
+            match raw {
+                Some(h) => Some(h),
+                None => {
+                    return Err(ApiError::bad_request("綁定的裝置公鑰格式無效"));
+                }
+            }
+        }
+        _ => None,
+    };
+    if expected_uuid.is_none() && expected_key_hash.is_none() {
+        let known: Option<(Vec<u8>, String)> = sqlx::query_as(
+            "SELECT public_key, device_uuid FROM managed_devices WHERE device_id = ?",
+        )
+        .bind(target)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((public_key, device_uuid)) = known {
+            expected_uuid = Some(device_uuid);
+            expected_key_hash = Some(hash(&public_key));
+        } else if !session.is_admin {
+            return Err(ApiError::bad_request(
+                "全新設備的部署票證須綁定裝置：請提供 device_uuid 或 public_key，\
+                 或由管理員核發首次部署票證",
+            ));
+        }
+    }
+    // R3-N2：明確提供的綁定若與已登記紀錄不一致即 400（fail fast，不要等
+    // 到 enroll 才回 ID_TAKEN；且下方 issue_ticket 的 ON DUPLICATE KEY
+    // UPDATE 會直接取代舊票證，錯誤綁定會覆寫上一張可用票證）。只比對
+    // 有提供的那一側：uuid／公鑰任一與紀錄不符即拒絕。
+    if expected_uuid.is_some() || expected_key_hash.is_some() {
+        let known: Option<(Vec<u8>, String)> = sqlx::query_as(
+            "SELECT public_key, device_uuid FROM managed_devices WHERE device_id = ?",
+        )
+        .bind(target)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((public_key, device_uuid)) = known {
+            if expected_uuid.as_deref().is_some_and(|u| u != device_uuid)
+                || expected_key_hash
+                    .as_deref()
+                    .is_some_and(|h| h != hash(&public_key))
+            {
+                return Err(ApiError::bad_request(
+                    "提供的裝置綁定與已登記裝置不符：請確認 device_uuid／public_key 為該設備已登記的值",
+                ));
+            }
+        }
+    }
     let token = format!("rdm-{}", super::oidc_login::secret());
-    sqlx::query("INSERT INTO managed_enrollments (device_id, token_hash, allow_guest, expires_at)
-        VALUES (?, ?, ?, TIMESTAMPADD(MINUTE, 10, UTC_TIMESTAMP()))
-        ON DUPLICATE KEY UPDATE token_hash = VALUES(token_hash), allow_guest = VALUES(allow_guest), expires_at = VALUES(expires_at)")
-        .bind(target).bind(hash(token.as_bytes())).bind(body.allow_guest).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO managed_enrollments (device_id, token_hash, allow_guest, expires_at, expected_uuid, expected_key_hash)
+        VALUES (?, ?, ?, TIMESTAMPADD(MINUTE, 10, UTC_TIMESTAMP()), ?, ?)
+        ON DUPLICATE KEY UPDATE token_hash = VALUES(token_hash), allow_guest = VALUES(allow_guest), expires_at = VALUES(expires_at), expected_uuid = VALUES(expected_uuid), expected_key_hash = VALUES(expected_key_hash)")
+        .bind(target).bind(hash(token.as_bytes())).bind(body.allow_guest).bind(&expected_uuid).bind(&expected_key_hash).execute(&mut *tx).await?;
+    let bound = expected_uuid.is_some() || expected_key_hash.is_some();
     tx.commit().await?;
     super::log_console(&state.pool, session.sub, "device_enrollment_issue", id).await;
     Ok(Json(
-        json!({ "token": token, "device_id": id, "expires_in": 600 }),
+        json!({ "token": token, "device_id": id, "expires_in": 600, "bound": bound }),
     ))
 }
 
@@ -126,8 +231,14 @@ pub(crate) async fn enroll(
         return Ok(Json(json!({"result": "INVALID_INPUT"})));
     };
     let mut tx = state.pool.begin().await?;
-    let (target, allow_guest): (i64, bool) = sqlx::query_as(
-        "SELECT d.id, e.allow_guest FROM managed_enrollments e JOIN devices d ON d.id = e.device_id
+    let (target, allow_guest, expected_uuid, expected_key_hash): (
+        i64,
+        bool,
+        Option<String>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT d.id, e.allow_guest, e.expected_uuid, e.expected_key_hash
+         FROM managed_enrollments e JOIN devices d ON d.id = e.device_id
          WHERE e.token_hash = ? AND BINARY d.guid = BINARY ? AND d.status <> 0
              AND e.expires_at > UTC_TIMESTAMP() FOR UPDATE",
     )
@@ -136,6 +247,18 @@ pub(crate) async fn enroll(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| ApiError::unauthorized("部署票證無效或已使用"))?;
+    // E-08：票證有裝置綁定時，enroll 的 uuid / 公鑰須與綁定一致，
+    // 否則拒絕（票證外洩也無法在別台裝置上使用）。
+    if let Some(expected) = expected_uuid.as_deref() {
+        if expected != uuid {
+            return Err(ApiError::unauthorized("部署票證與裝置不符"));
+        }
+    }
+    if let Some(expected) = expected_key_hash.as_deref() {
+        if expected != hash(key.as_bytes()) {
+            return Err(ApiError::unauthorized("部署票證與裝置不符"));
+        }
+    }
     let existing: Option<(Vec<u8>, String)> = sqlx::query_as(
         "SELECT public_key, device_uuid FROM managed_devices WHERE device_id = ? FOR UPDATE",
     )

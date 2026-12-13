@@ -75,7 +75,15 @@ spec:
       containers:
         - name: caddy
           image: caddy:2.11.9-alpine
-          imagePullPolicy: IfNotPresent
+          imagePullPolicy: Always
+          # Caddy 需 root 綁定 80/443 埠，故不設 runAsNonRoot；僅降權：
+          # 禁止提權、drop 全部 capabilities 後補回綁定特權埠所需的
+          # NET_BIND_SERVICE。
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+              add: ["NET_BIND_SERVICE"]
           env:
             # Managed mode: same secret as the core; optional so general
             # mode deployments without the secret still start.

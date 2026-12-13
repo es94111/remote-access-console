@@ -15,6 +15,7 @@
 import argparse
 import sys
 import urllib.parse
+from urllib.parse import quote
 
 from lib import CliError, add_common_args, find_guid, out_json, request, require_token
 
@@ -51,13 +52,13 @@ def cmd_view(args):
 
 def cmd_delete(args):
     require_token(args)
-    out_json(api(args, f"/api/devices/{args.guid}", "DELETE"), args)
+    out_json(api(args, f"/api/devices/{quote(args.guid, safe="")}", "DELETE"), args)
 
 
 def cmd_enable(args, enabled):
     require_token(args)
     action = "enable" if enabled else "disable"
-    out_json(api(args, f"/api/devices/{args.guid}/{action}", "POST"), args)
+    out_json(api(args, f"/api/devices/{quote(args.guid, safe="")}/{action}", "POST"), args)
 
 
 def cmd_group(args):
@@ -66,12 +67,12 @@ def cmd_group(args):
     if args.group:
         data = api(args, "/api/admin/groups/devices")
         gid = find_guid(data if isinstance(data, list) else [], "設備群組", args.group)
-    out_json(api(args, f"/api/devices/{args.guid}/group", "POST", {"device_group_guid": gid}), args)
+    out_json(api(args, f"/api/devices/{quote(args.guid, safe="")}/group", "POST", {"device_group_guid": gid}), args)
 
 
 def cmd_history(args):
     require_token(args)
-    out_json(api(args, f"/api/devices/{args.guid}/history"), args)
+    out_json(api(args, f"/api/devices/{quote(args.guid, safe="")}/history"), args)
 
 
 def cmd_assign(args):

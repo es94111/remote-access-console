@@ -13,6 +13,15 @@ use crate::models::User;
 /// 2FA 過期天數（官方預設 180 天未更新密鑰視為已過期）。
 const TFA_EXPIRE_DAYS: i64 = 180;
 
+/// 2FA 管理操作僅限真正管理員：委派的 `users:manage_2fa` 權限持有者若可對他人
+/// 產生密鑰／備用碼，即可直接接管該帳號（見 A-H4）。狀態查詢維持權限檢查。
+fn require_admin(session: &Session) -> Result<(), ApiError> {
+    if !session.is_admin {
+        return Err(ApiError::forbidden("Admin permission required"));
+    }
+    Ok(())
+}
+
 /// 查詢使用者 2FA 狀態（是否已啟用、是否已過期）。
 /// 官方 2FA 有 3 種狀態：未啟用、已啟用、已過期（180 天未更新密鑰）。
 pub async fn status(
@@ -64,19 +73,29 @@ pub async fn generate(
     let _ = session
         .require_perm(&state.pool, "users:manage_2fa")
         .await?;
+    require_admin(&session)?;
     session.require_user_in_scope(&state.pool, &guid).await?;
     let u: User = sqlx::query_as("SELECT * FROM users WHERE guid = ?")
         .bind(&guid)
         .fetch_optional(&state.pool)
         .await?
         .ok_or_else(|| ApiError::not_found("使用者不存在"))?;
+    // 已啟用 2FA 時拒絕靜默覆寫密鑰：覆寫會使受害者原驗證器立即失效，
+    // 呼叫者又拿到新密鑰明文，等同接管帳號。需先停用再重新產生。
+    if u.tfa_enabled {
+        return Err(ApiError::bad_request(
+            "該使用者已啟用 2FA，請先停用後再重新產生密鑰",
+        ));
+    }
 
     let account = if u.email.is_empty() { u.name } else { u.email };
     let (secret, uri) = crate::tfa::generate_secret(&account, "RustDesk")?;
 
-    // 先存密鑰（未啟用）；啟用需驗證碼。
+    // 先存密鑰（未啟用）；啟用需驗證碼。密鑰以部署金鑰加密儲存（見 secret.rs）。
+    let stored =
+        crate::secret::encrypt_stored(&secret).map_err(|e| ApiError::internal(e.to_string()))?;
     sqlx::query("UPDATE users SET tfa_secret = ? WHERE id = ?")
-        .bind(&secret)
+        .bind(&stored)
         .bind(u.id)
         .execute(&state.pool)
         .await?;
@@ -99,6 +118,7 @@ pub async fn enable(
     let _ = session
         .require_perm(&state.pool, "users:manage_2fa")
         .await?;
+    require_admin(&session)?;
     session.require_user_in_scope(&state.pool, &guid).await?;
     let u: User = sqlx::query_as("SELECT * FROM users WHERE guid = ?")
         .bind(&guid)
@@ -109,7 +129,11 @@ pub async fn enable(
     if u.tfa_secret.is_empty() {
         return Err(ApiError::bad_request("尚未產生密鑰，請先呼叫產生介面"));
     }
-    if !crate::tfa::verify_otp(&u.tfa_secret, &body.code) {
+    if super::client::check_login_locked(&state, &u.name).await {
+        return Err(ApiError::forbidden("驗證嘗試過多，請稍候再試"));
+    }
+    if !crate::tfa::verify_otp(&crate::secret::totp_plaintext(&u.tfa_secret), &body.code) {
+        super::client::detect_brute_force(&state, &u.name).await;
         return Err(ApiError::bad_request("驗證碼錯誤"));
     }
 
@@ -140,6 +164,7 @@ pub async fn disable(
     let _ = session
         .require_perm(&state.pool, "users:manage_2fa")
         .await?;
+    require_admin(&session)?;
     session.require_user_in_scope(&state.pool, &guid).await?;
     sqlx::query(
         "UPDATE users
@@ -180,6 +205,7 @@ pub async fn generate_backup_codes(
     let _ = session
         .require_perm(&state.pool, "users:manage_2fa")
         .await?;
+    require_admin(&session)?;
     session.require_user_in_scope(&state.pool, &guid).await?;
     let uid: (i64,) = sqlx::query_as("SELECT id FROM users WHERE guid = ?")
         .bind(&guid)

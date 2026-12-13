@@ -43,7 +43,7 @@ pub(crate) async fn run_migrations(
             note TEXT,
             is_admin BOOLEAN NOT NULL DEFAULT FALSE,
             status TINYINT NOT NULL DEFAULT 1 COMMENT '0=disabled,1=normal,-1=unverified',
-            tfa_secret VARCHAR(64) NOT NULL DEFAULT '',
+            tfa_secret VARCHAR(255) NOT NULL DEFAULT '',
             tfa_enabled BOOLEAN NOT NULL DEFAULT FALSE,
             email_verified BOOLEAN NOT NULL DEFAULT FALSE,
             role_id INT,
@@ -333,7 +333,7 @@ pub(crate) async fn run_migrations(
     for (col, ddl) in [
         (
             "tfa_secret",
-            "ADD COLUMN tfa_secret VARCHAR(64) NOT NULL DEFAULT ''",
+            "ADD COLUMN tfa_secret VARCHAR(255) NOT NULL DEFAULT ''",
         ),
         (
             "tfa_enabled",
@@ -357,7 +357,7 @@ pub(crate) async fn run_migrations(
         ("tfa_enabled_at", "ADD COLUMN tfa_enabled_at DATETIME"),
         (
             "tfa_pending_secret",
-            "ADD COLUMN tfa_pending_secret VARCHAR(64)",
+            "ADD COLUMN tfa_pending_secret VARCHAR(255)",
         ),
         ("tfa_pending_until", "ADD COLUMN tfa_pending_until DATETIME"),
         (
@@ -371,6 +371,53 @@ pub(crate) async fn run_migrations(
     ] {
         ensure_column(pool, "users", col, ddl).await?;
     }
+
+    // TOTP 密鑰改加密儲存（enc:v1: + base64，約 120 字元）：把舊版 VARCHAR(64)
+    // 拓寬為 VARCHAR(255)，否則加密密文寫不進去。
+    for (col, ddl) in [
+        (
+            "tfa_secret",
+            "MODIFY COLUMN tfa_secret VARCHAR(255) NOT NULL DEFAULT ''",
+        ),
+        (
+            "tfa_pending_secret",
+            "MODIFY COLUMN tfa_pending_secret VARCHAR(255)",
+        ),
+    ] {
+        ensure_column_width(pool, "users", col, 255, ddl).await?;
+    }
+
+    // SAML 身分綁定表（比照 oidc_accounts）：identity = Issuer + NameID 的 SHA-256，
+    // 登入時只認綁定，不再僅憑 email 認人（A-C2）。
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS saml_accounts (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            identity_hash CHAR(64) NOT NULL UNIQUE,
+            user_id INT NOT NULL,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+            INDEX idx_saml_accounts_user (user_id)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    // 已使用的 SAML Assertion ID（一次性去重，防重放；A-C1）。
+    // 過期列由 saml_acs 每次順手清理。
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS saml_used_assertions (
+            assertion_id VARCHAR(255) NOT NULL PRIMARY KEY,
+            used_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            expires_at DATETIME NOT NULL,
+            INDEX idx_saml_used_assertions_expiry (expires_at)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+        "#,
+    )
+    .execute(pool)
+    .await?;
 
     // 管理角色三型態（global/individual/group_scoped）與群組範圍。
     ensure_column(
@@ -521,6 +568,22 @@ pub(crate) async fn run_migrations(
         "api_tokens",
         "expires_at",
         "ADD COLUMN expires_at DATETIME",
+    )
+    .await?;
+    // 新格式 token（rdt_<id>_<secret>）的 SHA-256，可索引單列查詢（A-H2）。
+    // 舊 token 此欄為 NULL，走有限的舊版比對路徑。
+    ensure_column(
+        pool,
+        "api_tokens",
+        "token_sha256",
+        "ADD COLUMN token_sha256 CHAR(64)",
+    )
+    .await?;
+    ensure_index(
+        pool,
+        "api_tokens",
+        "idx_api_tokens_sha256",
+        "ADD INDEX idx_api_tokens_sha256 (token_sha256)",
     )
     .await?;
 
@@ -814,6 +877,31 @@ async fn ensure_column(pool: &MySqlPool, table: &str, col: &str, ddl: &str) -> a
             .execute(pool)
             .await?;
     }
+    Ok(())
+}
+
+/// 若欄位寬度不足則拓寬（用於加密密文等需更長欄位的遷移）。
+async fn ensure_column_width(
+    pool: &MySqlPool,
+    table: &str,
+    col: &str,
+    min_width: i64,
+    ddl: &str,
+) -> anyhow::Result<()> {
+    let width: Option<i64> = sqlx::query_scalar(
+        "SELECT CHARACTER_MAXIMUM_LENGTH FROM information_schema.COLUMNS
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?",
+    )
+    .bind(table)
+    .bind(col)
+    .fetch_optional(pool)
+    .await?;
+    if width.is_some_and(|w| w >= min_width) {
+        return Ok(());
+    }
+    sqlx::query(sqlx::AssertSqlSafe(format!("ALTER TABLE `{table}` {ddl}")))
+        .execute(pool)
+        .await?;
     Ok(())
 }
 

@@ -6,9 +6,24 @@ metadata:
 spec:
   template:
     spec:
+      # 非 root 執行：api 映像為 distroless nonroot（uid 65532；見
+      # api/Dockerfile）。fsGroup 讓 /data/managed-builds 資料卷可由該
+      # 使用者寫入。readOnlyRootFilesystem：已做程式碼確認（同
+      # deploy/gke/workloads.yaml 的 api 說明），另掛 emptyDir /tmp；
+      # 尚未在真實叢集實測，部署後請確認 Pod 正常啟動。
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        fsGroup: 65532
       containers:
         - name: api
           image: registry.example.com/rustdesk/api:replace-me
+          imagePullPolicy: Always
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           env:
             - name: ID_SERVER
               valueFrom:
@@ -44,7 +59,18 @@ spec:
           volumeMounts:
             - name: build-artifacts
               mountPath: /data/managed-builds
+            # review3-D R3-N2：錄影目錄（預設 /data/recordings）。
+            # readOnlyRootFilesystem 下未掛 volume 時啟用錄影即失敗。
+            - name: recordings-data
+              mountPath: /data/recordings
+            - name: tmp
+              mountPath: /tmp
       volumes:
         - name: build-artifacts
           persistentVolumeClaim:
             claimName: build-artifacts
+        - name: recordings-data
+          persistentVolumeClaim:
+            claimName: recordings-data
+        - name: tmp
+          emptyDir: {}

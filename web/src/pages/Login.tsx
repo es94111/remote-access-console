@@ -13,6 +13,8 @@ export default function Login() {
   const [showPassword, setShowPassword] = useState(false);
   const [tfaCode, setTfaCode] = useState('');
   const [tfaRequired, setTfaRequired] = useState(false);
+  /** SAML 登入後 TOTP 續接用的 secret（存於 sessionStorage 'rustdesk_sso_mfa'，不顯示於畫面）。 */
+  const [samlMfaSecret, setSamlMfaSecret] = useState('');
   const [emailCheck, setEmailCheck] = useState(false);
   const [verificationCode, setVerificationCode] = useState('');
   const [oauth, setOauth] = useState(false);
@@ -23,6 +25,21 @@ export default function Login() {
   const nav = useNavigate();
 
   useEffect(() => {
+    // SAML 登入後 TOTP 續接：後端把 {secret, username} 寫進 sessionStorage，取後立即移除。
+    const mfaRaw = sessionStorage.getItem('rustdesk_sso_mfa');
+    if (mfaRaw) {
+      sessionStorage.removeItem('rustdesk_sso_mfa');
+      try {
+        const mfa = JSON.parse(mfaRaw);
+        if (mfa.username) setUsername(mfa.username);
+        if (mfa.secret) {
+          setSamlMfaSecret(mfa.secret);
+          setTfaRequired(true);
+        }
+      } catch {
+        setError('SAML 兩步驟驗證資料無法解析，請重新登入');
+      }
+    }
     const raw = sessionStorage.getItem('rustdesk_sso_result');
     if (raw) {
       sessionStorage.removeItem('rustdesk_sso_result');
@@ -51,6 +68,14 @@ export default function Login() {
     setError('');
     setLoading(true);
     try {
+      if (samlMfaSecret) {
+        // SAML + TOTP 續接：不走 adminLogin，改以 secret + 驗證碼續接 /login。
+        const resp = await api.samlMfaLogin(samlMfaSecret, username, tfaCode);
+        setToken(resp.access_token!);
+        setSession(resp.user!);
+        nav('/');
+        return;
+      }
       const resp = await api.adminLogin(
         username,
         password,

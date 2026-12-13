@@ -20,7 +20,16 @@ jobs:
         env:
           MYSQL_DATABASE: rustdeskci
           MYSQL_USER: rustdeskci
-          MYSQL_PASSWORD: rustdesk-ci-test-only
+          # 測試密碼優先用 repo secret CI_MYSQL_PASSWORD（review2-D D-L1）：
+          # github.run_id 是公開可見的 run 識別碼，不可當密碼。未設 secret
+          # 時退回 run 唯一值（僅讓 CI 能跑，仍屬可預測，勿視為安全密碼；
+          # 該 MySQL 只在 runner 本機 ephemeral 容器內使用）。
+          # 建立指引（review3-D R3-N6，維護者須先建立，否則 CI 永遠走 fallback）：
+          # GitHub repo → Settings → Secrets and variables → Actions →
+          # New repository secret，名稱 CI_MYSQL_PASSWORD，值以
+          # `openssl rand -base64 24` 產生。合併後第一次 CI 跑完時，確認
+          # 整合測試連線成功（Actions 日誌不應印出密碼值）。
+          MYSQL_PASSWORD: ${{ secrets.CI_MYSQL_PASSWORD || format('ci-{0}-{1}', github.run_id, github.run_attempt) }}
           MYSQL_RANDOM_ROOT_PASSWORD: 'yes'
         ports:
           - 3306/tcp
@@ -35,22 +44,15 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Rust 1.100.1
-        shell: bash
-        run: |
-          set -euo pipefail
-          export PATH="$HOME/.cargo/bin:$PATH"
-          if ! command -v rustup >/dev/null 2>&1; then
-            command -v curl >/dev/null 2>&1 || { echo "curl is required to install Rust" >&2; exit 1; }
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$RUST_VERSION"
-            export PATH="$HOME/.cargo/bin:$PATH"
-          fi
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy --component rustfmt
-          rustup default "$RUST_VERSION"
-          rustc --version
-          cargo --version
-          cargo clippy --version
-          rustfmt --version
+        # 取代舊的 curl|sh 裝 rustup（pipe-to-shell 無 checksum 驗證）。
+        # 工具鏈版本仍釘在 job 層 RUST_VERSION（1.100.1）。
+        # SHA 以 GitHub API 查核：dtolnay/rust-toolchain@v1 當時指向
+        # d915a31d3cb64096b97269d1c7dd6373c82e7d31（2026-12-10，
+        # "Add 1.100.1 patch release"），與本倉庫其他 Action 的 SHA 釘版慣例一致。
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: clippy, rustfmt
 
       - name: Clippy
         shell: bash
@@ -70,7 +72,7 @@ jobs:
 
       - name: Integration tests
         env:
-          TEST_DATABASE_URL: mysql://rustdeskci:rustdesk-ci-test-only@127.0.0.1:${{ job.services.mysql.ports['3306'] }}/rustdeskci
+          TEST_DATABASE_URL: mysql://rustdeskci:${{ secrets.CI_MYSQL_PASSWORD || format('ci-{0}-{1}', github.run_id, github.run_attempt) }}@127.0.0.1:${{ job.services.mysql.ports[3306] }}/rustdeskci
         shell: bash
         run: |
           cd api
@@ -83,7 +85,7 @@ jobs:
           set -euo pipefail
           export PATH="$HOME/.cargo/bin:$PATH"
           if ! command -v cargo-audit >/dev/null 2>&1; then
-            cargo install cargo-audit --locked
+            cargo install cargo-audit --version 0.23.0 --locked
           fi
           cargo audit --version
 
@@ -122,7 +124,7 @@ jobs:
 
       - name: Audit dependencies
         shell: bash
-        run: cd web && npm audit --audit-level=high
+        run: cd web && npm audit --audit-level=moderate
 
   docker:
     name: ${{ matrix.check }}

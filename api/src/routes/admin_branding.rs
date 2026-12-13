@@ -138,6 +138,14 @@ pub async fn set_branding(
     Json(body): Json<BrandingSetReq>,
 ) -> Result<Json<BrandingAdmin>, ApiError> {
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "settings:update").await?;
+    // B-09：品牌名會出現在郵件主旨等標頭相關位置，擋 CRLF／控制字元。
+    if body
+        .app_name
+        .chars()
+        .any(|c| c == '\r' || c == '\n' || c.is_control())
+    {
+        return Err(ApiError::bad_request("品牌名稱不可含換行或控制字元"));
+    }
     let app_name = body.app_name.trim().chars().take(64).collect::<String>();
     set_setting(&state.pool, K_APP_NAME, &app_name).await?;
     // logo 處理：keep_logo=true 保留原值；否則以 logo_data 覆寫（含大小檢查）

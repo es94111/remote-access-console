@@ -420,6 +420,14 @@ pub async fn force_logout(
     if res.rows_affected() == 0 {
         return Err(ApiError::not_found("使用者不存在"));
     }
+    // A-M1：強制登出同時刪除該使用者全部 API token（舊版只失效 JWT，
+    // API token 不受 token_version 影響，仍可繼續呼叫 API）。
+    let _ = sqlx::query(
+        "DELETE FROM api_tokens WHERE created_by = (SELECT id FROM users WHERE guid = ?)",
+    )
+    .bind(&guid)
+    .execute(&state.pool)
+    .await;
     super::log_console(
         &state.pool,
         session.sub,
@@ -687,6 +695,11 @@ pub async fn set_email_2fa(
     let _ = session
         .require_perm(&state.pool, "users:manage_2fa")
         .await?;
+    // review2-A N3：與 admin_tfa.rs 四個端點一致，改他人 Email 2FA 僅限真正
+    // 管理員；委派的 users:manage_2fa 持有者不得停用他人的第二因素。
+    if !session.is_admin {
+        return Err(ApiError::forbidden("Admin permission required"));
+    }
     session.require_user_in_scope(&state.pool, &guid).await?;
     let row: (String, bool) =
         sqlx::query_as("SELECT email, email_verified FROM users WHERE guid = ?")

@@ -103,10 +103,21 @@ export default function ClientBuilds() {
   }
 
   async function download(build: ClientBuild) {
+    // review2-B N-02：未驗證產物下載前要求確認（升級前產物皆為未驗證，
+    // 驗證失敗的產物根本不會變成 ready）。
+    if (build.artifact_checked === false && !window.confirm('此安裝包未通過伺服器端結構驗證（升級前產物），下載前請先核對 SHA-256。確定要下載嗎？')) {
+      return;
+    }
     setBusy(build.id);
     setError('');
     try {
-      const blob = await api.downloadClientBuild(build.id);
+      const { blob, verified } = await api.downloadClientBuild(build.id);
+      // R3-03：X-Artifact-Verified: false 時不可只 setError 就繼續下載——
+      // 標頭是 list 欄位之外的第二道防線，須要求確認，拒絕即中止下載。
+      if (!verified && !window.confirm('此安裝包的伺服器端驗證標頭為未驗證（與清單狀態不一致），請先核對 SHA-256 再安裝。確定要下載嗎？')) {
+        setError('已取消下載：此安裝包未通過伺服器端驗證。');
+        return;
+      }
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement('a');
       anchor.href = url;
@@ -191,6 +202,7 @@ export default function ClientBuilds() {
                     {build.failure_detail && <div className="text-muted">{build.failure_detail}</div>}
                   </div>}
                   {build.status === 'ready' && build.expires_at && <div className="text-muted">效期至 {formatDateTime(build.expires_at, timezone)}</div>}
+                  {build.status === 'ready' && build.artifact_checked === false && <div className="text-muted">未驗證：未通過伺服器端結構驗證（升級前產物），下載前請核對 SHA-256；安裝包未經簽章驗證，內容仍可能被竄改。</div>}
                 </td>
                 <td>
                   {build.size_bytes !== null ? formatSize(build.size_bytes) : '—'}

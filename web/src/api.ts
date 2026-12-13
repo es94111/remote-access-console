@@ -93,6 +93,35 @@ export function clearSession() {
   notifySessionChanged();
 }
 
+/// 共用登出（review2-C N-03）：先通知後端撤銷 JWT（POST /api/logout，
+/// 後端遞增 token_version），再清本機 session、導向登入頁。
+/// 舊版 `void fetch(...)` 後立即整頁導向，瀏覽器可能在 unload 時取消
+/// 進行中的請求，撤銷能否抵達後端全憑競態；改為 `await` 並加
+/// `keepalive: true`，失敗也不阻擋本機登出（後端登出失敗時 token 仍會
+/// 在 1 小時 TTL 後過期）。App.tsx 與 AccountSecurity 的登出路徑皆走此函式。
+export async function logoutAndRedirect() {
+  const token = getToken();
+  try {
+    await fetch('/api/logout', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: '{}',
+      keepalive: true,
+      // R3-N1：/api/logout 卡住時登出頁面會凍住（await 在 clearSession
+      // 之前）。5 秒超時後仍清 session、仍導向；token 仍在 1 小時 TTL
+      // 後過期，與後端登出失敗的處理一致。
+      signal: AbortSignal.timeout(5000),
+    });
+  } catch {
+    // 後端登出失敗不阻擋本機登出。
+  }
+  clearSession();
+  window.location.href = '/login';
+}
+
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const token = getToken();
   const headers: Record<string, string> = {
@@ -242,6 +271,13 @@ export const api = {
       body: JSON.stringify({ username, password, tfaCode, verificationCode }),
     });
   },
+  /** SAML 登入後 TOTP 續接：以後端發的 secret + 驗證碼走一般 /login 續接。 */
+  samlMfaLogin(secret: string, username: string, tfaCode: string) {
+    return request<AdminLoginResp>('/login', {
+      method: 'POST',
+      body: JSON.stringify({ type: 'email_code', secret, tfaCode, username, id: 'saml', uuid: 'saml' }),
+    });
+  },
   myTfa() {
     return request<{ enabled: boolean; sso_reauthenticated: boolean }>('/admin/me/tfa');
   },
@@ -295,8 +331,10 @@ export const api = {
   listDevices(q?: string) {
     return request<{ devices: Device[] }>(`/devices${q ? `?q=${encodeURIComponent(q)}` : ''}`);
   },
-  issueEnrollment(device_id: string, allow_guest: boolean) {
-    return request<{ token: string; device_id: string; expires_in: number }>('/admin/device-enrollment', { method: 'POST', body: JSON.stringify({ device_id, allow_guest }) });
+  // R2-N6：核發部署票證可帶裝置綁定（device_uuid / public_key，base64）。
+  // 未帶時後端自動綁定已登記裝置；全新設備僅管理員可核發無綁定票證。
+  issueEnrollment(device_id: string, allow_guest: boolean, binding?: { device_uuid?: string; public_key?: string }) {
+    return request<{ token: string; device_id: string; expires_in: number; bound: boolean }>('/admin/device-enrollment', { method: 'POST', body: JSON.stringify({ device_id, allow_guest, ...binding }) });
   },
   listManagedSessions() {
     return request<ManagedSession[]>('/admin/sessions');
@@ -535,11 +573,12 @@ export const api = {
   createInvite(body: { name: string; email?: string; is_admin?: boolean }) {
     return request<{ token: string; link: string; name: string; expires_at: string }>('/admin/invites', { method: 'POST', body: JSON.stringify(body) });
   },
-  sendInvite(token: string) {
-    return request<{ mail_state: string }>(`/admin/invites/${encodeURIComponent(token)}/send`, { method: 'POST' });
+  // review2-A N11 / review2-C N-08：撤銷／寄送以邀請 id 定位，token 不進 URL。
+  sendInvite(id: number) {
+    return request<{ mail_state: string }>(`/admin/invites/${id}/send`, { method: 'POST' });
   },
-  revokeInvite(token: string) {
-    return request<unknown>(`/admin/invites/${token}`, { method: 'DELETE' });
+  revokeInvite(id: number) {
+    return request<unknown>(`/admin/invites/${id}`, { method: 'DELETE' });
   },
 
   // 2FA 備用碼
@@ -693,7 +732,9 @@ export const api = {
       const data = await res.json().catch(() => null);
       throw new Error(data?.error || `HTTP ${res.status}`);
     }
-    return res.blob();
+    // review2-B N-02：不再丟棄 X-Artifact-Verified 標頭，連同 blob 回傳，
+    // 由 ClientBuilds.tsx 在未驗證時顯示警告／要求確認。
+    return { blob: await res.blob(), verified: res.headers.get('x-artifact-verified') === 'true' };
   },
   listRecordings(limit = 50, offset = 0) {
     return request<{ recordings: Recording[]; total: number; enabled: boolean; recording_count: number; usage_bytes: number; quota_bytes: number }>(
@@ -808,6 +849,16 @@ export const api = {
   },
   testSaml() {
     return request<{ ok: boolean; entity_id: string; sso_url: string; has_cert: boolean }>('/admin/settings/saml/test', { method: 'POST', body: '{}' });
+  },
+  // SAML 預綁定（review2-A N2：僅管理員；未綁定管理員無法經 SAML 登入）
+  listSamlBindings() {
+    return request<SamlBinding[]>('/admin/settings/saml/bindings');
+  },
+  createSamlBinding(body: { user_guid: string; name_id: string; idp_entity_id?: string }) {
+    return request<unknown>('/admin/settings/saml/bindings', { method: 'POST', body: JSON.stringify(body) });
+  },
+  deleteSamlBinding(identityHash: string) {
+    return request<unknown>(`/admin/settings/saml/bindings/${encodeURIComponent(identityHash)}`, { method: 'DELETE' });
   },
 
   // 告警通知規則
@@ -947,7 +998,11 @@ export interface Recording {
   device_guid: string | null;
   device_name: string | null;
   peer_id: string | null;
+  // R2-N7：false 表示 peer_id 未對應到已登記設備（未驗證歸屬）。
+  peer_verified: boolean;
   direction: string;
+  // R3-N1：方向由上傳端自述，一律未驗證（目前無連線工作階段可比對）。
+  direction_verified: boolean;
   original_name: string;
   format: 'mp4' | 'webm';
   size_bytes: number;
@@ -981,6 +1036,8 @@ export interface ClientBuild {
   download_count: number;
   failure: string | null;
   failure_detail: string | null;
+  /** 伺服器端結構驗證是否通過（review2-B N-02）；升級前產物為 false。 */
+  artifact_checked: boolean;
 }
 export interface ClientBuildPreview {
   configured: boolean;
@@ -1066,7 +1123,13 @@ export interface LdapConfigSet {
 }
 
 export interface Invite {
+  id: number;
+  /** 列表一律只回 token 前 8 字元；完整 token 只在建立當下回傳一次。 */
   token: string;
+  /** token 前 8 字元（顯示用）。 */
+  token_prefix: string;
+  /** 保留相容欄位：一律 false（列表不再回完整 token）。 */
+  token_full: boolean;
   name: string;
   email: string;
   is_admin: boolean;
@@ -1099,6 +1162,15 @@ export interface OtherSwitches {
   disable_accessible_devices: boolean;
   allow_share_ab_cross_group: boolean;
   require_deploy: boolean;
+  // SSO 自動建帳號（JIT，review2-A N8）：預設 false，僅管理員可改。
+  sso_jit_enabled?: boolean;
+}
+
+export interface SamlBinding {
+  user_guid: string;
+  user_name: string;
+  identity_hash: string;
+  created_at: string;
 }
 
 export interface ApiToken {
@@ -1114,7 +1186,12 @@ export interface DeploymentPreset {
   address_book_name: string;
   tag: string;
   alias: string;
-  password: string;
+  // R2-N8：密碼絕不以明文回傳。get 回 password: null + has_password；
+  // set 時 password: null = 保留原值，非空字串 = 設定新密碼，
+  // clear_password: true = 清除已設密碼。
+  password: string | null;
+  has_password: boolean;
+  clear_password?: boolean;
   note: string;
 }
 
@@ -1159,6 +1236,7 @@ export interface SamlConfig {
   saml_acs_url: string;
   saml_display_name: string;
   has_cert: boolean;
+  saml_idp_entity_id?: string;
 }
 export interface SamlConfigSet {
   saml_enabled: boolean;
@@ -1168,6 +1246,7 @@ export interface SamlConfigSet {
   saml_acs_url: string;
   saml_cert: string;
   saml_display_name: string;
+  saml_idp_entity_id?: string;
 }
 
 // 告警通知規則

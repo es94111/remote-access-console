@@ -1,5 +1,9 @@
 name: Docker Publish
 
+# 注意：本流程目前無映像簽章（cosign）與 provenance/SBOM attestation。
+# 倉庫內尚無現成 cosign 設定，故不編造金鑰流程；簽章待後續工作補上。
+# 已有防線：Trivy 掃描（失敗即不推）+ 版本標籤只從 git tag 衍生（見 Compute image tags）。
+
 on:
   push:
     branches: [main]
@@ -79,7 +83,11 @@ jobs:
           set -euo pipefail
           image="$DOCKERHUB_NAMESPACE/${{ matrix.image }}"
           sha_short="${GITHUB_SHA::7}"
-
+          # 版本標籤只從 git tag 衍生（review2-D D-H4）：寫死 v0.20.0 曾讓
+          # 含 v0.21.0 修復的映像以 v0.20.0 推出、污染真正的 v0.20.0 tag。
+          # 非 tag push 只推 latest + sha，不推版本標籤；打 `git tag vX.Y.Z`
+          # 後該 tag 即為版本標籤。`latest` 只作為指向最新版本的指標，
+          # 部署應使用版本標籤或 digest，不得依賴 `latest`。
           {
             echo "image=$image"
             echo "sha_short=$sha_short"
@@ -87,7 +95,7 @@ jobs:
             echo "sha=$image:$sha_short"
 
             if [ "$GITHUB_REF_TYPE" = "tag" ]; then
-              echo "release=$image:$GITHUB_REF_NAME"
+              echo "version=$image:$GITHUB_REF_NAME"
             fi
           } >> "$GITHUB_OUTPUT"
 
@@ -97,11 +105,24 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          docker build \
-            --pull \
-            --tag "${{ steps.meta.outputs.latest }}" \
-            --tag "${{ steps.meta.outputs.sha }}" \
-            "${{ matrix.context }}"
+          # 版本標籤只在 tag push 時存在（見 Compute image tags）。
+          build_args=(--pull --tag "${{ steps.meta.outputs.latest }}" --tag "${{ steps.meta.outputs.sha }}")
+          if [ -n "${{ steps.meta.outputs.version }}" ]; then
+            build_args+=(--tag "${{ steps.meta.outputs.version }}")
+          fi
+          docker build "${build_args[@]}" "${{ matrix.context }}"
+
+      # Trivy 掃描：與 ci.yml 的 docker job 相同設定（HIGH/CRITICAL、
+      # --ignore-unfixed、--exit-code 1）。掃描失敗即中斷 workflow，
+      # 不會執行後面的 push（見 D-H4）。
+      - name: Scan image with Trivy (fail blocks push)
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker save --output "$RUNNER_TEMP/image.tar" "${{ steps.meta.outputs.sha }}"
+          docker run --rm --volume "$RUNNER_TEMP/image.tar:/scan/image.tar:ro" \
+            aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 \
+            image --input /scan/image.tar --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1
 
       - name: Push image to Docker Hub
         shell: bash
@@ -110,9 +131,8 @@ jobs:
           docker push "${{ steps.meta.outputs.latest }}"
           docker push "${{ steps.meta.outputs.sha }}"
 
-          if [ -n "${{ steps.meta.outputs.release }}" ]; then
-            docker tag "${{ steps.meta.outputs.sha }}" "${{ steps.meta.outputs.release }}"
-            docker push "${{ steps.meta.outputs.release }}"
+          if [ -n "${{ steps.meta.outputs.version }}" ]; then
+            docker push "${{ steps.meta.outputs.version }}"
           fi
 
       - name: Verify pushed image on Docker Hub
@@ -123,9 +143,9 @@ jobs:
           docker manifest inspect "${{ steps.meta.outputs.sha }}" >/dev/null
           echo "Published to Docker Hub: ${{ steps.meta.outputs.latest }}"
           echo "Published to Docker Hub: ${{ steps.meta.outputs.sha }}"
-          if [ -n "${{ steps.meta.outputs.release }}" ]; then
-            docker manifest inspect "${{ steps.meta.outputs.release }}" >/dev/null
-            echo "Published to Docker Hub: ${{ steps.meta.outputs.release }}"
+          if [ -n "${{ steps.meta.outputs.version }}" ]; then
+            docker manifest inspect "${{ steps.meta.outputs.version }}" >/dev/null
+            echo "Published to Docker Hub: ${{ steps.meta.outputs.version }}"
           fi
 
       - name: Logout from Docker Hub

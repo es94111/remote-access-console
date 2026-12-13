@@ -6,6 +6,7 @@ pub mod error;
 pub mod geoip;
 pub mod models;
 pub mod routes;
+pub mod secret;
 pub mod smtp;
 pub mod tfa;
 

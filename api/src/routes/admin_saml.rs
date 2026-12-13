@@ -19,6 +19,10 @@ const K_SSO_URL: &str = "saml_idp_sso_url";
 const K_ACS_URL: &str = "saml_acs_url";
 const K_CERT: &str = "saml_cert";
 const K_DISPLAY_NAME: &str = "saml_display_name";
+/// IdP entityID（Assertion/Response 的 Issuer 必須等於此值，A-C1）。
+/// 未設定時由 metadata URL 自動填入；兩者皆無時 ACS 只要求 Issuer 非空
+/// （降級模式，會寫警告日誌；部署者應儘速補設）。
+const K_IDP_ENTITY_ID: &str = "saml_idp_entity_id";
 
 /// SAML 設定（讀取；不回 cert 明文）。
 #[derive(Serialize, Deserialize)]
@@ -31,6 +35,9 @@ pub struct SamlConfigOut {
     pub saml_display_name: String,
     /// 是否已設定 IdP 公鑰（不回傳明文）
     pub has_cert: bool,
+    /// IdP entityID（Assertion Issuer 驗證基準，A-C1）
+    #[serde(default)]
+    pub saml_idp_entity_id: String,
 }
 
 /// SAML 設定（寫入；cert 留空則保留原值）。
@@ -50,6 +57,9 @@ pub struct SamlConfigSetReq {
     pub saml_cert: String,
     #[serde(default)]
     pub saml_display_name: String,
+    /// IdP entityID；留空時若有 metadata URL 會嘗試自動填入。
+    #[serde(default)]
+    pub saml_idp_entity_id: String,
 }
 
 /// 內部完整設定（含 cert），供登入流程使用。
@@ -62,6 +72,7 @@ pub struct SamlFull {
     pub acs_url: String,
     pub cert: String,
     pub display_name: String,
+    pub idp_entity_id: String,
 }
 
 impl SamlFull {
@@ -80,6 +91,7 @@ impl SamlFull {
             display_name: get_setting(pool, K_DISPLAY_NAME)
                 .await
                 .unwrap_or_else(|| "SAML SSO".into()),
+            idp_entity_id: get_setting(pool, K_IDP_ENTITY_ID).await.unwrap_or_default(),
         }
     }
 
@@ -106,6 +118,7 @@ pub async fn get_saml_config(
         saml_acs_url: cfg.acs_url,
         saml_display_name: cfg.display_name,
         has_cert: !cfg.cert.is_empty(),
+        saml_idp_entity_id: cfg.idp_entity_id,
     }))
 }
 
@@ -116,8 +129,27 @@ pub async fn set_saml_config(
     Json(body): Json<SamlConfigSetReq>,
 ) -> Result<Json<Value>, ApiError> {
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "saml:update").await?;
+    // A-H10：SAML 設定僅限真正管理員（可換 IdP 簽發管理員登入，見 A-C2）。
+    if !user.0.is_admin {
+        return Err(ApiError::forbidden("Admin permission required"));
+    }
     set_setting(&state.pool, K_ENABLED, &body.saml_enabled.to_string()).await?;
     set_setting(&state.pool, K_ENTITY_ID, body.saml_entity_id.trim()).await?;
+    // A-C1：IdP entityID 是 Issuer 驗證基準。管理員未填時，若有 metadata URL
+    // 就自動抓取填入（best-effort；抓不到則維持空白，ACS 降級為僅要求 Issuer
+    // 非空並寫警告日誌，部署者應手動補設）。
+    if !body.saml_idp_entity_id.trim().is_empty() {
+        set_setting(&state.pool, K_IDP_ENTITY_ID, body.saml_idp_entity_id.trim()).await?;
+    } else if !body.saml_idp_metadata_url.trim().is_empty() {
+        let current = get_setting(&state.pool, K_IDP_ENTITY_ID).await;
+        if current.as_deref().unwrap_or("").is_empty() {
+            if let Some(entity_id) =
+                fetch_metadata_entity_id(body.saml_idp_metadata_url.trim()).await
+            {
+                set_setting(&state.pool, K_IDP_ENTITY_ID, &entity_id).await?;
+            }
+        }
+    }
     set_setting(
         &state.pool,
         K_METADATA_URL,
@@ -143,12 +175,212 @@ pub async fn set_saml_config(
     Ok(Json(json!({})))
 }
 
+/// 從 IdP metadata URL 抓取 entityID（best-effort，失敗回 None）。
+async fn fetch_metadata_entity_id(metadata_url: &str) -> Option<String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .ok()?;
+    let text = client
+        .get(metadata_url)
+        .send()
+        .await
+        .ok()?
+        .text()
+        .await
+        .ok()?;
+    extract_attr(&text, "EntityDescriptor", "entityID").filter(|s| !s.is_empty())
+}
+
+/// SAML 綁定 identity：SHA-256(IdP entityID + "\n" + NameID)，與
+/// `client::resolve_saml_user` 共用同一算法（見 review2-A N2）。
+/// IdP entityID 不可為空：未設定時既有綁定會因 entityID 變動而失效，
+/// 故綁定時必須先設定 IdP entityID（或以請求帶入）。
+pub fn saml_identity_hash(idp_entity_id: &str, name_id: &str) -> String {
+    use sha2::Digest;
+    data_encoding::HEXLOWER.encode(&sha2::Sha256::digest(
+        format!("{}\n{}", idp_entity_id.trim(), name_id).as_bytes(),
+    ))
+}
+
+#[derive(Deserialize)]
+pub struct SamlBindingReq {
+    /// 目標使用者 guid。
+    pub user_guid: String,
+    /// IdP 的 NameID（須與 IdP 斷言的 NameID 完全一致）。
+    pub name_id: String,
+    /// IdP entityID；留空時用已設定的 saml_idp_entity_id。R3-A2：登入時
+    /// resolve_saml_user 永遠以已設定的 saml_idp_entity_id 算雜湊，故請求
+    /// 帶入的值若與設定值不同、或設定值本身為空，綁定建完永遠比對不到；
+    /// 此類請求一律 400，管理員須先在 SAML 設定頁正確設定 IdP entityID。
+    #[serde(default)]
+    pub idp_entity_id: String,
+}
+
+#[derive(Serialize)]
+pub struct SamlBindingOut {
+    pub user_guid: String,
+    pub user_name: String,
+    pub identity_hash: String,
+    pub created_at: String,
+}
+
+/// 列出全部 SAML 預綁定（僅管理員）。identity_hash 僅為雜湊，不含 NameID 明文。
+pub async fn list_saml_bindings(
+    State(state): State<AppState>,
+    user: ConsoleUser,
+) -> Result<Json<Vec<SamlBindingOut>>, ApiError> {
+    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "saml:update").await?;
+    if !user.0.is_admin {
+        return Err(ApiError::forbidden("Admin permission required"));
+    }
+    let rows: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT u.guid, u.name, s.identity_hash, DATE_FORMAT(s.created_at, '%Y-%m-%dT%H:%i:%s')
+         FROM saml_accounts s JOIN users u ON u.id = s.user_id ORDER BY s.created_at DESC",
+    )
+    .fetch_all(&state.pool)
+    .await?;
+    Ok(Json(
+        rows.into_iter()
+            .map(
+                |(user_guid, user_name, identity_hash, created_at)| SamlBindingOut {
+                    user_guid,
+                    user_name,
+                    identity_hash,
+                    created_at,
+                },
+            )
+            .collect(),
+    ))
+}
+
+/// 預綁定 SAML 帳號（僅管理員，review2-A N2）。
+/// 未綁定的管理員原本永遠無法經 SAML 登入（後台無任何綁定入口），
+/// 且一般帳號的自動連結亦須管理員事先綁定才能用於 email 為空的情況
+/// （見 N9）。綁定時驗證目標使用者存在；同一 identity 已綁給其他使用者
+/// 時拒絕（防覆寫，見 C2 的 TOCTOU 備註），覆寫同一使用者亦須先解除綁定。
+pub async fn create_saml_binding(
+    State(state): State<AppState>,
+    user: ConsoleUser,
+    Json(body): Json<SamlBindingReq>,
+) -> Result<Json<Value>, ApiError> {
+    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "saml:update").await?;
+    if !user.0.is_admin {
+        return Err(ApiError::forbidden("Admin permission required"));
+    }
+    let name_id = body.name_id.trim();
+    if name_id.is_empty() {
+        return Err(ApiError::bad_request("name_id 不能為空"));
+    }
+    let cfg = SamlFull::load(&state.pool).await;
+    let configured = cfg.idp_entity_id.trim().to_string();
+    // R3-A2：請求自帶的 idp_entity_id 與設定值不同即 400；設定值為空時
+    // 亦 400（即使請求帶了值，登入仍以設定值算雜湊，綁定永遠比對不到）。
+    if !body.idp_entity_id.trim().is_empty()
+        && !configured.is_empty()
+        && body.idp_entity_id.trim() != configured
+    {
+        return Err(ApiError::bad_request(
+            "idp_entity_id 與 SAML 設定頁的 IdP entityID 不同，請先確認設定值再綁定",
+        ));
+    }
+    if configured.is_empty() {
+        return Err(ApiError::bad_request(
+            "請先設定 IdP entityID（SAML 設定頁），否則綁定在登入時永遠比對不到",
+        ));
+    }
+    let idp_entity_id = configured;
+    let target: (i64, String) =
+        sqlx::query_as::<_, (i64, String)>("SELECT id, name FROM users WHERE guid = ?")
+            .bind(body.user_guid.trim())
+            .fetch_optional(&state.pool)
+            .await?
+            .ok_or_else(|| ApiError::not_found("使用者不存在"))?;
+    let (target_id, target_name) = target;
+    let identity = saml_identity_hash(&idp_entity_id, name_id);
+    let existing: Option<(i64,)> =
+        sqlx::query_as("SELECT user_id FROM saml_accounts WHERE identity_hash = ?")
+            .bind(&identity)
+            .fetch_optional(&state.pool)
+            .await?;
+    if let Some((owner,)) = existing {
+        if owner != target_id {
+            return Err(ApiError::forbidden(
+                "此 SAML 身分已綁定給其他使用者，請先解除該綁定",
+            ));
+        }
+        return Ok(Json(
+            json!({ "user_guid": body.user_guid, "identity_hash": identity, "already_bound": true }),
+        ));
+    }
+    sqlx::query("INSERT INTO saml_accounts (identity_hash, user_id) VALUES (?, ?)")
+        .bind(&identity)
+        .bind(target_id)
+        .execute(&state.pool)
+        .await?;
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "saml_binding_create",
+        &format!("綁定 SAML 帳號：{target_name}（NameID 已雜湊儲存）"),
+    )
+    .await;
+    Ok(Json(
+        json!({ "user_guid": body.user_guid, "identity_hash": identity }),
+    ))
+}
+
+/// 解除 SAML 綁定（僅管理員）。R3-A3：以 identity_hash 逐條解除（list /
+/// create 皆以 identity 為單位）；舊版以 user_id 刪除會一次刪掉該使用者
+/// 全部綁定。路徑參數為 identity_hash（hex）。
+pub async fn delete_saml_binding(
+    State(state): State<AppState>,
+    user: ConsoleUser,
+    axum::extract::Path(identity_hash): axum::extract::Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "saml:update").await?;
+    if !user.0.is_admin {
+        return Err(ApiError::forbidden("Admin permission required"));
+    }
+    let identity_hash = identity_hash.trim().to_string();
+    if identity_hash.is_empty() {
+        return Err(ApiError::bad_request("identity_hash 不能為空"));
+    }
+    let target: Option<(String,)> = sqlx::query_as(
+        "SELECT u.name FROM saml_accounts s JOIN users u ON u.id = s.user_id WHERE s.identity_hash = ?",
+    )
+    .bind(&identity_hash)
+    .fetch_optional(&state.pool)
+    .await?;
+    let Some((target_name,)) = target else {
+        return Err(ApiError::not_found("該 SAML 綁定不存在"));
+    };
+    let res = sqlx::query("DELETE FROM saml_accounts WHERE identity_hash = ?")
+        .bind(&identity_hash)
+        .execute(&state.pool)
+        .await?;
+    if res.rows_affected() == 0 {
+        return Err(ApiError::not_found("該 SAML 綁定不存在"));
+    }
+    super::log_console(
+        &state.pool,
+        user.0.sub,
+        "saml_binding_delete",
+        &format!("解除 SAML 綁定：{target_name}"),
+    )
+    .await;
+    Ok(Json(json!({})))
+}
+
 /// 測試 SAML：抓 IdP metadata URL，解析 entityID / SSO URL / 是否含簽章憑證。
 pub async fn test_saml(
     State(state): State<AppState>,
     user: ConsoleUser,
 ) -> Result<Json<Value>, ApiError> {
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "saml:update").await?;
+    if !user.0.is_admin {
+        return Err(ApiError::forbidden("Admin permission required"));
+    }
     let cfg = SamlFull::load(&state.pool).await;
     if cfg.idp_metadata_url.trim().is_empty() {
         return Err(ApiError::bad_request("SAML IdP metadata URL 尚未設定"));

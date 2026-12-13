@@ -42,6 +42,38 @@ pub struct Config {
     pub build_quota_bytes: u64,
     /// 錄影儲存目錄（RUSTDESK_RECORDING_DIR，預設 /data/recordings；須為絕對路徑）
     pub recording_dir: std::path::PathBuf,
+    /// 可逆加密金鑰（SECRET_ENCRYPTION_KEY，選填；見 secret.rs）。
+    /// 未設定時由 JWT_SECRET 衍生，建議部署時設定與 JWT_SECRET 不同的隨機值。
+    pub secret_encryption_key: Option<String>,
+}
+
+/// 已知的弱密鑰／弱密碼值（小寫比對）。部署者照文件抄寫的佔位值一律拒絕啟動。
+fn is_known_weak_value(value: &str) -> bool {
+    let lower = value.trim().to_ascii_lowercase();
+    // review2-A N10：`.env.example` 的佔位值 `__GENERATE_WITH_openssl_rand__`
+    // （30 字元、含底線）原本通過 ADMIN_PASS 檢查，照抄範例即以公開已知密碼
+    // 部署。任何含該佔位片段的值一律視為弱值；同時擋住其他 `__GENERATE…__`
+    // 形式的佔位值，避免換個字面仍照抄通過。
+    if lower.contains("generate_with_openssl_rand") || lower.contains("__generate") {
+        return true;
+    }
+    matches!(
+        lower.as_str(),
+        "" | "change-me"
+            | "change-me-dev-secret"
+            | "change-me-to-a-long-random-string"
+            | "change-me-strong-password"
+            | "change-me-strong-root-password"
+            | "change-me-strong-admin-password"
+            | "__generate_with_openssl_rand__"
+            | "admin123"
+            | "admin"
+            | "password"
+            | "secret"
+            | "rustdesk"
+            | "123456"
+            | "12345678"
+    )
 }
 
 impl Config {
@@ -52,13 +84,38 @@ impl Config {
         let jwt_secret = env::var("JWT_SECRET").map_err(|_| {
             anyhow::anyhow!("JWT_SECRET 未設定，請設定一組隨機密鑰（建議 openssl rand -hex 32）")
         })?;
-        if jwt_secret.trim().is_empty() || jwt_secret == "change-me-dev-secret" {
-            anyhow::bail!("JWT_SECRET 不可為空或使用預設佔位值，請設定一組隨機密鑰（建議 openssl rand -hex 32）");
+        // JWT_SECRET 是簽發管理員 JWT 的唯一根密鑰：長度不足或為已知弱值時，
+        // 攻擊者可直接用公開值自行簽發任意管理員 token，故啟動即拒絕。
+        if jwt_secret.trim().len() < 32 || is_known_weak_value(&jwt_secret) {
+            anyhow::bail!("JWT_SECRET 至少 32 字元且不可使用已知弱值／佔位值，請設定一組隨機密鑰（建議 openssl rand -hex 32）");
         }
         let admin_pass = env::var("ADMIN_PASS")
             .map_err(|_| anyhow::anyhow!("ADMIN_PASS 未設定，請設定一組強密碼"))?;
-        if admin_pass.trim().is_empty() {
-            anyhow::bail!("ADMIN_PASS 不可為空，請設定一組強密碼");
+        // 種子管理員密碼：至少 12 字元、不可為已知弱值，且需含數字或特殊字元，
+        // 與登入策略的密碼強度要求一致（見 validate_password_policy）。
+        if admin_pass.trim().len() < 12
+            || is_known_weak_value(&admin_pass)
+            || !(admin_pass.chars().any(|c| c.is_ascii_digit())
+                || admin_pass.chars().any(|c| !c.is_alphanumeric()))
+        {
+            anyhow::bail!("ADMIN_PASS 至少 12 字元、不可使用已知弱值，且需包含數字或特殊字元");
+        }
+        // review2-A N5：SECRET_ENCRYPTION_KEY 若有設定，必須 ≥32 字元且不得與
+        // JWT_SECRET 相同。舊版短金鑰靜默退回 JWT 衍生、相同值又因同一域分離
+        // 字串算出完全相同的金鑰，部署者以為已用專用金鑰，實際沒有。
+        // 驗證失敗即啟動報錯（fail-closed），不要靜默降級。
+        let secret_encryption_key = env::var("SECRET_ENCRYPTION_KEY").ok();
+        if let Some(key) = secret_encryption_key.as_deref() {
+            if key.trim().len() < 32 {
+                anyhow::bail!(
+                    "SECRET_ENCRYPTION_KEY 已設定但不足 32 字元，請改用 openssl rand -hex 32 產生的隨機值（或移除該變數，改由 JWT_SECRET 衍生）"
+                );
+            }
+            if key.trim() == jwt_secret.trim() {
+                anyhow::bail!(
+                    "SECRET_ENCRYPTION_KEY 不可與 JWT_SECRET 相同，請設定一組不同的隨機值"
+                );
+            }
         }
         let relay_host = env::var("RELAY_HOST").unwrap_or_default();
         let id_server = env::var("ID_SERVER").unwrap_or_else(|_| relay_host.clone());
@@ -80,7 +137,9 @@ impl Config {
             jwt_secret,
             admin_user: env::var("ADMIN_USER").unwrap_or_else(|_| "admin".into()),
             admin_pass,
-            cors_origin: env::var("CORS_ORIGIN").unwrap_or_else(|_| "*".into()),
+            // CORS 預設不開放跨來源（前端走同源 /api，不需要 CORS）。
+            // 需跨來源時由部署者明確設定 CORS_ORIGIN 為後台網域；"*" 僅限本機開發。
+            cors_origin: env::var("CORS_ORIGIN").unwrap_or_default(),
             trusted_proxy_cidrs,
             relay_host,
             id_server,
@@ -114,6 +173,7 @@ impl Config {
             recording_dir: env::var_os("RUSTDESK_RECORDING_DIR")
                 .map(Into::into)
                 .unwrap_or_else(|| "/data/recordings".into()),
+            secret_encryption_key,
         })
     }
 }

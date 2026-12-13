@@ -1,0 +1,32 @@
+# Compose TLS 反向代理疊加檔（review2-D D-H2）：與主檔合併使用。
+#   DOMAIN=admin.example.com docker compose -f docker-compose.yml \
+#     -f deploy/compose/docker-compose.caddy.yml up -d
+# Caddy 映像固定版本＋digest（2026-12-13 以 Docker Hub API 查核：
+# caddy:2.10.2-alpine 的 manifest list digest 為
+# sha256:4c6e91c6ed0e2fa03efd5b44747b625fec79bc9cd06ac5235a779726618e530d）。
+# 注意：Caddy 需綁 80/443，故未設 USER／cap_drop；以 root 執行為刻意
+# 選擇（待後續以 cap_drop 收斂），見 review3-D R3-N4。
+services:
+  caddy:
+    image: caddy:2.10.2-alpine@sha256:4c6e91c6ed0e2fa03efd5b44747b625fec79bc9cd06ac5235a779726618e530d
+    container_name: rustdesk-caddy
+    environment:
+      DOMAIN: ${DOMAIN:?請設定 DOMAIN 為已指向本機的公開網域}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/compose/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./data/caddy-data:/data
+      - ./data/caddy-config:/config
+    networks:
+      - rustdesk
+    depends_on:
+      web:
+        condition: service_healthy
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

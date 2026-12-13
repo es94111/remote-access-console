@@ -93,6 +93,10 @@ pub async fn delete_user_group(
     Path(guid): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let _ = session.require_perm(&state.pool, "groups:delete").await?;
+    // E-02：只能刪除自己管理範圍內的使用者群組。
+    let _ = session
+        .require_user_group_in_scope(&state.pool, &guid)
+        .await?;
     let res = sqlx::query("DELETE FROM user_groups WHERE guid = ?")
         .bind(&guid)
         .execute(&state.pool)
@@ -192,6 +196,10 @@ pub async fn update_device_group(
     Json(body): Json<CreateGroupReq>,
 ) -> Result<Json<Value>, ApiError> {
     let _ = session.require_perm(&state.pool, "groups:update").await?;
+    // E-02：只能更新自己管理範圍內的設備群組。
+    let _ = session
+        .require_device_group_in_scope(&state.pool, &guid)
+        .await?;
     if body.name.trim().is_empty() {
         return Err(ApiError::bad_request("name 不能為空"));
     }
@@ -235,6 +243,10 @@ pub async fn delete_device_group(
     Path(guid): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let _ = session.require_perm(&state.pool, "groups:delete").await?;
+    // E-02：只能刪除自己管理範圍內的設備群組。
+    let _ = session
+        .require_device_group_in_scope(&state.pool, &guid)
+        .await?;
     let res = sqlx::query("DELETE FROM device_groups WHERE guid = ?")
         .bind(&guid)
         .execute(&state.pool)
@@ -298,6 +310,15 @@ pub async fn list_access(
 }
 
 /// 新增一條跨群組存取規則。
+/// 呼叫者所屬的使用者群組 id（users.group_id；未分組回 None）。
+async fn caller_group_id(state: &AppState, user_id: i64) -> Result<Option<i64>, ApiError> {
+    let row: Option<(Option<i64>,)> = sqlx::query_as("SELECT group_id FROM users WHERE id = ?")
+        .bind(user_id)
+        .fetch_optional(&state.pool)
+        .await?;
+    Ok(row.and_then(|(group_id,)| group_id))
+}
+
 pub async fn add_access(
     State(state): State<AppState>,
     session: Session,
@@ -307,6 +328,30 @@ pub async fn add_access(
     if body.from_group_guid == body.to_group_guid {
         return Err(ApiError::bad_request("不能設定群組存取自身"));
     }
+    // R2-N1：來源群組若是呼叫者自己的群組，等於間接自我授權（把自己群組
+    // 開放給另一群組的設備）；非管理員不得這麼做，應由上級或管理員授權。
+    if !session.is_admin {
+        if let Some(own_group_id) = caller_group_id(&state, session.sub).await? {
+            let from_id: Option<(i64,)> =
+                sqlx::query_as("SELECT id FROM user_groups WHERE guid = ?")
+                    .bind(&body.from_group_guid)
+                    .fetch_optional(&state.pool)
+                    .await?;
+            if from_id.is_some_and(|(id,)| id == own_group_id) {
+                return Err(ApiError::forbidden(
+                    "不能將自己所屬群組設為跨群組存取的來源（間接自我授權）",
+                ));
+            }
+        }
+    }
+    // E-02：來源與目標群組都須在管理範圍內，否則可藉跨群組規則
+    // 把自己管理的群組開放給範圍外的群組（或反向）。
+    let _ = session
+        .require_user_group_in_scope(&state.pool, &body.from_group_guid)
+        .await?;
+    let _ = session
+        .require_user_group_in_scope(&state.pool, &body.to_group_guid)
+        .await?;
     let from_id: (i64,) = sqlx::query_as("SELECT id FROM user_groups WHERE guid = ?")
         .bind(&body.from_group_guid)
         .fetch_optional(&state.pool)
@@ -343,20 +388,17 @@ pub async fn remove_access(
     Json(body): Json<AccessReq>,
 ) -> Result<Json<Value>, ApiError> {
     let _ = session.require_perm(&state.pool, "groups:update").await?;
-    let from_id: (i64,) = sqlx::query_as("SELECT id FROM user_groups WHERE guid = ?")
-        .bind(&body.from_group_guid)
-        .fetch_optional(&state.pool)
-        .await?
-        .ok_or_else(|| ApiError::not_found("來源群組不存在"))?;
-    let to_id: (i64,) = sqlx::query_as("SELECT id FROM user_groups WHERE guid = ?")
-        .bind(&body.to_group_guid)
-        .fetch_optional(&state.pool)
-        .await?
-        .ok_or_else(|| ApiError::not_found("目標群組不存在"))?;
+    // E-02：來源與目標群組都須在管理範圍內（與 add_access 一致）。
+    let from_id = session
+        .require_user_group_in_scope(&state.pool, &body.from_group_guid)
+        .await?;
+    let to_id = session
+        .require_user_group_in_scope(&state.pool, &body.to_group_guid)
+        .await?;
 
     sqlx::query("DELETE FROM group_access WHERE from_group_id = ? AND to_group_id = ?")
-        .bind(from_id.0)
-        .bind(to_id.0)
+        .bind(from_id)
+        .bind(to_id)
         .execute(&state.pool)
         .await?;
     super::log_console(
@@ -435,24 +477,37 @@ pub async fn add_device_group_access(
     Json(body): Json<DeviceGroupAccessReq>,
 ) -> Result<Json<Value>, ApiError> {
     let _ = session.require_perm(&state.pool, "groups:update").await?;
-    let dg_id: (i64,) = sqlx::query_as("SELECT id FROM device_groups WHERE guid = ?")
-        .bind(&body.device_group_guid)
-        .fetch_optional(&state.pool)
-        .await?
-        .ok_or_else(|| ApiError::not_found("設備群組不存在"))?;
+    // E-02：設備群組須在管理範圍內；目標使用者須在範圍內、目標群組須在範圍內。
+    let dg_id = session
+        .require_device_group_in_scope(&state.pool, &body.device_group_guid)
+        .await?;
     let target_id: i64 = if body.target_type == "user" {
-        let row: Option<(i64,)> = sqlx::query_as("SELECT id FROM users WHERE guid = ?")
-            .bind(&body.target_guid)
-            .fetch_optional(&state.pool)
+        let target_id = session
+            .require_user_in_scope(&state.pool, &body.target_guid)
             .await?;
-        row.ok_or_else(|| ApiError::not_found("目標使用者不存在"))?
-            .0
+        // 授予自己存取權等於自我授權：範圍內管理員不得把自己加進
+        // 自己管理的設備群組（應由上級或管理員授權）。
+        // R2-N2：系統管理員豁免（管理員本應能做任何授權）。
+        if target_id == session.sub && !session.is_admin {
+            return Err(ApiError::forbidden("不能將自己加入設備群組存取權限"));
+        }
+        target_id
     } else if body.target_type == "group" {
-        let row: Option<(i64,)> = sqlx::query_as("SELECT id FROM user_groups WHERE guid = ?")
-            .bind(&body.target_guid)
-            .fetch_optional(&state.pool)
+        let group_id = session
+            .require_user_group_in_scope(&state.pool, &body.target_guid)
             .await?;
-        row.ok_or_else(|| ApiError::not_found("目標群組不存在"))?.0
+        // R2-N1：目標群組若是呼叫者自己的群組，等於把整個自己群組
+        // （含自己）加進設備群組，間接自我授權；非管理員不得這麼做。
+        if !session.is_admin
+            && caller_group_id(&state, session.sub)
+                .await?
+                .is_some_and(|own| own == group_id)
+        {
+            return Err(ApiError::forbidden(
+                "不能將自己所屬群組加入設備群組存取權限（間接自我授權）",
+            ));
+        }
+        group_id
     } else {
         return Err(ApiError::bad_request("target_type 須為 user/group"));
     };
@@ -460,7 +515,7 @@ pub async fn add_device_group_access(
         "INSERT IGNORE INTO device_group_access (device_group_id, target_type, target_id)
          VALUES (?, ?, ?)",
     )
-    .bind(dg_id.0)
+    .bind(dg_id)
     .bind(&body.target_type)
     .bind(target_id)
     .execute(&state.pool)
@@ -485,31 +540,25 @@ pub async fn remove_device_group_access(
     Json(body): Json<DeviceGroupAccessReq>,
 ) -> Result<Json<Value>, ApiError> {
     let _ = session.require_perm(&state.pool, "groups:update").await?;
-    let dg_id: (i64,) = sqlx::query_as("SELECT id FROM device_groups WHERE guid = ?")
-        .bind(&body.device_group_guid)
-        .fetch_optional(&state.pool)
-        .await?
-        .ok_or_else(|| ApiError::not_found("設備群組不存在"))?;
+    // E-02：設備群組與目標都須在管理範圍內（與新增一致）。
+    let dg_id = session
+        .require_device_group_in_scope(&state.pool, &body.device_group_guid)
+        .await?;
     let target_id: i64 = if body.target_type == "user" {
-        let row: Option<(i64,)> = sqlx::query_as("SELECT id FROM users WHERE guid = ?")
-            .bind(&body.target_guid)
-            .fetch_optional(&state.pool)
-            .await?;
-        row.ok_or_else(|| ApiError::not_found("目標使用者不存在"))?
-            .0
+        session
+            .require_user_in_scope(&state.pool, &body.target_guid)
+            .await?
     } else if body.target_type == "group" {
-        let row: Option<(i64,)> = sqlx::query_as("SELECT id FROM user_groups WHERE guid = ?")
-            .bind(&body.target_guid)
-            .fetch_optional(&state.pool)
-            .await?;
-        row.ok_or_else(|| ApiError::not_found("目標群組不存在"))?.0
+        session
+            .require_user_group_in_scope(&state.pool, &body.target_guid)
+            .await?
     } else {
         return Err(ApiError::bad_request("target_type 須為 user/group"));
     };
     sqlx::query(
         "DELETE FROM device_group_access WHERE device_group_id = ? AND target_type = ? AND target_id = ?",
     )
-    .bind(dg_id.0)
+    .bind(dg_id)
     .bind(&body.target_type)
     .bind(target_id)
     .execute(&state.pool)

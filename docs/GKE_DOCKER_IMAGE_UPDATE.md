@@ -4,18 +4,18 @@
 
 | 項目 | 值 |
 |---|---|
-| Google Cloud 專案 | `ccga-493401` |
+| Google Cloud 專案 | `your-project` |
 | GKE 叢集 | `rustdesk` |
 | 區域 | `asia-east1` |
 | Namespace | `rustdesk` |
-| 對外網域 | `desk.shao.one` |
-| 共用固定 IP | `35.201.224.30` |
+| 對外網域 | `desk.example.com` |
+| 共用固定 IP | `203.0.113.10` |
 
 > 以下指令以 **Google Cloud Shell** 為例。GKE 不使用 Watchtower 或 `docker compose pull` 更新；應透過 Kubernetes Deployment 進行滾動更新。
 
 ## 1. 更新原則
 
-- 更新 Deployment 不會改變 `desk.shao.one`、固定 IP 或 LoadBalancer Service。
+- 更新 Deployment 不會改變 `desk.example.com`、固定 IP 或 LoadBalancer Service。
 - MySQL、RustDesk 金鑰、GeoIP 資料庫及 Caddy 憑證都有 PersistentVolumeClaim；正常更新 Pod 不會刪除資料。
 - 一次只更新一項服務，確認健康後再更新下一項。
 - 正式環境應使用不可變的版本標籤或 image digest，不建議長期使用 `latest`。
@@ -26,7 +26,7 @@
 ```bash
 gcloud container clusters get-credentials rustdesk \
   --region=asia-east1 \
-  --project=ccga-493401
+  --project=your-project
 
 kubectl config current-context
 kubectl -n rustdesk get deployments
@@ -88,7 +88,7 @@ kubectl -n rustdesk set image deployment/api \
 kubectl -n rustdesk rollout status deployment/api --timeout=10m
 
 curl --fail --show-error \
-  https://desk.shao.one/api/login-options
+  https://desk.example.com/api/login-options
 ```
 
 API 驗證成功後再更新 Web：
@@ -99,7 +99,7 @@ kubectl -n rustdesk set image deployment/web \
 kubectl -n rustdesk rollout status deployment/web --timeout=10m
 
 curl --fail --show-error --head \
-  https://desk.shao.one/
+  https://desk.example.com/
 ```
 
 GeoIP 資料庫儲存在 API 專用的 `geoip-data` PVC。首次下載完成後，在更新前後各執行一次下列指令；checksum 相同代表沒有重新下載：
@@ -171,13 +171,13 @@ kubectl -n rustdesk exec deployment/rustdesk-core \
   -c rustdesk-server -- cat /data/id_ed25519.pub
 ```
 
-日誌應顯示服務監聽 `21115-21119`，Relay 應為 `desk.shao.one:21117`。因為此 Deployment 使用 `Recreate` 與同一顆資料磁碟，更新時會短暫中斷，但既有 Key 應保持不變。
+日誌應顯示服務監聽 `21115-21119`，Relay 應為 `desk.example.com:21117`。因為此 Deployment 使用 `Recreate` 與同一顆資料磁碟，更新時會短暫中斷，但既有 Key 應保持不變。
 
 驗證成功後，同步修改 `deploy/gke/workloads.yaml` 的 RustDesk Image tag。
 
 ## 7. 更新 Caddy
 
-Caddy 負責 `desk.shao.one` 的 HTTPS。使用明確的 Alpine Image tag：
+Caddy 負責 `desk.example.com` 的 HTTPS。使用明確的 Alpine Image tag：
 
 ```bash
 export CADDY_TAG="2.x.y-alpine"
@@ -189,7 +189,7 @@ kubectl -n rustdesk rollout status \
   deployment/rustdesk-admin-edge --timeout=10m
 
 curl --fail --show-error --head \
-  https://desk.shao.one/
+  https://desk.example.com/
 ```
 
 驗證成功後，同步修改 `deploy/gke/admin-edge.yaml.example` 的 Caddy Image tag。
@@ -228,18 +228,18 @@ kubectl -n rustdesk get pvc
 kubectl -n rustdesk get services
 
 curl --fail --show-error --head \
-  https://desk.shao.one/
+  https://desk.example.com/
 
 curl --fail --show-error \
-  https://desk.shao.one/api/login-options
+  https://desk.example.com/api/login-options
 ```
 
 預期結果：
 
 - 五個 Deployment 均為 Ready。
 - 四個 PVC（含 GeoIP）均為 `Bound`。
-- 四個 LoadBalancer Service 仍共用 `35.201.224.30`。
-- `desk.shao.one` 的 HTTPS 憑證有效。
+- 四個 LoadBalancer Service 仍共用 `203.0.113.10`。
+- `desk.example.com` 的 HTTPS 憑證有效。
 - API 與管理後台正常回應。
 - RustDesk 用戶端可註冊、直連或透過 Relay 連線。
 

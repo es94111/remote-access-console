@@ -6,11 +6,34 @@ metadata:
 spec:
   template:
     spec:
+      # 非 root 執行：managed core 映像為本專案 upstream 建置（專用使用者
+      # rustdesk，uid 10001；見 upstream/Dockerfile）。fsGroup 讓 /data
+      # 資料卷可由該使用者寫入。readOnlyRootFilesystem（review3-D D-H3）：
+      # hbbs/hbbr 的工作目錄為 /data（PVC），金鑰寫入該處；另掛 emptyDir
+      # /tmp 以防萬一。僅程式碼／路徑推論，未在真實叢集實測上游二進位是否
+      # 寫入 rootfs 其他位置，部署後請確認 Pod 正常啟動；若啟動失敗，先查
+      # 是否為唯讀 rootfs 所致，再回報。
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+      volumes:
+        - name: tmp
+          emptyDir: {}
       containers:
         - name: rustdesk-server
           image: registry.example.com/rustdesk/managed-core:replace-me
+          imagePullPolicy: Always
           workingDir: /data
           command: ["hbbs", "-k", "_"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
           ports:
             - $patch: replace
             - { name: hbbs-nat, containerPort: 21115, protocol: TCP }
@@ -45,11 +68,22 @@ spec:
                   name: rustdesk-managed-secrets
                   key: RUSTDESK_MANAGED_WS_SECRET
                   optional: true
+            - name: ENCRYPTED_ONLY
+              value: "1"
             - name: RUSTDESK_MANAGED_WS_ORIGINS
               value: ""
         - name: hbbr
           image: registry.example.com/rustdesk/managed-core:replace-me
+          imagePullPolicy: Always
           command: ["hbbr", "-k", "$(HBBS_PUBLIC_KEY)"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
           env:
             - name: RUSTDESK_MANAGED_MODE
               value: "1"
@@ -66,6 +100,8 @@ spec:
                   name: rustdesk-managed-secrets
                   key: RUSTDESK_MANAGED_WS_SECRET
                   optional: true
+            - name: ENCRYPTED_ONLY
+              value: "1"
             - name: RUSTDESK_MANAGED_WS_ORIGINS
               value: ""
             - name: RUSTDESK_RELAY_PUBLIC_HOST

@@ -15,6 +15,7 @@
 
 import argparse
 import sys
+from urllib.parse import quote
 
 from lib import CliError, add_common_args, out_json, request, require_token
 
@@ -51,18 +52,18 @@ def cmd_update(args):
         body["enabled"] = bool(args.enabled)
     if args.settings is not None:
         body["settings"] = args.settings
-    out_json(api(args, f"/api/admin/strategies/{args.guid}", "PUT", body), args)
+    out_json(api(args, f"/api/admin/strategies/{quote(args.guid, safe="")}", "PUT", body), args)
 
 
 def cmd_delete(args):
     require_token(args)
-    out_json(api(args, f"/api/admin/strategies/{args.guid}", "DELETE"), args)
+    out_json(api(args, f"/api/admin/strategies/{quote(args.guid, safe="")}", "DELETE"), args)
 
 
 def cmd_assign(args, assign):
     require_token(args)
     method = "POST" if assign else "DELETE"
-    out_json(api(args, f"/api/admin/strategies/{args.guid}/assign", method, {
+    out_json(api(args, f"/api/admin/strategies/{quote(args.guid, safe="")}/assign", method, {
         "target_type": args.type,
         "target_guid": args.target,
     }), args)
@@ -70,12 +71,12 @@ def cmd_assign(args, assign):
 
 def cmd_assignments(args):
     require_token(args)
-    out_json(api(args, f"/api/admin/strategies/{args.guid}/assignments"), args)
+    out_json(api(args, f"/api/admin/strategies/{quote(args.guid, safe="")}/assignments"), args)
 
 
 def cmd_duplicate(args):
     require_token(args)
-    out_json(api(args, f"/api/admin/strategies/{args.guid}/duplicate", "POST", {"name": args.name or ""}), args)
+    out_json(api(args, f"/api/admin/strategies/{quote(args.guid, safe="")}/duplicate", "POST", {"name": args.name or ""}), args)
 
 
 def cmd_catalog(args):

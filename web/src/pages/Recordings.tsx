@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { api, getIsAdmin, getPerms, type Recording, type RecordingSettings } from '../api';
+import { api, getIsAdmin, getPerms, getToken, type Recording, type RecordingSettings } from '../api';
 import { Alert } from '../components/Feedback';
 import { CheckField, Field, SubmitButton } from '../components/Form';
 import Icon from '../components/Icon';
@@ -36,6 +36,33 @@ export default function Recordings() {
   const canManage = getIsAdmin() || getPerms().includes('recordings:manage');
   const canDelete = getIsAdmin() || getPerms().includes('recordings:delete');
 
+  // 權限不足（403）時給明確提示，而非只顯示後端原訊息（見 C-09）。
+  function permissionAwareError(err: unknown, fallback: string, action: string): string {
+    const msg = err instanceof Error ? err.message : fallback;
+    return /403|Forbidden/.test(msg)
+      ? `權限不足（HTTP 403）：您沒有${action}的權限，請聯絡管理員。`
+      : msg;
+  }
+
+  // 錄影內容改以 Authorization 取 blob，不再把簽章 token 放進網址
+  // （見 C-08；模式抄 Audits.tsx / ClientBuilds.tsx 的 blob 下載）。
+  // 後端 content 端點優先接受 Authorization，簽章 token 只作 <video>
+  // 無法帶標頭時的備援，故此處不再呼叫 recordingPlaybackUrl。
+  async function fetchRecordingBlob(recording: Recording, download: boolean): Promise<Blob> {
+    const token = getToken();
+    const res = await fetch(
+      `/api/admin/recordings/${encodeURIComponent(recording.id)}/content${download ? '?download=1' : ''}`,
+      { headers: token ? { Authorization: `Bearer ${token}` } : {} },
+    );
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.blob();
+  }
+
+  // 播放用的 blob URL 隨 playing 變化／卸載時釋放，避免記憶體殘留。
+  useEffect(() => () => {
+    if (playing) URL.revokeObjectURL(playing.url);
+  }, [playing]);
+
   useEffect(() => {
     let current = true;
     async function load() {
@@ -52,7 +79,7 @@ export default function Recordings() {
           quota_gib: Math.round((cfg.quota_bytes / GIB) * 100) / 100,
         });
       } catch (err) {
-        if (current) setError(err instanceof Error ? err.message : '無法載入錄影');
+        if (current) setError(permissionAwareError(err, '無法載入錄影', '查看錄影'));
       }
     }
     void load();
@@ -85,10 +112,10 @@ export default function Recordings() {
     setBusy(recording.id);
     setError('');
     try {
-      const { url } = await api.recordingPlaybackUrl(recording.id);
-      setPlaying({ id: recording.id, url });
+      const blob = await fetchRecordingBlob(recording, false);
+      setPlaying({ id: recording.id, url: URL.createObjectURL(blob) });
     } catch (err) {
-      setError(err instanceof Error ? err.message : '無法播放錄影');
+      setError(permissionAwareError(err, '無法播放錄影', '播放錄影'));
     } finally {
       setBusy('');
     }
@@ -98,13 +125,15 @@ export default function Recordings() {
     setBusy(recording.id);
     setError('');
     try {
-      const { url } = await api.recordingPlaybackUrl(recording.id);
+      const blob = await fetchRecordingBlob(recording, true);
+      const url = URL.createObjectURL(blob);
       const anchor = document.createElement('a');
-      anchor.href = `${url}&download=1`;
+      anchor.href = url;
       anchor.download = `recording-${recording.id}.${recording.format}`;
       anchor.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '無法下載錄影');
+      setError(permissionAwareError(err, '無法下載錄影', '下載錄影'));
     } finally {
       setBusy('');
     }
@@ -188,7 +217,7 @@ export default function Recordings() {
       )}
       {playing && (
         <Card title="播放錄影" actions={<button className="btn btn--sm" type="button" onClick={() => setPlaying(null)}>關閉</button>}>
-          {/* 播放 URL 為 5 分鐘短效簽章，過期後重新點播放即可 */}
+          {/* 播放改以 Authorization 取 blob 餵給 <video>，簽章 token 不再出現在網址；關閉播放器即釋放 blob URL。整檔先載入記憶體，大檔播放時需等待下載完成。 */}
           <video controls autoPlay src={playing.url} style={{ width: '100%', maxHeight: '70vh', background: '#000' }} />
         </Card>
       )}
@@ -208,8 +237,8 @@ export default function Recordings() {
                 <td>{formatDateTime(recording.created_at, timezone)}</td>
                 <td>{recording.uploader_name ?? '—'}</td>
                 <td>{recording.device_name || recording.device_guid || '—'}</td>
-                <td>{recording.peer_id ?? '—'}</td>
-                <td>{DIRECTION[recording.direction] ?? recording.direction}</td>
+                <td>{recording.peer_id ?? '—'}{recording.peer_id && !recording.peer_verified ? '（未驗證）' : ''}</td>
+                <td>{DIRECTION[recording.direction] ?? recording.direction}{!recording.direction_verified ? '（未驗證）' : ''}</td>
                 <td>{recording.original_name}</td>
                 <td>{formatSize(recording.size_bytes)}</td>
                 <td className="table__actions">

@@ -11,6 +11,7 @@ import platform
 import plistlib
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -228,7 +229,11 @@ def stage_windows_assets(release, directory):
         for entry in archive.infolist():
             parts = PurePosixPath(entry.filename).parts
             if not entry.is_dir() and len(parts) == 2 and parts[0] == "rustdesk_printer_driver_v4-1.4":
-                (printer / parts[1]).write_bytes(archive.read(entry))
+                name = parts[1]
+                if (not name or name.startswith(".") or ".." in name
+                        or any(ch in name for ch in "\\/:")):
+                    raise ValueError(f"Unsafe printer driver entry: {entry.filename!r}")
+                (printer / name).write_bytes(archive.read(entry))
     with zipfile.ZipFile(assets["printer_driver_adapter.zip"]) as archive:
         (release / "printer_driver_adapter.dll").write_bytes(archive.read("printer_driver_adapter.dll"))
 
@@ -341,8 +346,133 @@ def package(source, installer, target, job, output):
                 archive.write(path, str(PurePosixPath("source", "rustdesk", *Path(relative).parts)))
 
 
+MAX_LOGO_BASE64_LENGTH = 8 * 1024 * 1024
+MAX_LOGO_DIMENSION = 2048
+_WINDOWS_RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL"}
+_WINDOWS_RESERVED_SUFFIXES = {"1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³"}
+
+
+def _validate_app_name(app_name, target):
+    """Mirror api/src/routes/client_builds.rs validate_app_name (:221-244)
+    and is_windows_device_name (:507-525)."""
+    if not isinstance(app_name, str):
+        raise ValueError("app_name must be a string")
+    if (not app_name
+            or len(app_name.encode("utf-8")) > 96
+            or app_name.strip() != app_name
+            or not all(ch.isalnum() or ch in " -_." for ch in app_name)
+            or not app_name[0].isalnum()
+            or app_name.endswith(".")
+            or ".." in app_name):
+        raise ValueError("app_name may only use letters, digits, spaces, '-', '_' and '.'")
+    if target == "windows-x64":
+        base = app_name.split(".")[0].rstrip().upper()
+        if base in _WINDOWS_RESERVED_NAMES or (
+            (base.startswith("COM") or base.startswith("LPT"))
+            and base[3:] in _WINDOWS_RESERVED_SUFFIXES
+        ):
+            raise ValueError("app_name is a Windows reserved device name")
+
+
+def _png_dimensions(data):
+    """Read PNG IHDR dimensions without decoding the image (cf. client_builds.rs
+    png_dimensions :247-253). Returns None for non-PNG or oversized images."""
+    if len(data) < 24 or not data.startswith(b"\x89PNG\r\n\x1a\n") or data[12:16] != b"IHDR":
+        return None
+    width, height = struct.unpack(">II", data[16:24])
+    if width == 0 or height == 0 or width > MAX_LOGO_DIMENSION or height > MAX_LOGO_DIMENSION:
+        return None
+    return width, height
+
+
+def _validate_logo_png(logo):
+    """Mirror api/src/routes/client_builds.rs validated_logo_png (:255-276); the
+    worker receives the raw base64 payload (server strips the data: prefix)."""
+    if not logo:
+        return
+    if not isinstance(logo, str):
+        raise ValueError("logo_png must be a base64 string")
+    if len(logo) > MAX_LOGO_BASE64_LENGTH:
+        raise ValueError("logo_png exceeds 8 MiB of base64")
+    try:
+        raw = base64.b64decode(logo, validate=True)
+    except ValueError:
+        raise ValueError("logo_png is not valid base64") from None
+    if _png_dimensions(raw) is None:
+        raise ValueError("logo_png must be a PNG of at most 2048 x 2048")
+
+
+def _validate_id_server(id_server):
+    """Mirror client_builds.rs resolve_config :307-321 (tcp:// host[:port], no
+    userinfo/path/query/fragment, no whitespace or / \\ @)."""
+    if not isinstance(id_server, str):
+        raise ValueError("id_server must be a string")
+    url = urllib.parse.urlsplit(f"tcp://{id_server}")
+    if (not url.hostname or url.username or url.password or url.path
+            or url.query or url.fragment
+            or any(ch.isspace() or ch in "/\\@" for ch in id_server)):
+        raise ValueError("id_server must be a host[:port] without userinfo, path or whitespace")
+    # R3-B N-12：urlsplit 不檢查 port 是否為數字（"host:bad" 會通過上方
+    # 檢查），存取 .port 時非數字／超範圍會拋 ValueError，一併拒絕。
+    try:
+        port = url.port
+    except ValueError:
+        raise ValueError("id_server port must be numeric (1-65535)") from None
+    if port is not None and not 1 <= port <= 65535:
+        raise ValueError("id_server port must be numeric (1-65535)")
+
+
+def _validate_api_server(api_server):
+    """Mirror client_builds.rs resolve_config :322-335: https origin only, no
+    userinfo/path/query/fragment (urlsplit reports an empty path for a bare
+    origin, where Rust Url normalises it to "/")."""
+    if not isinstance(api_server, str):
+        raise ValueError("api_server must be a string")
+    url = urllib.parse.urlsplit(api_server)
+    if (url.scheme != "https" or not url.hostname or url.username or url.password
+            or url.path not in ("", "/") or url.query or url.fragment
+            or any(ch.isspace() for ch in api_server)):
+        raise ValueError("api_server must be an https:// origin without userinfo, path, query or fragment")
+    # R4-01：與 _validate_id_server 一致——urlsplit 不檢查 port 是否為
+    # 數字（"https://host:bad" 會通過上方檢查），存取 .port 時非數字／
+    # 超範圍會拋 ValueError，一併拒絕。
+    try:
+        port = url.port
+    except ValueError:
+        raise ValueError("api_server port must be numeric (1-65535)") from None
+    if port is not None and not 1 <= port <= 65535:
+        raise ValueError("api_server port must be numeric (1-65535)")
+
+
+def _validate_public_key(public_key):
+    """Mirror client_builds.rs resolve_config :298-305: base64 decoding to
+    exactly 32 bytes (Ed25519)."""
+    if not isinstance(public_key, str):
+        raise ValueError("public_key must be a base64 string")
+    try:
+        raw = base64.b64decode(public_key, validate=True)
+    except ValueError:
+        raise ValueError("public_key is not valid base64") from None
+    if len(raw) != 32:
+        raise ValueError("public_key must decode to 32 bytes (Ed25519)")
+
+
+def validate_build_config(config, target):
+    """Re-validate the server-issued build config before any value reaches
+    environment variables, file names or the compiler (B-04). Raises
+    ValueError on the first failing field; nothing is compiled afterwards."""
+    if not isinstance(config, dict):
+        raise ValueError("build config must be an object")
+    _validate_app_name(config.get("app_name"), target)
+    _validate_id_server(config.get("id_server"))
+    _validate_api_server(config.get("api_server"))
+    _validate_public_key(config.get("public_key"))
+    _validate_logo_png(config.get("logo_png"))
+
+
 def build(job, target, directory, progress=lambda stage, percent: None):
     config = job["config"]
+    validate_build_config(config, target)
     if target == "macos-arm64" and config.get("minimum_macos") != MACOS_MINIMUM_VERSION:
         raise RuntimeError(f"Mac jobs must request minimum macOS {MACOS_MINIMUM_VERSION}")
     env = os.environ.copy()

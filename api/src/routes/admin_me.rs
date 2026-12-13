@@ -94,15 +94,31 @@ async fn reauthenticate(
     if super::client::check_login_locked(state, &account.name).await {
         return Err(ApiError::forbidden("驗證嘗試過多，請稍候再試"));
     }
-    let valid = if account.tfa_enabled {
-        crate::tfa::verify_otp(&account.tfa_secret, proof)
-    } else if session
-        .0
-        .sso_reauth_until
-        .is_some_and(|until| until >= time::OffsetDateTime::now_utc().unix_timestamp())
+    // A-M3：SSO reauth 分支不得僅憑 JWT 內的舊 claim 放行。SSO 登入後 5 分鐘內的
+    // `sso_reauth_until` 只代表「最近剛經 IdP 驗證過」，本次 step-up 仍需證明：
+    // 有 TOTP 者驗 OTP；否則驗密碼。舊 claim 本身不是本次請求的證明。
+    // review2-A N7（SSO-only 例外）：從未設定本地密碼（password_hash 為空）
+    // 且未啟用 TOTP 的 SSO-only 使用者，沒有任何本地證明可用。對這類使用者，
+    // 若 `sso_reauth_until` 仍在效期內，該值本身就是本次登入時 IdP 以
+    // max_age=0、新鮮 auth_time（OIDC，N6 已強制 ≤5 分鐘）發出的新鮮驗證
+    // 證明，或 SAML 斷言本身的新鮮驗證（R3-A1：saml_acs 簽發時即帶
+    // now+300；SAML 斷言的 NotOnOrAfter 已驗證），接受它等同於接受一次
+    // 剛完成的 SSO 重新驗證。效期過後必須先登出、再經 SSO 重新登入（會拿
+    // 到新的 5 分鐘窗口），或請管理員協助設定本地密碼。
+    // 有本地密碼的使用者一律不走此例外（必須驗密碼/TOTP），避免 M3 回歸。
+    if !account.tfa_enabled
+        && account.password_hash.trim().is_empty()
+        && session
+            .0
+            .sso_reauth_until
+            .is_some_and(|until| until >= time::OffsetDateTime::now_utc().unix_timestamp())
     {
-        true
+        return Ok(());
+    }
+    let valid = if account.tfa_enabled {
+        crate::tfa::verify_otp(&crate::secret::totp_plaintext(&account.tfa_secret), proof)
     } else {
+        // 有本地密碼者一律驗密碼（SSO-only 例外已在上方處理並返回）。
         super::admin_ldap::authenticate(state, &account.name, proof)
             .await?
             .is_some_and(|verified| verified.id == account.id)
@@ -122,9 +138,12 @@ pub async fn prepare_my_tfa(
     let account = load_account(&state, &user).await?;
     reauthenticate(&state, &user, &account, &body.proof).await?;
     let (secret, uri) = crate::tfa::generate_secret(&account.name, "RustDesk")?;
+    // 待啟用密鑰同樣加密儲存（見 secret.rs）；confirm 時以解密後的值驗證 OTP。
+    let stored =
+        crate::secret::encrypt_stored(&secret).map_err(|e| ApiError::internal(e.to_string()))?;
     let res = sqlx::query("UPDATE users SET tfa_pending_secret = ?, tfa_pending_until = TIMESTAMPADD(MINUTE, 5, UTC_TIMESTAMP())
          WHERE id = ? AND status <> 0 AND token_version = ?")
-        .bind(&secret).bind(account.id).bind(user.0.ver).execute(&state.pool).await?;
+        .bind(&stored).bind(account.id).bind(user.0.ver).execute(&state.pool).await?;
     if res.rows_affected() != 1 {
         return Err(ApiError::unauthorized("請重新登入"));
     }
@@ -153,7 +172,7 @@ pub async fn confirm_my_tfa(
     .await?
     .flatten();
     let secret = secret.ok_or_else(|| ApiError::bad_request("設定已過期，請重新產生密鑰"))?;
-    if !crate::tfa::verify_otp(&secret, &body.code) {
+    if !crate::tfa::verify_otp(&crate::secret::totp_plaintext(&secret), &body.code) {
         super::client::detect_brute_force(&state, &account.name).await;
         return Err(ApiError::bad_request("新驗證碼錯誤"));
     }

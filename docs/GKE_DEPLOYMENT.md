@@ -164,17 +164,16 @@ kubectl -n rustdesk create configmap rustdesk-config \
   --from-literal=TZ=Asia/Taipei \
   --dry-run=client -o yaml | kubectl apply -f -
 
-printf '請安全保存管理員帳密：\nADMIN_USER=admin\nADMIN_PASS=%s\n' "$ADMIN_PASS"
+# 初始密碼請直接寫入密碼管理器，不要印到終端機、不要寫進 shell history，
+# 也不要貼到任何聊天記錄或文件（review2-D D-L4）。
 ```
 
 如需以環境變數提供 LDAP fallback，可另外把 `LDAP_URL`、`LDAP_BIND_DN`、`LDAP_USER_BASE`、`LDAP_USER_FILTER`、`LDAP_DISPLAY_NAME_ATTR` 加入 `rustdesk-config`，並將 `LDAP_BIND_PASSWORD` 加入 `rustdesk-secrets`；若改由管理後台設定則可省略。
 
-若日後忘記管理員初始密碼，可讀取 Secret：
-
-```bash
-kubectl -n rustdesk get secret rustdesk-secrets \
-  -o jsonpath='{.data.ADMIN_PASS}' | base64 -d; echo
-```
+若日後忘記管理員初始密碼，請直接在密碼管理器查閱；不要把 Secret 內容
+base64 解碼印到終端機（review2-D D-L4）。若密碼管理器也遺失，請由已有
+管理員帳號在後台重設，或重建 Secret 後重新部署（見上方第 7 節說明：
+ADMIN_PASS 只用於首次種子資料）。
 
 > `ADMIN_PASS` 只用於資料庫尚未建立管理員時的首次種子資料。若已在後台改過密碼，修改 Secret 不會覆寫資料庫內現有管理員密碼。
 
@@ -196,7 +195,9 @@ kubectl -n rustdesk get pods
 kubectl -n rustdesk get pvc
 ```
 
-預期四個 Deployment 都是 `AVAILABLE 1`，三個工作負載 PVC（`mysql-data`、`rustdesk-data`、`geoip-data`）都是 `Bound`。`standard-rwo` 在 Autopilot 會使用 Compute Engine balanced Persistent Disk，相關行為可參考 [GKE Persistent Volume](https://cloud.google.com/kubernetes-engine/docs/concepts/persistent-volumes)。
+預期四個 Deployment 都是 `AVAILABLE 1`，四個工作負載 PVC（`mysql-data`、`rustdesk-data`、`geoip-data`、`recordings-data`）都是 `Bound`。`standard-rwo` 在 Autopilot 會使用 Compute Engine balanced Persistent Disk，相關行為可參考 [GKE Persistent Volume](https://cloud.google.com/kubernetes-engine/docs/concepts/persistent-volumes)。
+
+`recordings-data` 掛載到 API 的 `/data/recordings`（review3-D R3-N2）：API 以 `readOnlyRootFilesystem` 執行，未掛此 PVC 時啟用錄影會直接失敗；錄影檔案保存在此 PVC，重啟不遺失。
 
 `geoip-data` 只掛載到 API 的 `/data/geoip`。首次啟動完成下載後，更新 API 時會直接重載既有 GeoIP 資料庫；更新 Web 不會碰觸這顆磁碟。API 只有在資料不存在或超過一週時才會下載更新。請勿把它改掛到 `rustdesk-data`，避免兩個 ReadWriteOnce 工作負載競爭同一顆磁碟。
 
