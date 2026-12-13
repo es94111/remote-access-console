@@ -234,7 +234,7 @@ spec:
       template: PREBUILT_V2
       spec:
         source:
-          image: es94111/rustdesk-api:v0.21.0
+          image: es94111/rustdesk-api:v0.22.0
         ports:
           - id: api
             port: 21114
@@ -284,7 +284,7 @@ spec:
       template: PREBUILT_V2
       spec:
         source:
-          image: es94111/rustdesk-web:v0.21.0
+          image: es94111/rustdesk-web:v0.22.0
         ports:
           - id: web
             port: 80

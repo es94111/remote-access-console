@@ -67,10 +67,10 @@ services:
         max-file: "3"
 
   # 自製 Rust API 伺服器：登入、通訊錄、設備管理、後台 API
-  # 映像預設固定 v0.21.0（review2-D D-H4）：不用 :latest；API_IMAGE /
+  # 映像預設固定 v0.22.0（review2-D D-H4）：不用 :latest；API_IMAGE /
   # WEB_IMAGE 環境變數可覆寫為 digest 或其他版本。
   api:
-    image: ${API_IMAGE:-es94111/rustdesk-api:v0.21.0}
+    image: ${API_IMAGE:-es94111/rustdesk-api:v0.22.0}
     container_name: rustdesk-api
     environment:
       DATABASE_URL: mysql://${MYSQL_USER:-rustdesk}:${MYSQL_PASSWORD:-rustdeskpass}@mysql:3306/${MYSQL_DATABASE:-rustdesk}
@@ -155,7 +155,7 @@ services:
 
   # TypeScript 管理後台（nginx 靜態伺服 + /api 反代到 api 服務）
   web:
-    image: ${WEB_IMAGE:-es94111/rustdesk-web:v0.21.0}
+    image: ${WEB_IMAGE:-es94111/rustdesk-web:v0.22.0}
     container_name: rustdesk-web
     ports:
       # 只綁 loopback：對外存取必須經 TLS 反向代理，不直接暴露明文 HTTP。
