@@ -1,6 +1,38 @@
 {
-  "currentVersion": "0.20.0",
+  "currentVersion": "0.22.0",
   "releases": [
+    {
+      "version": "0.22.0",
+      "date": "2026-12-13",
+      "title": "升級、備份與還原",
+      "type": "new",
+      "changes": [
+        {
+          "tag": "new",
+          "text": "新增升級、備份、還原與遷移主機權威指南（docs/UPGRADE_BACKUP_RESTORE.md）：備份清單、升級前檢查清單、版號跳躍原則、回滾判斷，及 Compose／GKE／Zeabur 各自程序。"
+        },
+        {
+          "tag": "new",
+          "text": "Compose 備份與還原腳本化（scripts/backup-compose.sh、restore-compose.sh），含完整性校驗與路徑防護；CI 新增備份→銷毀→還原演練，驗證使用者、設備、通訊錄、錄影、建置產物與登入功能完整。"
+        },
+        {
+          "tag": "improved",
+          "text": "SECRET_ENCRYPTION_KEY 接線至 Compose／GKE／Zeabur 範本（先前無法設定專用金鑰）；Zeabur 新增錄影資料卷，避免 redeploy 遺失錄影；修正錄影單檔上限文件為 512 MiB。"
+        }
+      ]
+    },
+    {
+      "version": "0.21.0",
+      "date": "2026-12-13",
+      "title": "安全修復",
+      "type": "improved",
+      "changes": [
+        {
+          "tag": "improved",
+          "text": "修復第三輪稽核 76 項發現：密鑰加密儲存、API 以 nonroot 執行、映像釘版與相依掃描等，詳見 docs/RELEASE-v0.21.0.md。"
+        }
+      ]
+    },
     {
       "version": "0.20.0",
       "date": "2026-12-13",
