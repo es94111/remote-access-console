@@ -1,0 +1,49 @@
+# Compose TLS 反向代理範例（review2-D D-H2）：把此檔複製為 deploy/compose/Caddyfile，
+# 並以 `docker compose -f docker-compose.yml -f deploy/compose/docker-compose.caddy.yml up -d`
+# 啟動。Caddy 會自動向 Let's Encrypt 申請憑證並把 HTTP 導向 HTTPS。
+#
+# 前置條件：DOMAIN 須為已指向本機的公開網域（DNS A/AAAA 紀錄），且 80/443 埠
+# 可從網際網路連入；否則 Let's Encrypt 無法驗證，本機測試請直接用
+# http://localhost:8080（見 README 快速開始）。
+#
+# 流量路徑：瀏覽器 --HTTPS--> Caddy --HTTP--> web:80（nginx，含 /api 反代與
+# /ws/id、/ws/relay 的 WSS 反代到 hbbs:21118 / hbbr:21119）。
+
+{$DOMAIN}
+
+# HSTS：只有經 TLS 的回應才發送（本站明文 HTTP 時不發，見 web/nginx.conf 註解）。
+header Strict-Transport-Security "max-age=63072000; includeSubDomains; preload"
+
+# R3-N4：邀請連結是 /register?token=<完整 token>。web 容器內的 nginx
+# 已關閉 /register 與 /register/ 的 access log（見 web/nginx.conf），
+# 但瀏覽器到 nginx 之前先經過此 Caddy 反代——Caddy 預設也會在 access
+# log 的 request>uri 欄位寫下完整 URI（含 token）。Caddy 的 log 指令
+# 沒有按路徑排除請求的選項，正確做法是 format filter：把 uri 欄位的
+# token 查詢參數刪掉（Caddy 文件記載的 query filter 用法），其餘
+# 請求仍正常記錄。若部署者改用其他反代，請同樣避免記錄
+# /register?token= 的完整 URI。
+log {
+	output stdout
+	format filter {
+		wrap json
+		fields {
+			request>uri query {
+				delete token
+			}
+		}
+	}
+}
+
+reverse_proxy web:80
+
+# 獨立 API 主機（review3-D D-H2）：README 以 https://api.example.com 為例，
+# 但上方只有管理後台一個 site。RustDesk 用戶端把 api_server 設為此網域時，
+# 會以 https://api.example.com/api/... 呼叫 API；web 容器內的 nginx 已把
+# /api/ 反代到 api:21114，故此 site 只需把 /api/* 轉給 web:80，其餘路徑
+# 不提供（避免管理後台經 API 網域意外對外）。不需獨立 API 主機時，客戶端
+# 直接用 https://<管理後台網域> 當 api_server 即可（web 的 /api 反代同樣可用）。
+api.{$DOMAIN}
+
+header Strict-Transport-Security "max-age=63072000; includeSubDomains; preload"
+
+reverse_proxy /api/* web:80

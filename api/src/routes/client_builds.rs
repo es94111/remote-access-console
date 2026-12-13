@@ -106,6 +106,10 @@ pub(crate) async fn migrate(pool: &MySqlPool, retention_days: i64) -> anyhow::Re
             "ADD COLUMN download_count INT UNSIGNED NOT NULL DEFAULT 0",
         ),
         ("expires_at", "ADD COLUMN expires_at DATETIME"),
+        (
+            "artifact_checked",
+            "ADD COLUMN artifact_checked BOOLEAN NOT NULL DEFAULT FALSE",
+        ),
     ] {
         let exists: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM information_schema.COLUMNS
@@ -251,6 +255,11 @@ fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
         .then_some((width, height))
 }
 
+/// 品牌 logo base64 上限（與工作站 build_worker.py 的 MAX_LOGO_BASE64_LENGTH
+/// 一致，review2-B N-08：伺服器端同步設限，品牌設定在上傳當下就明確拒絕，
+/// 而不是等建置時才失敗；2048×2048 照片級 PNG 約需 8 MiB base64）。
+const MAX_LOGO_BASE64_LENGTH: usize = 8 * 1024 * 1024;
+
 /// 驗證品牌 logo 並回傳 base64 PNG（無 logo 回 None）。
 fn validated_logo_png(logo: &str) -> Result<Option<String>, ApiError> {
     if logo.is_empty() {
@@ -259,6 +268,11 @@ fn validated_logo_png(logo: &str) -> Result<Option<String>, ApiError> {
     let data = logo
         .strip_prefix("data:image/png;base64,")
         .ok_or_else(|| ApiError::bad_request("建置安裝檔的品牌圖示請上傳 PNG"))?;
+    if data.len() > MAX_LOGO_BASE64_LENGTH {
+        return Err(ApiError::bad_request(
+            "品牌圖示 base64 超過 8 MiB 上限，請改用較小的 PNG",
+        ));
+    }
     let bytes = STANDARD
         .decode(data)
         .map_err(|_| ApiError::bad_request("建置安裝檔的品牌圖示請上傳 PNG"))?;
@@ -541,6 +555,8 @@ struct BuildSummary {
     download_count: i64,
     failure: Option<String>,
     failure_detail: Option<String>,
+    /// Server-side ZIP content validation passed (B-01; false = legacy artifact).
+    artifact_checked: bool,
 }
 
 pub async fn list(
@@ -568,7 +584,7 @@ pub async fn list(
               WHEN status != 'failed' AND platform = 'macos-x64' THEN 'platform_retired'
               WHEN status = 'building' AND lease_until < UTC_TIMESTAMP() AND attempts >= 3 THEN 'expired'
               ELSE failure END AS failure,
-         failure_detail
+         failure_detail, COALESCE(artifact_checked, FALSE) AS artifact_checked
          FROM managed_client_builds WHERE (? OR requested_by = ?) ORDER BY created_at DESC, id DESC LIMIT 100",
     ).bind(MACOS_QUEUE).bind(session.is_admin).bind(session.sub).fetch_all(&state.pool).await?;
     let (retention_days, quota_bytes) = state
@@ -815,6 +831,144 @@ async fn spool(
     ))
 }
 
+/// B-01 server-side ZIP content validation (stopgap until workstation Ed25519
+/// signatures land; see CONSOLIDATED-FIXES.md). After spool, before marking
+/// ready, read only the central-directory metadata (no file extraction):
+/// - at most 1000 entries; reject absolute paths, `..`, backslash separators, symlinks
+/// - per-file and total uncompressed size caps, decompression-ratio cap (zip bomb)
+/// - Windows: exactly one .msi, no .exe/.dll/.sys/.bat/.ps1/.vbs/.js
+/// - macOS: exactly one .dmg
+/// A malicious workstation can still upload a structurally valid but malicious
+/// package; a pass only means the structure matches expectations. list/download
+/// expose artifact_checked so the UI can warn on unverified artifacts.
+///
+/// review2-B R-01：`package()` 會把整份 RustDesk 來源碼樹包進 ZIP
+/// （`source/rustdesk/**`，含 `.bat`/`.ps1`/`.js` 等來源檔）。可執行檔禁令
+/// 與安裝檔計數**只檢查頂層項目**（安裝檔 `rustdesk-managed-*.msi/.dmg`、
+/// `build.json`、`SHA256SUMS` 皆在頂層），來源碼樹內的同名副檔名不誤殺
+/// 合法建置。路徑穿越／symlink／解壓比／總量檢查仍對全 ZIP 執行。
+fn validate_artifact_zip(path: &FsPath, platform: &str) -> Result<(), ApiError> {
+    const MAX_ENTRIES: usize = 1000;
+    const MAX_TOTAL_UNCOMPRESSED: u64 = 2 * 1024 * 1024 * 1024;
+    const MAX_RATIO: u64 = 100;
+    let file = std::fs::File::open(path).map_err(|e| ApiError::internal(e.to_string()))?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|_| ApiError::bad_request("Invalid artifact ZIP"))?;
+    if archive.len() == 0 || archive.len() > MAX_ENTRIES {
+        return Err(ApiError::bad_request("Invalid artifact ZIP entry count"));
+    }
+    let mut total_uncompressed: u64 = 0;
+    let mut msi_count = 0usize;
+    let mut dmg_count = 0usize;
+    for i in 0..archive.len() {
+        let entry = archive
+            .by_index(i)
+            .map_err(|_| ApiError::bad_request("Cannot read artifact ZIP entry"))?;
+        let name = entry
+            .name()
+            .map_err(|_| ApiError::bad_request("Cannot read artifact ZIP entry name"))?;
+        if name.starts_with('/') || name.starts_with('\\') || name.contains('\\') {
+            return Err(ApiError::bad_request(format!(
+                "Unsafe path in artifact: {name}"
+            )));
+        }
+        // R3-01：拒絕 "." 路徑段與空路徑段（"./evil.exe"、"a//b"）。
+        // 頂層判斷只看有無 '/'，"." 段會讓 "./evil.exe" 被當成非頂層而跳
+        // 過可執行檔禁令，解壓時卻正規化為頂層 evil.exe。目錄條目尾端
+        // 的 '/'（最後一段為空）除外。
+        // R3-02：Windows 視 ':' 為非法字元（ADS 語法 "evil.exe:alt"），
+        // package() 從不產生含 ':' 的名稱，一律拒絕。
+        if name.contains(':') {
+            return Err(ApiError::bad_request(format!(
+                "Unsafe path in artifact: {name}"
+            )));
+        }
+        let parts: Vec<&str> = name.split('/').collect();
+        if parts
+            .iter()
+            .enumerate()
+            .any(|(i, part)| *part == "." || (part.is_empty() && i + 1 != parts.len()))
+        {
+            return Err(ApiError::bad_request(format!(
+                "Unsafe path in artifact: {name}"
+            )));
+        }
+        if name.split('/').any(|part| part == "..") {
+            return Err(ApiError::bad_request(format!(
+                "Parent path in artifact: {name}"
+            )));
+        }
+        // symlink entries (unix mode file-type bits)
+        if let Some(mode) = entry.unix_mode() {
+            if mode & 0o170000 == 0o120000 {
+                return Err(ApiError::bad_request(format!(
+                    "Symlink in artifact: {name}"
+                )));
+            }
+        }
+        let compressed = entry.compressed_size();
+        let uncompressed = entry.size();
+        if compressed > 0 && uncompressed > compressed.saturating_mul(MAX_RATIO) {
+            return Err(ApiError::bad_request(format!(
+                "Suspicious compression ratio in artifact: {name}"
+            )));
+        }
+        total_uncompressed = total_uncompressed.saturating_add(uncompressed);
+        if total_uncompressed > MAX_TOTAL_UNCOMPRESSED {
+            return Err(ApiError::bad_request(
+                "Artifact uncompressed size exceeds limit",
+            ));
+        }
+        // review2-B R-01：安裝檔計數與可執行檔禁令只看頂層項目。
+        // 來源碼樹（source/rustdesk/**）內的 .bat/.ps1/.js 等來源檔不計入。
+        let is_top_level = !name.contains('/');
+        if is_top_level {
+            // R3-02：Windows 語義正規化——Win32 解壓時會去掉檔名尾端的
+            // '.' 與空白，"evil.exe."／"evil.exe " 會還原成 evil.exe。
+            // 先去掉尾端 '.'／空白再比副檔名；安裝檔計數亦用正規化後的名稱。
+            let win_name = name.trim_end_matches(['.', ' ']);
+            let lower = win_name.to_ascii_lowercase();
+            if lower.ends_with(".msi") {
+                msi_count += 1;
+            } else if lower.ends_with(".dmg") {
+                dmg_count += 1;
+            } else if lower.ends_with(".exe")
+                || lower.ends_with(".dll")
+                || lower.ends_with(".sys")
+                || lower.ends_with(".bat")
+                || lower.ends_with(".ps1")
+                || lower.ends_with(".vbs")
+                || lower.ends_with(".js")
+            {
+                return Err(ApiError::bad_request(format!(
+                    "Executable file not allowed in artifact: {name}"
+                )));
+            }
+        }
+    }
+    match platform {
+        "windows-x64" => {
+            if msi_count != 1 {
+                return Err(ApiError::bad_request(
+                    "Windows artifact must contain exactly one .msi",
+                ));
+            }
+        }
+        // review2-B N-01：DB 內 macOS 平台實際存的是 MACOS_QUEUE
+        //（"macos-arm64-27.2"），舊版只比對 "macos-arm64" 永遠落入 `_`，
+        // .dmg 數量檢查是死碼。改為先正規化再比對。
+        MACOS_QUEUE | "macos-arm64" | "macos-x64" => {
+            if dmg_count != 1 {
+                return Err(ApiError::bad_request(
+                    "macOS artifact must contain exactly one .dmg",
+                ));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 pub async fn upload(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
@@ -865,6 +1019,15 @@ pub async fn upload(
     if checksum.is_some_and(|provided| provided != sha256) {
         return Err(ApiError::bad_request("安裝包 SHA-256 不符"));
     }
+    // B-01: server-side ZIP content validation after spool, before ready.
+    // Platform comes from the DB row (lease lookup), not request params.
+    let platform: String =
+        sqlx::query_scalar("SELECT platform FROM managed_client_builds WHERE id = ?")
+            .bind(&id_text)
+            .fetch_optional(&state.pool)
+            .await?
+            .unwrap_or_default();
+    validate_artifact_zip(file.path(), &platform)?;
     let mut tx = state.pool.begin().await?;
     let (status, existing): (String, Option<String>) =
         sqlx::query_as(sqlx::AssertSqlSafe(format!("{LEASE} FOR UPDATE")))
@@ -899,7 +1062,7 @@ pub async fn upload(
     sqlx::query(
         "UPDATE managed_client_builds SET status = 'ready', sha256 = ?, size_bytes = ?,
         finished_at = UTC_TIMESTAMP(), progress_stage = 'done', progress_percent = 100,
-        progress_at = UTC_TIMESTAMP(),
+        progress_at = UTC_TIMESTAMP(), artifact_checked = TRUE,
         expires_at = IF(? > 0, TIMESTAMPADD(DAY, ?, UTC_TIMESTAMP()), NULL)
         WHERE id = ?",
     )
@@ -1088,8 +1251,8 @@ pub async fn download(
         .require_explicit_perm(&state.pool, PERMISSION)
         .await?;
     let store = storage(&state)?;
-    let (platform, lease, size): (String, String, i64) = sqlx::query_as(
-        "SELECT platform, lease, size_bytes FROM managed_client_builds WHERE id = ? AND status = 'ready'
+    let (platform, lease, size, artifact_checked): (String, String, i64, bool) = sqlx::query_as(
+        "SELECT platform, lease, size_bytes, COALESCE(artifact_checked, FALSE) FROM managed_client_builds WHERE id = ? AND status = 'ready'
          AND (expires_at IS NULL OR expires_at > UTC_TIMESTAMP())
          AND platform IN ('windows-x64', ?) AND (? OR requested_by = ?)",
     ).bind(id.to_string()).bind(MACOS_QUEUE).bind(session.is_admin).bind(session.sub).fetch_optional(&state.pool).await?
@@ -1115,10 +1278,13 @@ pub async fn download(
         &format!("{id} {platform}"),
     )
     .await;
+    // B-01: unverified artifacts (pre-upgrade) are flagged on download.
+    let artifact_verified = if artifact_checked { "true" } else { "false" };
     Ok(Response::builder()
         .header(header::CONTENT_TYPE, "application/zip")
         .header(header::CONTENT_LENGTH, size)
         .header(header::CACHE_CONTROL, "private, no-store")
+        .header("x-artifact-verified", artifact_verified)
         .header("x-content-type-options", "nosniff")
         .header(
             header::CONTENT_DISPOSITION,
@@ -1289,6 +1455,101 @@ mod tests {
         png.extend_from_slice(&64u32.to_be_bytes());
         let uri = format!("data:image/png;base64,{}", STANDARD.encode(&png));
         assert!(validated_logo_png(&uri).ok().flatten().is_some());
+    }
+
+    fn write_test_zip(entries: &[(&str, &[u8])]) -> tempfile::NamedTempFile {
+        use std::io::Write;
+        let mut tmp = tempfile::NamedTempFile::new().expect("tempfile");
+        let mut zip = zip::ZipWriter::new(&mut tmp);
+        for (name, content) in entries {
+            zip.start_file::<&str, ()>(name, zip::write::SimpleFileOptions::default())
+                .expect("start_file");
+            zip.write_all(content).expect("write");
+        }
+        zip.finish().expect("finish");
+        tmp
+    }
+
+    /// review2-B N-01 / R-01：macOS 以 DB 實際平台字串餵入、無 .dmg 必須被拒；
+    /// Windows 無 .msi / 多 .msi / 頂層 .exe / `../` 必須被拒；
+    /// 來源碼樹內的 .bat/.ps1/.js（package() 產物）不得誤殺合法建置。
+    #[test]
+    fn artifact_zip_validation() {
+        // Windows 合法產物（package() 形狀：頂層 .msi + build.json + 來源碼樹）
+        let good_win = write_test_zip(&[
+            ("rustdesk-managed-windows-x64.msi", b"fake-msi"),
+            ("build.json", b"{}"),
+            ("SHA256SUMS", b"abc  rustdesk-managed-windows-x64.msi\n"),
+            ("source/rustdesk/build.bat", b"@echo off"),
+            ("source/rustdesk/flutter/lib/main.js", b"// js"),
+            ("source/build_worker.py", b"# worker"),
+        ]);
+        assert!(validate_artifact_zip(good_win.path(), "windows-x64").is_ok());
+        // macOS 合法產物：平台字串為 DB 實際值 MACOS_QUEUE
+        let good_mac = write_test_zip(&[
+            ("rustdesk-managed-macos-arm64.dmg", b"fake-dmg"),
+            ("build.json", b"{}"),
+            ("source/rustdesk/scripts/setup.ps1", b"# ps1"),
+        ]);
+        assert!(validate_artifact_zip(good_mac.path(), MACOS_QUEUE).is_ok());
+        assert!(validate_artifact_zip(good_mac.path(), "macos-arm64").is_ok());
+        // macOS 無 .dmg → 拒絕（N-01：舊版此案例會通過）
+        let no_dmg = write_test_zip(&[("build.json", b"{}")]);
+        assert!(validate_artifact_zip(no_dmg.path(), MACOS_QUEUE).is_err());
+        assert!(validate_artifact_zip(no_dmg.path(), "macos-arm64").is_err());
+        // macOS 多 .dmg → 拒絕
+        let two_dmg = write_test_zip(&[("a.dmg", b"x"), ("b.dmg", b"x")]);
+        assert!(validate_artifact_zip(two_dmg.path(), MACOS_QUEUE).is_err());
+        // Windows 無 .msi / 多 .msi → 拒絕
+        let no_msi = write_test_zip(&[("build.json", b"{}")]);
+        assert!(validate_artifact_zip(no_msi.path(), "windows-x64").is_err());
+        let two_msi = write_test_zip(&[("a.msi", b"x"), ("b.msi", b"x")]);
+        assert!(validate_artifact_zip(two_msi.path(), "windows-x64").is_err());
+        // 頂層 .exe → 拒絕（來源碼樹內的 .exe 則不拒，見 good_win 案例）
+        let top_exe = write_test_zip(&[
+            ("rustdesk-managed-windows-x64.msi", b"fake-msi"),
+            ("evil.exe", b"x"),
+        ]);
+        assert!(validate_artifact_zip(top_exe.path(), "windows-x64").is_err());
+        // 路徑穿越 → 拒絕
+        let traversal = write_test_zip(&[
+            ("rustdesk-managed-windows-x64.msi", b"fake-msi"),
+            ("../evil.txt", b"x"),
+        ]);
+        assert!(validate_artifact_zip(traversal.path(), "windows-x64").is_err());
+        // R3-01："./" 前綴不得繞過頂層禁令與安裝檔計數
+        let dot_prefix_exe = write_test_zip(&[
+            ("rustdesk-managed-windows-x64.msi", b"fake-msi"),
+            ("./evil.exe", b"x"),
+        ]);
+        assert!(validate_artifact_zip(dot_prefix_exe.path(), "windows-x64").is_err());
+        let dot_prefix_msi = write_test_zip(&[
+            ("rustdesk-managed-windows-x64.msi", b"fake-msi"),
+            ("./b.msi", b"x"),
+        ]);
+        assert!(validate_artifact_zip(dot_prefix_msi.path(), "windows-x64").is_err());
+        let dot_segment = write_test_zip(&[
+            ("rustdesk-managed-windows-x64.msi", b"fake-msi"),
+            ("source/./evil.exe", b"x"),
+        ]);
+        assert!(validate_artifact_zip(dot_segment.path(), "windows-x64").is_err());
+        // R3-02：尾端 '.'／空白不得繞過副檔名檢查（Windows 會還原成 evil.exe）
+        for sneaky in ["evil.exe.", "evil.exe ", "evil.EXE."] {
+            let zip = write_test_zip(&[
+                ("rustdesk-managed-windows-x64.msi", b"fake-msi"),
+                (sneaky, b"x"),
+            ]);
+            assert!(
+                validate_artifact_zip(zip.path(), "windows-x64").is_err(),
+                "{sneaky} 應被拒絕"
+            );
+        }
+        // R3-02：含 ':' 的條目（ADS 語法）一律拒絕
+        let ads = write_test_zip(&[
+            ("rustdesk-managed-windows-x64.msi", b"fake-msi"),
+            ("evil.exe:alt", b"x"),
+        ]);
+        assert!(validate_artifact_zip(ads.path(), "windows-x64").is_err());
     }
 
     #[test]

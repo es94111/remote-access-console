@@ -3,6 +3,7 @@ kind: Kustomization
 resources:
   - ../gke
   - build-artifacts.yaml
+  - recordings-data.yaml
 patches:
   - path: core.yaml
   - path: api.yaml

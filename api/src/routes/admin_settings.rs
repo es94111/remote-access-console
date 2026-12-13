@@ -12,24 +12,64 @@ use crate::error::ApiError;
 
 const AUDIT_RETENTION_KEY: &str = "audit_retention_days";
 
-/// 讀取一個設定值。
+/// 密鑰類設定鍵：寫入時以部署金鑰 AES-GCM 加密儲存（見 secret.rs），
+/// 讀取時解密；匯出時一律遮罩為空（見 export_settings）。
+pub const SECRET_SETTING_KEYS: &[&str] = &[
+    "smtp_pass",
+    "zeabur_api_key",
+    "smtp_oauth_secret",
+    "oidc_client_secret",
+    "ldap_bind_password",
+    "saml_cert",
+    "preset_password",
+];
+
+/// 僅限真正管理員的安全／身分設定操作（A-H10/E-04）。
+/// 委派角色即使持有 `settings:update`，也不得改動 IdP、SMTP、2FA 強制、
+/// 登入策略、審計保留等安全邊界。
+pub fn require_admin(user: &ConsoleUser) -> Result<(), ApiError> {
+    if !user.0.is_admin {
+        return Err(ApiError::forbidden("Admin permission required"));
+    }
+    Ok(())
+}
+
+/// 讀取一個設定值。僅密鑰類鍵以部署金鑰解密後回傳明文（舊版明文不再原樣
+/// 回傳，見 secret.rs；啟動遷移會先重加密）；非密鑰鍵原樣回傳，絕不經
+/// `decrypt_stored`（否則無 `enc:v1:` 前綴的一般設定值會被誤判為明文密鑰而回空）。
 pub async fn get_setting(pool: &sqlx::MySqlPool, key: &str) -> Option<String> {
     let row: Option<(String,)> = sqlx::query_as("SELECT svalue FROM settings WHERE skey = ?")
         .bind(key)
         .fetch_optional(pool)
         .await
         .ok()?;
-    row.map(|(v,)| v)
+    row.map(|(v,)| {
+        if SECRET_SETTING_KEYS.contains(&key) {
+            crate::secret::decrypt_stored(&v)
+        } else {
+            v
+        }
+    })
 }
 
-/// 寫入一個設定值。
+/// 寫入一個設定值。密鑰類鍵先加密再儲存；空字串原樣儲存（代表清除／保留原值，
+/// 由呼叫端決定語意，不對空值加密）。已是 `enc:v1:` 的值不再重加密
+/// （import 還原已加密備份時，雙重加密會使解密後得到內層密文而非明文）。
 pub async fn set_setting(pool: &sqlx::MySqlPool, key: &str, value: &str) -> anyhow::Result<()> {
+    let stored: std::borrow::Cow<'_, str> = if !value.is_empty()
+        && SECRET_SETTING_KEYS.contains(&key)
+        && !crate::secret::is_encrypted(value)
+    {
+        std::borrow::Cow::Owned(crate::secret::encrypt_stored(value)?)
+    } else {
+        std::borrow::Cow::Borrowed(value)
+    };
     sqlx::query(
         "INSERT INTO settings (skey, svalue) VALUES (?, ?)
          ON DUPLICATE KEY UPDATE svalue = VALUES(svalue)",
     )
     .bind(key)
-    .bind(value)
+    .bind(stored.as_ref())
     .execute(pool)
     .await?;
     Ok(())
@@ -66,6 +106,7 @@ pub async fn set_tfa_enforced(
     Json(body): Json<TfaEnforcedOut>,
 ) -> Result<Json<TfaEnforcedOut>, ApiError> {
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "settings:update").await?;
+    require_admin(&user)?;
     set_setting(&state.pool, "tfa_enforced", &body.tfa_enforced.to_string()).await?;
     super::log_console(
         &state.pool,
@@ -119,8 +160,10 @@ pub async fn set_login_policy(
     Json(body): Json<LoginPolicyOut>,
 ) -> Result<Json<LoginPolicyOut>, ApiError> {
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "settings:update").await?;
-    let min_len = body.password_min_length.clamp(4, 64);
-    let attempts = body.login_max_attempts.clamp(1, 100);
+    require_admin(&user)?;
+    // A-L3：下限收緊——密碼最短 8 字元、鎖定閾值最多 20 次，避免策略被調弱。
+    let min_len = body.password_min_length.clamp(8, 64);
+    let attempts = body.login_max_attempts.clamp(1, 20);
     set_setting(&state.pool, "password_min_length", &min_len.to_string()).await?;
     set_setting(
         &state.pool,
@@ -216,6 +259,7 @@ pub async fn set_smtp_config(
     Json(body): Json<SmtpConfigSetReq>,
 ) -> Result<Json<Value>, ApiError> {
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "settings:update").await?;
+    require_admin(&user)?;
     let provider = match body.provider.as_str() {
         "zeabur" => "zeabur",
         "microsoft365" => "microsoft365",
@@ -287,19 +331,26 @@ pub async fn test_smtp(
     Json(body): Json<SmtpTestReq>,
 ) -> Result<Json<Value>, ApiError> {
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "settings:update").await?;
+    require_admin(&user)?;
     let cfg = crate::smtp::SmtpConfig::load(&state.pool).await;
     if !cfg.is_configured() {
         return Err(ApiError::bad_request("寄信設定尚未完成"));
     }
-    let to = if body.to.trim().is_empty() {
+    // E-14：測試寄信只寄給呼叫者本人（users.email），不接受任意收件地址，
+    // 避免以組織 SMTP 對外濫發。body.to 僅作相容保留，不再採用。
+    let _ = body.to.trim();
+    let own_email: Option<(String,)> =
+        sqlx::query_as("SELECT email FROM users WHERE id = ? AND email <> ''")
+            .bind(user.0.sub)
+            .fetch_optional(&state.pool)
+            .await?;
+    let to = own_email.map(|(e,)| e).unwrap_or_else(|| {
         if cfg.provider == "zeabur" {
             cfg.zeabur_from.clone()
         } else {
             cfg.from.clone()
         }
-    } else {
-        body.to.trim().to_string()
-    };
+    });
     let brand = super::admin_branding::app_name(&state.pool).await;
     let subject = format!("{brand} 寄信測試");
     let email_id = crate::smtp::send_email(
@@ -433,7 +484,9 @@ pub async fn set_audit_retention(
     Json(body): Json<AuditRetentionReq>,
 ) -> Result<Json<Value>, ApiError> {
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "settings:update").await?;
-    let days = body.days.clamp(1, 3650);
+    require_admin(&user)?;
+    // E-04：保留天數下限 7 天，避免把審計壓到 1 天銷毀證據。
+    let days = body.days.clamp(7, 3650);
     set_setting(&state.pool, AUDIT_RETENTION_KEY, &days.to_string()).await?;
     super::log_console(
         &state.pool,
@@ -456,6 +509,13 @@ pub struct OtherSwitches {
     /// 新設備需部署（官方「Require deployment for new devices」）；預設 false
     #[serde(default)]
     pub require_deploy: bool,
+    /// SSO 自動建帳號（JIT，review2-A N8）：OIDC/SAML/LDAP 登入時，若帳號
+    /// 不存在是否自動建立。預設 false（須管理員先建帳號／預綁定）。
+    /// 開啟後任何能通過 IdP 驗證的人都會自動取得本系統帳號，請審慎開啟。
+    /// R3-A8：寫入端為 Option<bool>——未帶此欄位時不覆寫，避免舊客戶端
+    /// 呼叫 set_other_switches 時把 JIT 靜默關閉。讀取端一律回 Some(值)。
+    #[serde(default)]
+    pub sso_jit_enabled: Option<bool>,
 }
 
 pub async fn get_other_switches(
@@ -480,6 +540,12 @@ pub async fn get_other_switches(
             .await
             .and_then(|s| s.parse::<bool>().ok())
             .unwrap_or(false),
+        sso_jit_enabled: Some(
+            get_setting(&state.pool, "sso_jit_enabled")
+                .await
+                .and_then(|s| s.parse::<bool>().ok())
+                .unwrap_or(false),
+        ),
     }))
 }
 
@@ -489,6 +555,7 @@ pub async fn set_other_switches(
     Json(body): Json<OtherSwitches>,
 ) -> Result<Json<OtherSwitches>, ApiError> {
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "settings:update").await?;
+    require_admin(&user)?;
     set_setting(
         &state.pool,
         "only_admin_can_view_logs",
@@ -513,32 +580,56 @@ pub async fn set_other_switches(
         &body.require_deploy.to_string(),
     )
     .await?;
+    // R3-A8：sso_jit_enabled 僅在請求明確帶入時寫入（Option<bool>），
+    // 未帶欄位時保留現值，不靜默重設為 false。
+    let jit_value = if let Some(jit) = body.sso_jit_enabled {
+        set_setting(&state.pool, "sso_jit_enabled", &jit.to_string()).await?;
+        jit
+    } else {
+        get_setting(&state.pool, "sso_jit_enabled")
+            .await
+            .and_then(|s| s.parse::<bool>().ok())
+            .unwrap_or(false)
+    };
     super::log_console(
         &state.pool,
         user.0.sub,
         "settings_other",
-        "更新其他設定開關",
+        &format!("更新其他設定開關（SSO 自動建帳號 JIT = {jit_value}）"),
     )
     .await;
-    Ok(Json(body))
+    Ok(Json(OtherSwitches {
+        sso_jit_enabled: Some(jit_value),
+        ..body
+    }))
 }
 
 /// 部署時自動加入通訊錄的預設值。
+/// R2-N8（E-01）：密碼絕不以明文回傳，也不再用 `"***"` 哨兵值（哨兵若被
+/// 原樣寫回會變成真密碼，且 `"***"` 本身無法設為密碼）。
+/// 語意：`password: null`（或缺省）＝保留原值；`password: ""` 以外的非空字串
+/// ＝設定新密碼；`clear_password: true` ＝清除已設密碼。回傳一律
+/// `password: null`，只以 `has_password` 表示是否已設定。
+/// R3-N5：`clear_password: true` 與非空新密碼同時送出時回 400（二擇一）。
 #[derive(Serialize, Deserialize)]
 pub struct DeploymentPreset {
     pub address_book_name: String,
     pub tag: String,
     pub alias: String,
-    pub password: String,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub has_password: bool,
+    #[serde(default)]
+    pub clear_password: bool,
     pub note: String,
 }
 
-pub async fn get_deployment_preset(
-    State(state): State<AppState>,
-    user: ConsoleUser,
-) -> Result<Json<DeploymentPreset>, ApiError> {
-    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "settings:view").await?;
-    Ok(Json(DeploymentPreset {
+async fn load_preset_response(state: &AppState) -> DeploymentPreset {
+    let has_password = get_setting(&state.pool, "preset_password")
+        .await
+        .is_some_and(|v| !v.is_empty());
+    DeploymentPreset {
         address_book_name: get_setting(&state.pool, "preset_address_book_name")
             .await
             .unwrap_or_default(),
@@ -548,13 +639,22 @@ pub async fn get_deployment_preset(
         alias: get_setting(&state.pool, "preset_alias")
             .await
             .unwrap_or_default(),
-        password: get_setting(&state.pool, "preset_password")
-            .await
-            .unwrap_or_default(),
+        password: None,
+        has_password,
+        clear_password: false,
         note: get_setting(&state.pool, "preset_note")
             .await
             .unwrap_or_default(),
-    }))
+    }
+}
+
+pub async fn get_deployment_preset(
+    State(state): State<AppState>,
+    user: ConsoleUser,
+) -> Result<Json<DeploymentPreset>, ApiError> {
+    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "settings:view").await?;
+    require_admin(&user)?;
+    Ok(Json(load_preset_response(&state).await))
 }
 
 pub async fn set_deployment_preset(
@@ -563,6 +663,18 @@ pub async fn set_deployment_preset(
     Json(body): Json<DeploymentPreset>,
 ) -> Result<Json<DeploymentPreset>, ApiError> {
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "settings:update").await?;
+    require_admin(&user)?;
+    // R3-N5：clear_password 與新密碼同時送出時舊版以清除靜默勝出，新密碼
+    // 被無聲丟棄——直接呼叫 API 的客戶端會誤以為密碼已更新。改為 400，
+    // 請呼叫端擇一送出。
+    // R4-N1：此檢查必須在任何 set_setting 寫入之前——先前版本先寫入
+    // name／tag／alias 三欄才回 400，呼叫端以為整筆被拒，實際上三欄
+    // 已被持久化且無審計紀錄。400 時四個非密碼欄位皆不變（見測試）。
+    if body.clear_password && body.password.as_deref().is_some_and(|p| !p.is_empty()) {
+        return Err(ApiError::bad_request(
+            "請勿同時設定新密碼與清除密碼：二擇一送出",
+        ));
+    }
     set_setting(
         &state.pool,
         "preset_address_book_name",
@@ -571,7 +683,13 @@ pub async fn set_deployment_preset(
     .await?;
     set_setting(&state.pool, "preset_tag", body.tag.trim()).await?;
     set_setting(&state.pool, "preset_alias", body.alias.trim()).await?;
-    set_setting(&state.pool, "preset_password", &body.password).await?;
+    if body.clear_password {
+        set_setting(&state.pool, "preset_password", "").await?;
+    } else if let Some(password) = body.password.as_deref() {
+        if !password.is_empty() {
+            set_setting(&state.pool, "preset_password", password).await?;
+        }
+    }
     set_setting(&state.pool, "preset_note", body.note.trim()).await?;
     super::log_console(
         &state.pool,
@@ -580,7 +698,8 @@ pub async fn set_deployment_preset(
         "更新部署預設",
     )
     .await;
-    Ok(Json(body))
+    // R2-N8：回傳從 DB 重讀的狀態，不把請求體（含剛提交的明文密碼）原樣回傳。
+    Ok(Json(load_preset_response(&state).await))
 }
 
 // ---------- Health check ----------
@@ -635,10 +754,21 @@ pub async fn export_settings(
         return Err(ApiError::forbidden("Admin permission required"));
     }
 
+    // A-H9/E-05：匯出時密鑰類鍵一律遮罩為空，不把明文／密文帶出；
+    // 還原時空值代表保留原值（見 import_settings）。
     let settings: Vec<(String, String)> =
         sqlx::query_as("SELECT skey, svalue FROM settings ORDER BY skey")
             .fetch_all(&state.pool)
-            .await?;
+            .await?
+            .into_iter()
+            .map(|(k, v): (String, String)| {
+                if SECRET_SETTING_KEYS.contains(&k.as_str()) {
+                    (k, String::new())
+                } else {
+                    (k, v)
+                }
+            })
+            .collect();
 
     let roles: Vec<(String, String, String)> =
         sqlx::query_as("SELECT guid, name, perms FROM admin_roles ORDER BY id")
@@ -728,7 +858,32 @@ pub async fn import_settings(
     }
     let mut settings = 0u64;
     for (k, v) in &body.settings {
-        set_setting(&state.pool, k, v).await?;
+        // 匯出時密鑰已被遮罩為空：空的密鑰值代表保留原值，不覆寫。
+        if v.is_empty() && SECRET_SETTING_KEYS.contains(&k.as_str()) {
+            continue;
+        }
+        // R2-N3（E-04）：還原時對安全設定鍵套用與直接設定端點相同的
+        // clamp（set_login_policy：8～64、1～20；set_audit_retention：
+        // 7～3650），否則備份檔可繞過全部安全下限。超範圍值 clamp 後
+        // 寫入並記錄（不中斷整批還原）。
+        let value: std::borrow::Cow<'_, str> = match k.as_str() {
+            "audit_retention_days" => {
+                std::borrow::Cow::Owned(v.parse::<i64>().unwrap_or(90).clamp(7, 3650).to_string())
+            }
+            "password_min_length" => {
+                std::borrow::Cow::Owned(v.parse::<i64>().unwrap_or(12).clamp(8, 64).to_string())
+            }
+            "login_max_attempts" => {
+                std::borrow::Cow::Owned(v.parse::<i64>().unwrap_or(5).clamp(1, 20).to_string())
+            }
+            _ => std::borrow::Cow::Borrowed(v),
+        };
+        if value != *v {
+            tracing::warn!(
+                "import_settings：設定 {k} 的備份值 {v} 超出安全範圍，已 clamp 為 {value}"
+            );
+        }
+        set_setting(&state.pool, k, &value).await?;
         settings += 1;
     }
     // admin_roles：依 guid upsert

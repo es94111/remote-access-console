@@ -41,7 +41,7 @@ pub(crate) const PERM_DELETE: &str = "recordings:delete";
 pub(crate) const PERM_MANAGE: &str = "recordings:manage";
 
 const DEFAULT_RETENTION_DAYS: i64 = 30;
-const DEFAULT_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const DEFAULT_MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const DEFAULT_QUOTA_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 const MIN_MAX_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_MAX_FILE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
@@ -167,6 +167,24 @@ async fn usage(pool: &MySqlPool) -> (i64, i64) {
     .unwrap_or((0, 0))
 }
 
+/// 範圍內用量（E-10）：get/set_settings 回的 recording_count / usage_bytes
+/// 只計呼叫者範圍內的錄影，避免非管理員從全域用量推斷他人錄影數量與大小。
+async fn usage_in_scope(pool: &MySqlPool, session: &Session) -> (i64, i64) {
+    let scope = super::load_scope(pool, session.sub, session.is_admin).await;
+    let mut sql = QueryBuilder::<MySql>::new(
+        "SELECT COUNT(*), CAST(COALESCE(SUM(r.size_bytes), 0) AS SIGNED)
+         FROM session_recordings r
+         LEFT JOIN devices d ON d.id = r.device_id
+         LEFT JOIN users owner ON owner.id = d.owner_user_id
+         WHERE 1 = 1",
+    );
+    push_scope(&mut sql, session, &scope);
+    sql.build_query_as::<(i64, i64)>()
+        .fetch_one(pool)
+        .await
+        .unwrap_or((0, 0))
+}
+
 pub async fn get_settings(
     State(state): State<AppState>,
     session: Session,
@@ -175,7 +193,7 @@ pub async fn get_settings(
         .require_explicit_perm(&state.pool, PERM_VIEW)
         .await?;
     let settings = load_settings(&state.pool).await;
-    let (count, bytes) = usage(&state.pool).await;
+    let (count, bytes) = usage_in_scope(&state.pool, &session).await;
     Ok(Json(json!({
         "enabled": settings.enabled,
         "retention_days": settings.retention_days,
@@ -221,7 +239,7 @@ pub async fn set_settings(
         ),
     )
     .await;
-    let (count, bytes) = usage(&state.pool).await;
+    let (count, bytes) = usage_in_scope(&state.pool, &session).await;
     Ok(Json(json!({
         "enabled": body.enabled,
         "retention_days": body.retention_days,
@@ -351,6 +369,50 @@ fn valid_peer_id(value: &str) -> bool {
 }
 
 /// 儲存檔名必須是伺服器產生的 `<uuid>.<ext>`；DB 被竄改時也不得跳出目錄。
+/// 解析儲存路徑並驗證實體檔案確實在儲存目錄內（B-07）。
+/// stored_name 須為 UUID 檔名（見 stored_path），再以 canonicalize 驗證
+/// 實體父目錄 == 儲存目錄，防 symlink 把檔案指到目錄外。
+/// content()/delete()/cleanup() 共用，任一處都不再只靠字串 join。
+async fn resolve_stored_path(dir: &FsPath, stored_name: &str) -> Option<PathBuf> {
+    let path = stored_path(dir, stored_name)?;
+    let canonical_dir = tokio::fs::canonicalize(dir).await.ok()?;
+    let canonical_path = tokio::fs::canonicalize(&path).await.ok()?;
+    if canonical_path.parent() != Some(canonical_dir.as_path()) {
+        return None;
+    }
+    Some(canonical_path)
+}
+
+/// 刪除用驗證（review2-B N-10、R3-04）：回傳**原始儲存路徑**（連結
+/// 本身），刪除時刪連結而非 canonical 目標——舊版刪 canonical 目標會
+/// 在儲存目錄內有 symlink 時刪掉另一支錄影的實體檔案。
+/// - 檔案本身是 symlink：直接回傳原始路徑。`remove_file` 刪連結本身，
+///   不跟隨目標，故目標在目錄外也不會誤刪實體檔；舊版遇 symlink 回 None，
+///   delete／清理刪了 DB 紀錄卻留下檔案，孤兒掃描亦永久跳過，檔案滯留。
+/// - 一般檔案：canonical 父目錄正確，且 canonical 路徑 ==
+///   儲存目錄.join(檔名) 才回傳。
+/// `content()` 開 canonical 檔維持現狀（讀取語意正確）。
+async fn resolve_stored_link(dir: &FsPath, stored_name: &str) -> Option<PathBuf> {
+    let path = stored_path(dir, stored_name)?;
+    // symlink（含斷掉的連結）先判：canonicalize 會跟隨目標，斷鏈與目錄外
+    // 目標皆會失敗，故須在 canonical 檢查之前處理。
+    if let Ok(meta) = tokio::fs::symlink_metadata(&path).await {
+        if meta.file_type().is_symlink() {
+            tracing::warn!("錄影檔案為 symlink，僅刪除連結本身：{stored_name}");
+            return Some(path);
+        }
+    }
+    let canonical_dir = tokio::fs::canonicalize(dir).await.ok()?;
+    let canonical_path = tokio::fs::canonicalize(&path).await.ok()?;
+    if canonical_path.parent() != Some(canonical_dir.as_path()) {
+        return None;
+    }
+    if canonical_path != canonical_dir.join(stored_name) {
+        return None;
+    }
+    Some(path)
+}
+
 fn stored_path(dir: &FsPath, stored_name: &str) -> Option<PathBuf> {
     let (stem, ext) = stored_name.rsplit_once('.')?;
     if !matches!(ext, "mp4" | "webm") || Uuid::parse_str(stem).is_err() {
@@ -385,16 +447,44 @@ pub async fn upload(
         .and_then(|v| v.to_str().ok())
         .and_then(Format::from_content_type)
         .ok_or_else(|| ApiError::bad_request("Content-Type 須為 video/mp4 或 video/webm"))?;
-    if let Some(length) = headers
+    let content_length = headers
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok())
-    {
+        .and_then(|v| v.parse::<u64>().ok());
+    if let Some(length) = content_length {
         if length > settings.max_file_bytes {
             return Err(ApiError::payload_too_large("錄影檔案超過單檔上限"));
         }
         if length == 0 {
             return Err(ApiError::bad_request("錄影檔案不可為空"));
+        }
+    }
+    // B-03 / review2-B N-07：spool 前配額預檢——舊版先把整個檔案寫到磁碟
+    // 才檢查配額，可反覆上傳大檔塞爆磁碟。預估值**一律用 max_file_bytes**，
+    // 不信任 Content-Length（謊報 1 byte 即可繞過舊版預檢）；Content-Length
+    // 只用來拒收 > max_file_bytes 與 == 0（見上方）。
+    // 預檢在取得 semaphore 之後、以 max_file_bytes 預留在途計量內執行，
+    // 並行上傳不再同時通過同一份用量快照；spool 期間每 16 MiB 重查一次
+    // 配額，spool 後交易內仍有正式檢查。
+    // 限制：先取得 semaphore 再預檢，忙碌時先回 429 而非配額錯誤。
+    let _permit = state
+        .recording_uploads
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| ApiError::too_many_requests("錄影上傳忙碌中，請稍後再試"))?;
+    let _inflight = InflightReservation::new(
+        state.recording_inflight_bytes.clone(),
+        settings.max_file_bytes,
+    );
+    {
+        let (_, used) = usage(&state.pool).await;
+        let inflight = state
+            .recording_inflight_bytes
+            .load(std::sync::atomic::Ordering::SeqCst);
+        if used.max(0) as u64 + inflight > settings.quota_bytes {
+            return Err(ApiError::payload_too_large(
+                "錄影儲存空間已達上限，請聯絡管理員調整保存期限或容量",
+            ));
         }
     }
     let direction = match headers
@@ -407,7 +497,7 @@ pub async fn upload(
         "unknown" => "unknown",
         _ => return Err(ApiError::bad_request("X-Recording-Direction 無效")),
     };
-    let peer_id = headers
+    let mut peer_id = headers
         .get("x-recording-peer-id")
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
@@ -416,7 +506,31 @@ pub async fn upload(
     if peer_id.as_deref().is_some_and(|v| !valid_peer_id(v)) {
         return Err(ApiError::bad_request("X-Recording-Peer-Id 格式無效"));
     }
-    // 設備歸屬：帶了設備 guid 就必須是上傳者自己的設備（管理員除外），
+    // R2-N7（E-12）：peer 歸屬改用與 push_scope 一致的範圍檢查（擁有者、
+    // 設備群組、擁有者使用者群組），不再只看 owner_user_id，以免群組授權
+    // 的合法上傳被誤清。DB 內的設備若不在上傳者範圍內，peer_id 改存為空
+    // （並寫 warn 日誌，不再無聲清空）；不存在於 DB 的外部 peer 保持原樣，
+    // 但清單回傳標示 peer_verified=false（未驗證）。
+    // direction 完全由上傳端自述，無法與當下連線工作階段比對，故一律視為
+    // 未驗證（僅存宣告值，見 recording_json 註解）。
+    if let Some(peer) = peer_id.clone() {
+        let exists: Option<(i64,)> = sqlx::query_as("SELECT id FROM devices WHERE guid = ?")
+            .bind(&peer)
+            .fetch_optional(&state.pool)
+            .await?;
+        if exists.is_some()
+            && !device_guid_in_scope(&state.pool, auth.0.sub, auth.0.is_admin, &peer).await
+        {
+            tracing::warn!(
+                "錄影上傳：peer_id {peer} 不在上傳者 {} 的範圍內，已清空歸屬",
+                auth.0.sub
+            );
+            peer_id = None;
+        }
+    }
+    // R3-N4：設備歸屬改用與 peer_id 相同的 device_guid_in_scope（擁有者、
+    // 設備群組、擁有者使用者群組、include_unassigned），不再只看
+    // owner_user_id，以免群組授權的合法上傳被拒。status 仍須非停用。
     // 不存在與不屬於自己回同一錯誤，避免枚舉設備。
     let device_guid = headers
         .get("x-recording-device-id")
@@ -429,14 +543,16 @@ pub async fn upload(
         if !valid_peer_id(guid) {
             return Err(ApiError::bad_request("X-Recording-Device-Id 格式無效"));
         }
-        let row: Option<(i64, Option<i64>, i8)> =
-            sqlx::query_as("SELECT id, owner_user_id, status FROM devices WHERE guid = ?")
+        let row: Option<(i64, i8)> =
+            sqlx::query_as("SELECT id, status FROM devices WHERE guid = ?")
                 .bind(guid)
                 .fetch_optional(&state.pool)
                 .await?;
         match row {
-            Some((id, owner, status))
-                if status != 0 && (auth.0.is_admin || owner == Some(auth.0.sub)) =>
+            Some((id, status))
+                if status != 0
+                    && device_guid_in_scope(&state.pool, auth.0.sub, auth.0.is_admin, guid)
+                        .await =>
             {
                 device_id = Some(id);
             }
@@ -453,15 +569,17 @@ pub async fn upload(
         format,
     );
 
-    // 限制並行上傳數，避免多支大檔同時 spool 塞爆磁碟。
-    let _permit = state
-        .recording_uploads
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| ApiError::too_many_requests("錄影上傳忙碌中，請稍後再試"))?;
-
     ensure_storage_dir(&dir).await?;
-    let (temp, size, sha256) = spool(&dir, body, format, settings.max_file_bytes).await?;
+    let (temp, size, sha256) = spool(
+        &dir,
+        body,
+        format,
+        settings.max_file_bytes,
+        &state.pool,
+        settings.quota_bytes,
+        &state.recording_inflight_bytes,
+    )
+    .await?;
 
     let id = Uuid::new_v4();
     let stored_name = format!("{id}.{}", format.as_str());
@@ -539,17 +657,46 @@ pub async fn upload(
     ))
 }
 
+/// 在途 spool 預留（review2-B N-07）：建立時把 `bytes` 加進共享計數器，
+/// drop 時扣回，確保上傳中途失敗／提前返回也不會漏扣。
+struct InflightReservation {
+    counter: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    bytes: u64,
+}
+
+impl InflightReservation {
+    fn new(counter: std::sync::Arc<std::sync::atomic::AtomicU64>, bytes: u64) -> Self {
+        counter.fetch_add(bytes, std::sync::atomic::Ordering::SeqCst);
+        Self { counter, bytes }
+    }
+}
+
+impl Drop for InflightReservation {
+    fn drop(&mut self) {
+        self.counter
+            .fetch_sub(self.bytes, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 async fn spool(
     dir: &FsPath,
     mut body: Body,
     format: Format,
     max_bytes: u64,
+    pool: &sqlx::MySqlPool,
+    quota_bytes: u64,
+    inflight: &std::sync::Arc<std::sync::atomic::AtomicU64>,
 ) -> Result<(tempfile::NamedTempFile, u64, String), ApiError> {
     let temp = tempfile::NamedTempFile::new_in(dir)?;
     let mut file = tokio::fs::File::from_std(temp.reopen()?);
     let mut digest = Sha256::new();
     let mut size = 0u64;
     let mut head: Vec<u8> = Vec::with_capacity(16);
+    // review2-B N-07：spool 期中配額重查——每寫入 16 MiB 回查一次 DB 用量
+    // ＋在途總量，超了就地中止，避免「預檢通過、spool 期間其他上傳把
+    // 配額寫滿」仍一路寫到單檔上限。
+    const RECHECK_EVERY: u64 = 16 * 1024 * 1024;
+    let mut next_recheck = RECHECK_EVERY;
     while let Some(frame) = body.frame().await {
         let Ok(bytes) = frame?.into_data() else {
             continue;
@@ -557,6 +704,16 @@ async fn spool(
         size += bytes.len() as u64;
         if size > max_bytes {
             return Err(ApiError::payload_too_large("錄影檔案超過單檔上限"));
+        }
+        if size >= next_recheck {
+            next_recheck += RECHECK_EVERY;
+            let (_, used) = usage(pool).await;
+            let in_flight = inflight.load(std::sync::atomic::Ordering::SeqCst);
+            if used.max(0) as u64 + in_flight > quota_bytes {
+                return Err(ApiError::payload_too_large(
+                    "錄影儲存空間已達上限，請聯絡管理員調整保存期限或容量",
+                ));
+            }
         }
         if head.len() < 16 {
             let take = (16 - head.len()).min(bytes.len());
@@ -593,6 +750,9 @@ struct RecordingRow {
     device_guid: Option<String>,
     device_name: Option<String>,
     peer_id: Option<String>,
+    /// R2-N7：peer_id 是否對應到 DB 內已登記的設備。外部 peer（未登記）
+    /// 仍會原樣儲存，但回傳 peer_verified=false，呼叫端不得將其視為已驗證歸屬。
+    peer_verified: bool,
     direction: String,
     original_name: String,
     stored_name: String,
@@ -604,13 +764,58 @@ struct RecordingRow {
 
 const SELECT_RECORDING: &str = "SELECT r.id, r.uploader_user_id,
     COALESCE(NULLIF(u.display_name, ''), u.name) AS uploader_name,
-    r.device_guid, NULLIF(d.name, '') AS device_name, r.peer_id, r.direction,
+    r.device_guid, NULLIF(d.name, '') AS device_name, r.peer_id,
+    EXISTS (SELECT 1 FROM devices pd WHERE pd.guid = r.peer_id) AS peer_verified,
+    r.direction,
     r.original_name, r.stored_name, r.format, r.size_bytes, r.sha256,
     DATE_FORMAT(r.created_at, '%Y-%m-%dT%H:%i:%sZ') AS created_at
  FROM session_recordings r
  LEFT JOIN users u ON u.id = r.uploader_user_id
  LEFT JOIN devices d ON d.id = r.device_id
  LEFT JOIN users owner ON owner.id = d.owner_user_id";
+
+/// R2-N7：單一設備 guid 是否在上傳者範圍內（與 push_scope 同一套條件：
+/// 擁有者、設備群組、擁有者所屬使用者群組；管理員／global 全過）。
+async fn device_guid_in_scope(pool: &MySqlPool, user_id: i64, is_admin: bool, guid: &str) -> bool {
+    let scope = super::load_scope(pool, user_id, is_admin).await;
+    if is_admin || scope.has_global {
+        return true;
+    }
+    let mut sql = QueryBuilder::<MySql>::new(
+        "SELECT COUNT(*) FROM devices d
+         LEFT JOIN users owner ON owner.id = d.owner_user_id
+         WHERE d.guid = ",
+    );
+    sql.push_bind(guid);
+    sql.push(" AND (d.owner_user_id = ").push_bind(user_id);
+    if !scope.device_group_ids.is_empty() {
+        sql.push(" OR d.device_group_id IN (");
+        let mut separated = sql.separated(", ");
+        for id in &scope.device_group_ids {
+            separated.push_bind(*id);
+        }
+        separated.push_unseparated(")");
+    }
+    if !scope.user_group_ids.is_empty() {
+        sql.push(" OR owner.group_id IN (");
+        let mut separated = sql.separated(", ");
+        for id in &scope.user_group_ids {
+            separated.push_bind(*id);
+        }
+        separated.push_unseparated(")");
+    }
+    // R3-N4：include_unassigned 角色可視未指派（owner_user_id IS NULL）的
+    // 設備，錄影歸屬也應在範圍內（與 list_devices 的範圍條件一致）。
+    if scope.include_unassigned {
+        sql.push(" OR d.owner_user_id IS NULL");
+    }
+    sql.push(")");
+    sql.build_query_scalar::<i64>()
+        .fetch_one(pool)
+        .await
+        .unwrap_or(0)
+        > 0
+}
 
 /// 範圍過濾：管理員／global 角色看全部；其餘只看自己上傳、自己設備的錄影，
 /// 以及角色群組範圍（設備群組／設備擁有者所屬使用者群組）內的錄影。
@@ -714,7 +919,14 @@ fn recording_json(row: &RecordingRow) -> Value {
         "device_guid": row.device_guid,
         "device_name": row.device_name,
         "peer_id": row.peer_id,
+        // R2-N7：peer_verified=false 表示 peer_id 未對應到已登記設備，
+        // 不得視為已驗證歸屬；direction 為上傳端自述值，無法與當下連線
+        // 工作階段比對，一律視為未驗證。
+        "peer_verified": row.peer_verified,
         "direction": row.direction,
+        // R3-N1：direction 一律未驗證（上傳端自述），呼叫端不得將其視為
+        // 已驗證事實；前端在方向後標示「（未驗證）」。
+        "direction_verified": false,
         "original_name": row.original_name,
         "format": row.format,
         "size_bytes": row.size_bytes,
@@ -946,18 +1158,9 @@ pub async fn content(
         _ => return Err(ApiError::internal("錄影格式紀錄無效")),
     };
     let dir = storage_dir(&state)?;
-    let path = stored_path(&dir, &row.stored_name)
-        .ok_or_else(|| ApiError::internal("錄影儲存紀錄無效"))?;
-    // 防 symlink 跳出：實體路徑的父目錄必須是儲存目錄本身。
-    let canonical_dir = tokio::fs::canonicalize(&dir)
+    let canonical_path = resolve_stored_path(&dir, &row.stored_name)
         .await
-        .map_err(|_| ApiError::not_found("錄影檔案不存在"))?;
-    let canonical_path = tokio::fs::canonicalize(&path)
-        .await
-        .map_err(|_| ApiError::not_found("錄影檔案不存在"))?;
-    if canonical_path.parent() != Some(canonical_dir.as_path()) {
-        return Err(ApiError::not_found("錄影檔案不存在"));
-    }
+        .ok_or_else(|| ApiError::not_found("錄影檔案不存在"))?;
     let mut file = tokio::fs::File::open(&canonical_path)
         .await
         .map_err(|_| ApiError::not_found("錄影檔案不存在"))?;
@@ -1037,13 +1240,16 @@ pub async fn delete(
         .await?;
     let row = load_in_scope(&state, &session, id).await?;
     let dir = storage_dir(&state)?;
-    let path = stored_path(&dir, &row.stored_name)
-        .ok_or_else(|| ApiError::internal("錄影儲存紀錄無效"))?;
+    // B-07 / review2-B N-10：刪除用 resolve_stored_link 驗證後刪原始連結
+    // 本身（非 canonical 目標）；檔案已不存在視為已刪。
+    let path = resolve_stored_link(&dir, &row.stored_name).await;
     // 先刪檔案再刪紀錄：檔案刪除失敗時紀錄保留，可重試，不留無主紀錄。
-    match tokio::fs::remove_file(&path).await {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
+    if let Some(path) = path {
+        match tokio::fs::remove_file(&path).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
     }
     sqlx::query("DELETE FROM session_recordings WHERE id = ?")
         .bind(id.to_string())
@@ -1080,7 +1286,7 @@ pub async fn cleanup(state: &AppState) -> (u64, u64) {
         .await
         .unwrap_or_default();
         for (id, stored_name, size) in expired {
-            if let Some(path) = stored_path(&dir, &stored_name) {
+            if let Some(path) = resolve_stored_link(&dir, &stored_name).await {
                 let _ = tokio::fs::remove_file(&path).await;
             }
             if sqlx::query("DELETE FROM session_recordings WHERE id = ?")
@@ -1106,8 +1312,26 @@ pub async fn cleanup(state: &AppState) -> (u64, u64) {
         if let Ok(mut entries) = tokio::fs::read_dir(&dir).await {
             while let Ok(Some(entry)) = entries.next_entry().await {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                let is_ours = stored_path(&dir, &name).is_some() || name.starts_with(".tmp");
-                if !is_ours || referenced.contains(&name) {
+                if referenced.contains(&name) {
+                    continue;
+                }
+                // review2-B N-09 / R3-04：孤兒掃描走 canonical 驗證。UUID
+                // 檔名走 resolve_stored_link（一般檔須 canonical 在目錄內；
+                // symlink 刪連結本身，目標在目錄外亦可刪）；`.tmp`
+                // 暫存檔另以 canonical 父目錄驗證後才刪原始路徑。
+                let deletable = if stored_path(&dir, &name).is_some() {
+                    resolve_stored_link(&dir, &name).await.is_some()
+                } else if name.starts_with(".tmp") {
+                    let canonical_dir = tokio::fs::canonicalize(&dir).await.ok();
+                    let canonical = tokio::fs::canonicalize(entry.path()).await.ok();
+                    matches!(
+                        (canonical_dir, canonical),
+                        (Some(cdir), Some(cpath)) if cpath.parent() == Some(cdir.as_path())
+                    )
+                } else {
+                    false
+                };
+                if !deletable {
                     continue;
                 }
                 let old_enough = entry

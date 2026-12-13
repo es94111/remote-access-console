@@ -18,7 +18,10 @@ export default function ManagedSessions() {
   const [actionError, setActionError] = useState('');
   const [device, setDevice] = useState('');
   const [guest, setGuest] = useState(false);
+  const [deviceUuid, setDeviceUuid] = useState('');
+  const [deviceKey, setDeviceKey] = useState('');
   const [ticket, setTicket] = useState('');
+  const [ticketBound, setTicketBound] = useState(false);
   const [busy, setBusy] = useState('');
   const admin = getIsAdmin();
   const perms = getPerms();
@@ -54,8 +57,12 @@ export default function ManagedSessions() {
     setTicket('');
     setBusy('enroll');
     try {
-      const reply = await api.issueEnrollment(device.trim(), guest);
+      const reply = await api.issueEnrollment(device.trim(), guest, {
+        ...(deviceUuid.trim() ? { device_uuid: deviceUuid.trim() } : {}),
+        ...(deviceKey.trim() ? { public_key: deviceKey.trim() } : {}),
+      });
       setTicket(reply.token);
+      setTicketBound(reply.bound);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : '無法核發部署票證');
     } finally {
@@ -84,11 +91,13 @@ export default function ManagedSessions() {
       {canEnroll && <Card title="受控設備部署">
         <form className="stack" onSubmit={enroll}>
           <Field label="RustDesk 設備 ID" value={device} required maxLength={64} onChange={(event) => setDevice(event.target.value)} />
+          <Field label="裝置 UUID（選填）" value={deviceUuid} maxLength={128} onChange={(event) => setDeviceUuid(event.target.value)} hint="重新部署已知裝置時可留空，後端會自動綁定已登記的裝置；全新設備請由管理員核發，或填入裝置 UUID／公鑰綁定。" />
+          <Field label="裝置 Ed25519 公鑰 base64（選填）" value={deviceKey} onChange={(event) => setDeviceKey(event.target.value)} hint="與裝置 UUID 二選一即可；留空時以後端自動綁定或管理員首次部署為準。" />
           <CheckField label="允許未登入的操作者連線" checked={guest} onChange={(event) => setGuest(event.target.checked)} />
           <button type="submit" className="btn btn--primary" disabled={!!busy || !device.trim()}>核發一次性票證</button>
         </form>
         {ticket && <div className="stack">
-          <p>票證有效 10 分鐘。在受控設備執行以下指令完成登記。</p>
+          <p>票證有效 10 分鐘。{ticketBound ? '此票證已綁定該裝置，他台裝置無法使用。' : '此票證未綁定裝置（管理員首次部署），請儘快使用。'}在受控設備執行以下指令完成登記。</p>
           <code>rustdesk --deploy --token {ticket}</code>
         </div>}
       </Card>}

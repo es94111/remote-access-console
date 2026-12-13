@@ -62,16 +62,16 @@ pub async fn admin_login(
     ClientIp(ip): ClientIp,
     axum::Json(body): axum::Json<AdminLoginReq>,
 ) -> Result<axum::Json<Value>, ApiError> {
-    let Some(user) = admin_ldap::authenticate(&state, &body.username, &body.password).await? else {
-        client::detect_brute_force(&state, &body.username).await;
-        return Err(ApiError::bad_request("使用者名稱或密碼錯誤"));
-    };
-    // 登入策略：失敗次數限制（與 /api/login 一致）
+    // A-H1：鎖定檢查必須在密碼驗證之前（與 /api/login 一致），否則鎖定形同虛設。
     if client::check_login_locked(&state, &body.username).await {
         return Err(ApiError::forbidden(
             "Too many failed attempts, please try later",
         ));
     }
+    let Some(user) = admin_ldap::authenticate(&state, &body.username, &body.password).await? else {
+        client::detect_brute_force(&state, &body.username).await;
+        return Err(ApiError::bad_request("使用者名稱或密碼錯誤"));
+    };
     if user.status == 0 {
         return Err(ApiError::forbidden("Account disabled"));
     }
@@ -102,7 +102,8 @@ pub async fn admin_login(
     // 安全：驗證失敗需計入失敗登入並檢查鎖定。否則擁有密碼的攻擊者可對 6 位
     // TOTP 無限制暴力破解（與 client::tfa_continuation_login 行為一致）。
     if user.tfa_enabled {
-        let otp_ok = crate::tfa::verify_otp(&user.tfa_secret, tfa_code);
+        let otp_ok =
+            crate::tfa::verify_otp(&crate::secret::totp_plaintext(&user.tfa_secret), tfa_code);
         let backup_ok = client::verify_backup_code(&state, user.id, tfa_code).await;
         if !otp_ok && !backup_ok {
             client::detect_brute_force(&state, &user.name).await;
@@ -154,7 +155,7 @@ pub async fn admin_login(
         user.id,
         user.is_admin,
         user.token_version,
-        7 * 24 * 3600,
+        crate::auth::JWT_TTL_SECS,
     )?;
     let perms = load_perms(&state.pool, user.id, user.is_admin).await;
     log_console(
@@ -188,6 +189,9 @@ pub struct AppState {
     pub(crate) build_storage: Option<client_builds::BuildStorage>,
     /// 錄影並行上傳上限（防多支大檔同時 spool 塞爆磁碟）
     pub(crate) recording_uploads: std::sync::Arc<tokio::sync::Semaphore>,
+    /// 錄影在途 spool 位元組（review2-B N-07）：預檢時計入，避免並行上傳
+    /// 同時通過同一份用量快照；每支上傳以 max_file_bytes 預留。
+    pub(crate) recording_inflight_bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// 用戶端安裝包並行上傳上限（防多路 spool 塞爆磁碟）
     pub(crate) build_uploads: std::sync::Arc<tokio::sync::Semaphore>,
     /// switch-grant 已用簽章（簽章 -> 過期時間），防時間窗內重放。
@@ -197,6 +201,8 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(pool: MySqlPool, cfg: Config) -> Self {
+        // 啟動時設定可逆加密金鑰（TOTP 密鑰、settings 密鑰用；見 secret.rs）。
+        crate::secret::init_from_config(&cfg);
         let core_token = cfg
             .core_token
             .as_ref()
@@ -211,6 +217,7 @@ impl AppState {
             core_token,
             build_storage,
             recording_uploads: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
+            recording_inflight_bytes: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             build_uploads: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
             switch_grant_seen: std::sync::Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
@@ -468,11 +475,11 @@ pub fn build_router(state: AppState) -> axum::Router {
             get(admin_invites::list_invites).post(admin_invites::create_invite),
         )
         .route(
-            "/api/admin/invites/{token}",
+            "/api/admin/invites/{id}",
             delete(admin_invites::revoke_invite),
         )
         .route(
-            "/api/admin/invites/{token}/send",
+            "/api/admin/invites/{id}/send",
             post(admin_invites::send_invite),
         )
         .route("/api/invite/register", post(admin_invites::register))
@@ -685,6 +692,15 @@ pub fn build_router(state: AppState) -> axum::Router {
             get(admin_saml::get_saml_config).post(admin_saml::set_saml_config),
         )
         .route("/api/admin/settings/saml/test", post(admin_saml::test_saml))
+        // SAML 預綁定（review2-A N2：僅管理員；未綁定管理員無法經 SAML 登入）
+        .route(
+            "/api/admin/settings/saml/bindings",
+            get(admin_saml::list_saml_bindings).post(admin_saml::create_saml_binding),
+        )
+        .route(
+            "/api/admin/settings/saml/bindings/{identity_hash}",
+            delete(admin_saml::delete_saml_binding),
+        )
         // 告警通知規則
         .route(
             "/api/admin/alarm-rules",
@@ -738,6 +754,21 @@ pub fn build_router(state: AppState) -> axum::Router {
         .with_state(state)
 }
 
+/// 驗證 JWT 持有者的 DB 狀態：token_version、status，以及 DB 的 is_admin
+/// 必須與 JWT claim 一致（A-L1：否則降權後舊 JWT 在有效期內仍具管理員權限，
+/// 且降權操作不會遞增 token_version）。四個 extractor 共用此檢查。
+async fn verify_jwt_account(pool: &MySqlPool, claims: &Claims) -> bool {
+    let row: Option<(i32, i8, bool)> =
+        sqlx::query_as("SELECT token_version, status, is_admin FROM users WHERE id = ?")
+            .bind(claims.sub)
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten();
+    matches!(row, Some((db_ver, status, db_admin))
+        if db_ver == claims.ver && status != 0 && db_admin == claims.is_admin)
+}
+
 /// 從 Authorization: Bearer <token> 萃取 claims 的 axum extractor。
 pub struct AuthUser(pub Claims);
 
@@ -766,24 +797,12 @@ where
             message: "Invalid token".into(),
         })?;
 
-        // 強制登出檢查：比對 DB 的 token_version，不符則拒絕
-        let ver: Option<(i32, i8)> =
-            sqlx::query_as("SELECT token_version, status FROM users WHERE id = ?")
-                .bind(claims.sub)
-                .fetch_optional(&state.pool)
-                .await
-                .map_err(|_| ApiError {
-                    status: StatusCode::UNAUTHORIZED,
-                    message: "Invalid token".into(),
-                })?;
-        match ver {
-            Some((db_ver, status)) if db_ver == claims.ver && status != 0 => {}
-            _ => {
-                return Err(ApiError {
-                    status: StatusCode::UNAUTHORIZED,
-                    message: "Invalid token".into(),
-                })
-            }
+        // 強制登出／停用／降權檢查：比對 DB 的 token_version、status 與 is_admin。
+        if !verify_jwt_account(&state.pool, &claims).await {
+            return Err(ApiError {
+                status: StatusCode::UNAUTHORIZED,
+                message: "Invalid token".into(),
+            });
         }
 
         Ok(Self(claims))
@@ -820,16 +839,9 @@ where
             return Err(ApiError::forbidden("Admin permission required"));
         }
 
-        // 強制登出檢查
-        let ver: Option<(i32, i8)> =
-            sqlx::query_as("SELECT token_version, status FROM users WHERE id = ?")
-                .bind(claims.sub)
-                .fetch_optional(&app_state.pool)
-                .await
-                .map_err(|_| ApiError::unauthorized("Invalid token"))?;
-        match ver {
-            Some((db_ver, status)) if db_ver == claims.ver && status != 0 => {}
-            _ => return Err(ApiError::unauthorized("Invalid token")),
+        // 強制登出／停用／降權檢查（見 verify_jwt_account）。
+        if !verify_jwt_account(&app_state.pool, &claims).await {
+            return Err(ApiError::unauthorized("Invalid token"));
         }
 
         Ok(Self(claims))
@@ -911,16 +923,9 @@ where
             message: "Invalid token".into(),
         })?;
 
-        // 強制登出檢查
-        let ver: Option<(i32, i8)> =
-            sqlx::query_as("SELECT token_version, status FROM users WHERE id = ?")
-                .bind(claims.sub)
-                .fetch_optional(&app_state.pool)
-                .await
-                .map_err(|_| ApiError::unauthorized("Invalid token"))?;
-        match ver {
-            Some((db_ver, status)) if db_ver == claims.ver && status != 0 => {}
-            _ => return Err(ApiError::unauthorized("Invalid token")),
+        // 強制登出／停用／降權檢查（見 verify_jwt_account）。
+        if !verify_jwt_account(&app_state.pool, &claims).await {
+            return Err(ApiError::unauthorized("Invalid token"));
         }
 
         Ok(Self(claims))
@@ -988,6 +993,56 @@ impl Session {
     ) -> Result<i64, ApiError> {
         require_device_in_scope(pool, self.sub, self.is_admin, target_guid).await
     }
+
+    /// 設備群組須在管理範圍內（E-02/E-03/E-09）：管理員或 global 角色直接通過；
+    /// group_scoped 角色須含該群組 id。回傳群組 id，不存在回 404。
+    pub async fn require_device_group_in_scope(
+        &self,
+        pool: &MySqlPool,
+        group_guid: &str,
+    ) -> Result<i64, ApiError> {
+        let row: Option<(i64,)> = sqlx::query_as("SELECT id FROM device_groups WHERE guid = ?")
+            .bind(group_guid)
+            .fetch_optional(pool)
+            .await?;
+        let Some((id,)) = row else {
+            return Err(ApiError::not_found("設備群組不存在"));
+        };
+        if self.is_admin {
+            return Ok(id);
+        }
+        let scope = load_scope(pool, self.sub, false).await;
+        if scope.has_global || scope.device_group_ids.contains(&id) {
+            Ok(id)
+        } else {
+            Err(ApiError::forbidden("不在管理範圍內"))
+        }
+    }
+
+    /// 使用者群組須在管理範圍內（E-02）：管理員或 global 角色直接通過；
+    /// group_scoped 角色須含該群組 id。回傳群組 id，不存在回 404。
+    pub async fn require_user_group_in_scope(
+        &self,
+        pool: &MySqlPool,
+        group_guid: &str,
+    ) -> Result<i64, ApiError> {
+        let row: Option<(i64,)> = sqlx::query_as("SELECT id FROM user_groups WHERE guid = ?")
+            .bind(group_guid)
+            .fetch_optional(pool)
+            .await?;
+        let Some((id,)) = row else {
+            return Err(ApiError::not_found("使用者群組不存在"));
+        };
+        if self.is_admin {
+            return Ok(id);
+        }
+        let scope = load_scope(pool, self.sub, false).await;
+        if scope.has_global || scope.user_group_ids.contains(&id) {
+            Ok(id)
+        } else {
+            Err(ApiError::forbidden("不在管理範圍內"))
+        }
+    }
 }
 
 impl<S> FromRequestParts<S> for Session
@@ -1011,22 +1066,14 @@ where
 
         // 先試使用者 JWT
         if let Ok(claims) = verify_token(&app_state.cfg.jwt_secret, token) {
-            let ver: Option<(i32, i8)> =
-                sqlx::query_as("SELECT token_version, status FROM users WHERE id = ?")
-                    .bind(claims.sub)
-                    .fetch_optional(&app_state.pool)
-                    .await
-                    .map_err(|_| ApiError::unauthorized("Invalid token"))?;
-            match ver {
-                Some((db_ver, status)) if db_ver == claims.ver && status != 0 => {
-                    return Ok(Self {
-                        sub: claims.sub,
-                        is_admin: claims.is_admin,
-                        token_perms: None,
-                    });
-                }
-                _ => return Err(ApiError::unauthorized("Invalid token")),
+            if verify_jwt_account(&app_state.pool, &claims).await {
+                return Ok(Self {
+                    sub: claims.sub,
+                    is_admin: claims.is_admin,
+                    token_perms: None,
+                });
             }
+            return Err(ApiError::unauthorized("Invalid token"));
         }
 
         // 再試 API token

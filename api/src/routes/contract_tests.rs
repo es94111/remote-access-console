@@ -49,6 +49,7 @@ fn test_router() -> axum::Router {
         build_retention_days: 30,
         build_quota_bytes: 10 * 1024 * 1024 * 1024,
         recording_dir: "/tmp/test-recordings".into(),
+        secret_encryption_key: None,
     };
     let pool = sqlx::mysql::MySqlPoolOptions::new()
         .max_connections(1)

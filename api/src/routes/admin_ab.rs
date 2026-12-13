@@ -162,7 +162,14 @@ pub async fn create_shared(
     .bind(name)
     .bind(session.sub)
     .bind(body.note)
-    .bind(body.password.unwrap_or_default())
+    .bind({
+        let pw = body.password.unwrap_or_default();
+        if pw.is_empty() {
+            pw
+        } else {
+            crate::secret::encrypt_stored(&pw)?
+        }
+    })
     .execute(&state.pool)
     .await?;
     super::log_console(&state.pool, session.sub, "ab_create", &guid).await;
@@ -192,7 +199,10 @@ pub async fn update_shared(
     )
     .bind(name)
     .bind(body.note)
-    .bind(body.password)
+    .bind(match body.password {
+        Some(pw) if !pw.is_empty() => Some(crate::secret::encrypt_stored(&pw)?),
+        other => other,
+    })
     .bind(&guid)
     .execute(&state.pool)
     .await?;
@@ -298,6 +308,24 @@ async fn require_book_access(
     Ok(())
 }
 
+/// R2-N4（E-06）：level < 2（唯讀）的回傳必須移除設備級連線密碼。
+/// RustDesk 用戶端連線時需用 `password`/`hash`，故 level ≥ 2（可寫入／管理）
+/// 才回傳；唯讀者只能看到設備清單，不能拿連線密碼。
+/// 注意：`peers.data` JSON 內仍為明文儲存（見下方註解），本修復只堵讀取端；
+/// 靜態加密需遷移既有 blob，列為後續工作。
+fn strip_peer_credentials_from_blob(blob: &mut Value) {
+    for key in ["peers", "trash"] {
+        if let Some(peers) = blob.get_mut(key).and_then(|value| value.as_array_mut()) {
+            for peer in peers.iter_mut() {
+                if let Value::Object(map) = peer {
+                    map.remove("password");
+                    map.remove("hash");
+                }
+            }
+        }
+    }
+}
+
 /// 舊 GET 端點：回傳可讀通訊錄的 blob，保留既有整合相容性。
 pub async fn peers(State(state): State<AppState>, auth: AuthUser) -> Result<Json<Value>, ApiError> {
     let rows = sqlx::query_as::<_, (String, Option<String>)>(
@@ -308,10 +336,15 @@ pub async fn peers(State(state): State<AppState>, auth: AuthUser) -> Result<Json
     .await?;
     let mut profiles = Vec::new();
     for (guid, data) in rows {
-        if ab_access_level(&state, auth.0.sub, auth.0.is_admin, &guid).await? > 0 {
+        let level = ab_access_level(&state, auth.0.sub, auth.0.is_admin, &guid).await?;
+        if level > 0 {
+            let mut parsed = parse_ab_data(data.as_deref().unwrap_or(""));
+            if level < 2 {
+                strip_peer_credentials_from_blob(&mut parsed);
+            }
             profiles.push(json!({
                 "ab_guid": guid,
-                "data": parse_ab_data(data.as_deref().unwrap_or("")),
+                "data": parsed,
             }));
         }
     }
@@ -330,7 +363,14 @@ pub async fn client_peers(
         .filter(|guid| !guid.is_empty())
         .ok_or_else(|| ApiError::bad_request("ab 不能為空"))?;
     let (_, blob) = load_authorized_blob(&state, guid, &auth, false).await?;
-    let rows = blob["peers"].as_array().cloned().unwrap_or_default();
+    let level = ab_access_level(&state, auth.0.sub, auth.0.is_admin, guid).await?;
+    let mut rows = blob["peers"].as_array().cloned().unwrap_or_default();
+    // R2-N4：唯讀（level < 2）不回設備連線密碼。
+    if level < 2 {
+        let mut blob_peers = json!({ "peers": rows });
+        strip_peer_credentials_from_blob(&mut blob_peers);
+        rows = blob_peers["peers"].as_array().cloned().unwrap_or_default();
+    }
     let total = rows.len();
     let (start, page_size) = page_bounds(&query, total);
     let data: Vec<Value> = rows.into_iter().skip(start).take(page_size).collect();
@@ -405,14 +445,25 @@ async fn accessible_shared_profiles(
         }
     }
     // 補上每本通訊錄的通訊錄級密碼（供用戶端連線時自動套用）。
+    // E-06：唯讀權限（rule=1）不回密碼；密碼以部署金鑰加密儲存
+    // （見 set_ab_password），此處解密後回傳。peers.data JSON 內的
+    // 設備級密碼仍為明文儲存（格式遷移，見 CONSOLIDATED-FIXES.md 未修項）。
     let mut out = Vec::new();
     for (guid, (name, owner_user_id, owner, note, rule, named)) in map {
-        let password: Option<(String,)> =
-            sqlx::query_as("SELECT password FROM address_books WHERE guid = ?")
-                .bind(&guid)
-                .fetch_optional(&state.pool)
-                .await?;
-        let password = password.map(|(p,)| p).unwrap_or_default();
+        // E-06: see comment above the loop.
+        let level = rule % 10;
+        let password = if level < 2 {
+            String::new()
+        } else {
+            let stored: Option<(String,)> =
+                sqlx::query_as("SELECT password FROM address_books WHERE guid = ?")
+                    .bind(&guid)
+                    .fetch_optional(&state.pool)
+                    .await?;
+            stored
+                .map(|(v,)| crate::secret::decrypt_stored(&v))
+                .unwrap_or_default()
+        };
         out.push(json!({
             "guid": guid,
             "name": name,
@@ -466,8 +517,13 @@ pub async fn set_ab_password(
             return Err(ApiError::forbidden("Insufficient permission"));
         }
     }
+    let stored = if body.password.is_empty() {
+        body.password.clone()
+    } else {
+        crate::secret::encrypt_stored(&body.password)?
+    };
     let res = sqlx::query("UPDATE address_books SET password = ? WHERE guid = ?")
-        .bind(&body.password)
+        .bind(&stored)
         .bind(&guid)
         .execute(&state.pool)
         .await?;
@@ -490,6 +546,23 @@ pub async fn list_permissions(
     Path(guid): Path<String>,
 ) -> Result<Json<Vec<Value>>, ApiError> {
     let _ = session.require_perm(&state.pool, "ab:list").await?;
+    // E-07: old version only checked ab:list, so anyone with that perm could
+    // list any book's share targets (org-structure leak). Non-admins now need
+    // at least read access to the book.
+    // R2-N5：不存在（ab_access_level 回 404）與無權限一律回 403，呼叫端
+    // 無法以狀態碼區分 guid 是否存在。
+    if !session.is_admin {
+        let level = match ab_access_level(&state, session.sub, false, &guid).await {
+            Ok(level) => level,
+            Err(err) if err.status == StatusCode::NOT_FOUND => {
+                return Err(ApiError::forbidden("Insufficient permission"));
+            }
+            Err(err) => return Err(err),
+        };
+        if level < 1 {
+            return Err(ApiError::forbidden("Insufficient permission"));
+        }
+    }
     let rows = sqlx::query_as::<_, (String, String, Option<i64>, Option<String>, Option<String>)>(
         "SELECT abp.share_type, abp.perm, abp.target_id,
                 COALESCE(u.name, g.name) AS target_name,
@@ -976,6 +1049,13 @@ pub async fn add_tag(
     tags.push(json!(name));
     blob["tag_colors"][name] = body.color.as_ref().map(normalize_color).unwrap_or(json!(0));
     save_ab_blob(tx, ab_id, &blob).await?;
+    super::log_console(
+        &state.pool,
+        session.sub,
+        "ab_content_change",
+        &format!("通訊錄 {guid} 新增標籤 {name}"),
+    )
+    .await;
     Ok(StatusCode::OK)
 }
 
@@ -1001,6 +1081,13 @@ pub async fn update_tag(
         blob["tag_colors"][name] = normalize_color(color);
     }
     save_ab_blob(tx, ab_id, &blob).await?;
+    super::log_console(
+        &state.pool,
+        session.sub,
+        "ab_content_change",
+        &format!("通訊錄 {guid} 更新標籤 {name}"),
+    )
+    .await;
     Ok(StatusCode::OK)
 }
 
@@ -1050,6 +1137,13 @@ pub async fn rename_tag(
         }
     }
     save_ab_blob(tx, ab_id, &blob).await?;
+    super::log_console(
+        &state.pool,
+        session.sub,
+        "ab_content_change",
+        &format!("通訊錄 {guid} 標籤更名 {old} → {new}"),
+    )
+    .await;
     Ok(StatusCode::OK)
 }
 
@@ -1087,6 +1181,13 @@ pub async fn delete_tag(
         }
     }
     save_ab_blob(tx, ab_id, &blob).await?;
+    super::log_console(
+        &state.pool,
+        session.sub,
+        "ab_content_change",
+        &format!("通訊錄 {guid} 刪除標籤 {}", names.join(",")),
+    )
+    .await;
     Ok(StatusCode::OK)
 }
 
@@ -1112,6 +1213,7 @@ pub async fn list_peers(
 ) -> Result<Json<Value>, ApiError> {
     verify_content_access(&state, &session, &guid, false).await?;
     let (_, blob) = load_ab_blob(&state, &guid).await?;
+    let level = ab_access_level(&state, session.sub, session.is_admin, &guid).await?;
     let peers: Vec<Value> = blob["peers"]
         .as_array()
         .cloned()
@@ -1119,6 +1221,13 @@ pub async fn list_peers(
         .into_iter()
         .map(|mut peer| {
             peer["peer_id"] = peer["id"].clone();
+            // R2-N4：唯讀（level < 2）不回設備連線密碼。
+            if level < 2 {
+                if let Value::Object(map) = &mut peer {
+                    map.remove("password");
+                    map.remove("hash");
+                }
+            }
             peer
         })
         .collect();
@@ -1160,6 +1269,13 @@ pub async fn add_peer(
     }
     peers.push(peer);
     save_ab_blob(tx, ab_id, &blob).await?;
+    super::log_console(
+        &state.pool,
+        session.sub,
+        "ab_content_change",
+        &format!("通訊錄 {guid} 新增設備 {}", body.id),
+    )
+    .await;
     Ok(StatusCode::OK)
 }
 
@@ -1190,6 +1306,13 @@ pub async fn update_peer(
         peer["tags"] = json!(tags);
     }
     save_ab_blob(tx, ab_id, &blob).await?;
+    super::log_console(
+        &state.pool,
+        session.sub,
+        "ab_content_change",
+        &format!("通訊錄 {guid} 更新設備 {id}"),
+    )
+    .await;
     Ok(StatusCode::OK)
 }
 
@@ -1228,6 +1351,13 @@ pub async fn delete_peer(
         .expect("normalized trash")
         .extend(deleted);
     save_ab_blob(tx, ab_id, &blob).await?;
+    super::log_console(
+        &state.pool,
+        session.sub,
+        "ab_content_change",
+        &format!("通訊錄 {guid} 刪除設備 {}", ids.join(",")),
+    )
+    .await;
     Ok(StatusCode::OK)
 }
 
@@ -1286,6 +1416,13 @@ pub async fn restore_peer(
         .expect("normalized peers")
         .push(peer);
     save_ab_blob(tx, ab_id, &blob).await?;
+    super::log_console(
+        &state.pool,
+        session.sub,
+        "ab_content_change",
+        &format!("通訊錄 {guid} 還原設備 {peer_id}"),
+    )
+    .await;
     Ok(StatusCode::OK)
 }
 
@@ -1304,6 +1441,13 @@ pub async fn purge_peer(
         return Err(ApiError::not_found("回收站聯絡人不存在"));
     }
     save_ab_blob(tx, ab_id, &blob).await?;
+    super::log_console(
+        &state.pool,
+        session.sub,
+        "ab_content_change",
+        &format!("通訊錄 {guid} 永久刪除設備 {peer_id}"),
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1333,4 +1477,30 @@ fn page_bounds(query: &PageQuery, total: usize) -> (usize, usize) {
     let current = query.current.unwrap_or(1).max(1);
     let start = (current - 1).saturating_mul(page_size).min(total);
     (start, page_size)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn strip_peer_credentials_removes_password_and_hash() {
+        let mut blob = json!({
+            "peers": [
+                {"id": "a", "alias": "A", "password": "secret", "hash": "abc"},
+                {"id": "b", "alias": "B"}
+            ],
+            "trash": [
+                {"id": "c", "password": "old", "hash": "def"}
+            ]
+        });
+        strip_peer_credentials_from_blob(&mut blob);
+        assert_eq!(blob["peers"][0].get("password"), None);
+        assert_eq!(blob["peers"][0].get("hash"), None);
+        assert_eq!(blob["peers"][0]["alias"], "A");
+        assert_eq!(blob["peers"][1]["id"], "b");
+        assert_eq!(blob["trash"][0].get("password"), None);
+        assert_eq!(blob["trash"][0].get("hash"), None);
+    }
 }

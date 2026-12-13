@@ -13,7 +13,9 @@ RUN touch src/main.rs src/lib.rs \
     && cargo build --locked --release
 
 # 只加入動態連結所需的 GCC 執行期套件，保留 Debian 套件資料供掃描。
-FROM debian:trixie-slim AS runtime-libraries
+# 基礎映像釘版：trixie-20261123-slim（2026-12-13 以 Docker Hub API 查核，
+# digest 即當時 trixie-slim 所指內容）。
+FROM debian:trixie-20261123-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS runtime-libraries
 WORKDIR /tmp
 RUN set -eu; \
     apt-get update; \
@@ -27,9 +29,15 @@ RUN set -eu; \
     done; \
     ln -s /usr/local/bin/rustdesk-api /runtime/usr/bin/wget
 
-FROM gcr.io/distroless/base-nossl-debian13:latest
+# 基礎映像釘版：不用 :latest，改用 Debian 13 世代的 nonroot 變體
+# （預設使用者即 nonroot，uid 65532）。digest 釘版待發版時補：
+# 下一版建置前以 `docker buildx imagetools inspect
+# gcr.io/distroless/base-nossl-debian13:nonroot` 取得當時 digest 再釘死。
+FROM gcr.io/distroless/base-nossl-debian13:nonroot
 COPY --from=runtime-libraries /runtime/ /
 COPY --from=builder /build/target/release/rustdesk-api /usr/local/bin/rustdesk-api
 EXPOSE 21114
 ENV LISTEN_ADDR=0.0.0.0:21114
+# 非 root 執行（distroless nonroot 映像預設使用者即 nonroot，此處明示）。
+USER nonroot
 CMD ["rustdesk-api"]

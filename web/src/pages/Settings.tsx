@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
-  api, ApiToken, ClientBundleRequest, ClientConfigPayload, DeploymentPreset, EmailLog, LdapConfig, LoginPolicy, OidcConfig, OtherSwitches, PermCatalog, RelayGeoipStatus, RelayHealth, RelayServer, SamlConfig, SmtpConfig,
+  api, ApiToken, ClientBundleRequest, ClientConfigPayload, DeploymentPreset, EmailLog, LdapConfig, LoginPolicy, OidcConfig, OtherSwitches, PermCatalog, RelayGeoipStatus, RelayHealth, RelayServer, SamlBinding, SamlConfig, SmtpConfig,
 } from '../api';
 import Icon, { type IconName } from '../components/Icon';
 import { Alert, ErrorState } from '../components/Feedback';
@@ -53,9 +53,10 @@ const EMPTY_OTHER: OtherSwitches = {
   disable_accessible_devices: false,
   allow_share_ab_cross_group: true,
   require_deploy: false,
+  sso_jit_enabled: false,
 };
 const EMPTY_PRESET: DeploymentPreset = {
-  address_book_name: '', tag: '', alias: '', password: '', note: '',
+  address_book_name: '', tag: '', alias: '', password: null, has_password: false, note: '',
 };
 
 function emailStatusTone(status: string): 'success' | 'danger' | 'warning' | 'info' | 'neutral' {
@@ -104,9 +105,14 @@ export default function Settings() {
   });
   const [oidcSecret, setOidcSecret] = useState('');
   const [saml, setSaml] = useState<SamlConfig>({
-    saml_enabled: false, saml_entity_id: '', saml_idp_metadata_url: '', saml_idp_sso_url: '', saml_acs_url: '', saml_display_name: 'SAML SSO', has_cert: false,
+    saml_enabled: false, saml_entity_id: '', saml_idp_metadata_url: '', saml_idp_sso_url: '', saml_acs_url: '', saml_display_name: 'SAML SSO', has_cert: false, saml_idp_entity_id: '',
   });
   const [samlCert, setSamlCert] = useState('');
+  // SAML 預綁定（review2-A N2）：管理員事先把 IdP NameID 綁到本地使用者，
+  // 未綁定的管理員無法經 SAML 登入；email 為空的斷言亦須預綁定（N9）。
+  const [samlBindings, setSamlBindings] = useState<SamlBinding[]>([]);
+  const [bindUserGuid, setBindUserGuid] = useState('');
+  const [bindNameId, setBindNameId] = useState('');
   // 自訂品牌
   const [branding, setBranding] = useState<{ app_name: string; logo_data: string; primary_color: string; login_subtitle: string }>({
     app_name: '', logo_data: '', primary_color: '', login_subtitle: '',
@@ -118,6 +124,9 @@ export default function Settings() {
   const [ldapPass, setLdapPass] = useState('');
   const [other, setOther] = useState<OtherSwitches>(EMPTY_OTHER);
   const [preset, setPreset] = useState<DeploymentPreset>(EMPTY_PRESET);
+  // R2-N8：預設密碼用獨立輸入框（不把後端回傳值放進輸入框）；清除用勾選框。
+  const [presetPass, setPresetPass] = useState('');
+  const [presetClear, setPresetClear] = useState(false);
   const [tokens, setTokens] = useState<ApiToken[]>([]);
   const [tokenName, setTokenName] = useState('');
   const [newToken, setNewToken] = useState('');
@@ -146,10 +155,10 @@ export default function Settings() {
     setLoading(true);
     setLoadError('');
     try {
-      const [ret, tf, pol, sm, oi, sa, br, ld, ot, pr, tk, el, rl, rg, cc, cat] = await Promise.all([
+      const [ret, tf, pol, sm, oi, sa, br, ld, ot, pr, tk, el, rl, rg, cc, cat, sb] = await Promise.all([
         api.getAuditRetention(), api.getTfaEnforced(), api.getLoginPolicy(), api.getSmtpConfig(),
         api.getOidcConfig(), api.getSamlConfig().catch(() => ({
-          saml_enabled: false, saml_entity_id: '', saml_idp_metadata_url: '', saml_idp_sso_url: '', saml_acs_url: '', saml_display_name: 'SAML SSO', has_cert: false,
+          saml_enabled: false, saml_entity_id: '', saml_idp_metadata_url: '', saml_idp_sso_url: '', saml_acs_url: '', saml_display_name: 'SAML SSO', has_cert: false, saml_idp_entity_id: '',
         })), api.getBrandingAdmin().catch(() => ({ app_name: '', logo_data: '', primary_color: '', login_subtitle: '' })),
         api.getLdapConfig(), api.getOtherSwitches(),
         api.getDeploymentPreset(), api.listApiTokens(), api.listEmailLogs().catch(() => ({ logs: [] })),
@@ -157,6 +166,7 @@ export default function Settings() {
         api.getRelayGeoipStatus().catch(() => null),
         api.getClientConfig().catch(() => null),
         api.listPermCatalog().catch(() => ({ groups: [] })),
+        api.listSamlBindings().catch(() => []),
       ]);
       setDays(ret.audit_retention_days);
       setTfaEnforced(tf.tfa_enforced);
@@ -171,6 +181,7 @@ export default function Settings() {
       setTokens(tk);
       setEmailLogs(el.logs);
       setPermCatalog(cat);
+      setSamlBindings(sb);
       setRelayServers(rl.servers);
       setRelayHealth(rl.health ?? []);
       setRelayHbbsCommand(rl.hbbs_command);
@@ -321,6 +332,20 @@ export default function Settings() {
     const resp = await api.testSaml();
     return `取得 metadata：entityID=${resp.entity_id || '（無）'}，SSO URL=${resp.sso_url || '（無）'}，憑證=${resp.has_cert ? '已含' : '未含'}`;
   });
+  const createSamlBinding = submitter('saml', async () => {
+    if (!bindUserGuid.trim() || !bindNameId.trim()) throw new Error('請填寫使用者 guid 與 IdP NameID');
+    await api.createSamlBinding({ user_guid: bindUserGuid.trim(), name_id: bindNameId.trim() });
+    setBindUserGuid('');
+    setBindNameId('');
+    setSamlBindings(await api.listSamlBindings());
+    return 'SAML 綁定已建立';
+  });
+  const deleteSamlBinding = async (identityHash: string) => {
+    await api.deleteSamlBinding(identityHash);
+    setSamlBindings(await api.listSamlBindings());
+    setSavedText('SAML 綁定已解除');
+    setSaved('saml');
+  };
   const saveBranding = submitter('branding', async () => {
     const resp = await api.setBranding({
       app_name: branding.app_name,
@@ -366,7 +391,14 @@ export default function Settings() {
     }
   };
   const savePreset = submitter('preset', async () => {
-    setPreset(await api.setDeploymentPreset(preset));
+    setPreset(await api.setDeploymentPreset({
+      ...preset,
+      // R4-N4：勾選清除時不送新密碼，避免與 clear_password 並存觸發後端 400。
+      password: presetClear ? null : (presetPass || null),
+      clear_password: presetClear,
+    }));
+    setPresetPass('');
+    setPresetClear(false);
     return '部署預設已更新';
   });
   const saveHbbsKey = submitter('hbbsKey', async () => {
@@ -398,7 +430,7 @@ export default function Settings() {
     a.href = url;
     a.download = 'rustdesk-deployment.tar.gz';
     a.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     return '自訂用戶端部署封裝已下載';
   });
   const downloadWindowsInstaller = () => runSectionAction('clientWindowsInstaller', async () => {
@@ -408,7 +440,7 @@ export default function Settings() {
     a.href = url;
     a.download = 'rustdesk-windows-installer.zip';
     a.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     return 'Windows 一鍵安裝包已下載';
   });
   const createToken = submitter('apiToken', async () => {
@@ -686,6 +718,7 @@ export default function Settings() {
             <CheckField label="啟用 SAML 登入" checked={saml.saml_enabled} onChange={(e) => setSaml({ ...saml, saml_enabled: e.target.checked })} />
             <Field label="SP Entity ID" value={saml.saml_entity_id} onChange={(e) => setSaml({ ...saml, saml_entity_id: e.target.value })} placeholder="https://admin.example.com" hint="本服務的 entityID，需與 IdP 登記值一致。" mono />
             <Field label="IdP Metadata URL" value={saml.saml_idp_metadata_url} onChange={(e) => setSaml({ ...saml, saml_idp_metadata_url: e.target.value })} placeholder="https://idp.example.com/metadata" hint="測試按鈕會抓此 URL 解析 entityID 與 SSO URL。" mono />
+            <Field label="IdP Entity ID" value={saml.saml_idp_entity_id || ''} onChange={(e) => setSaml({ ...saml, saml_idp_entity_id: e.target.value })} placeholder="https://idp.example.com" hint="Assertion Issuer 驗證基準；留空時由 Metadata URL 自動填入。未設定時 Issuer 只做非空檢查（降級模式），且綁定會失效，請務必填寫。變更 IdP entityID 會使全部既有綁定失效，須重新綁定。" mono />
             <Field label="IdP SSO URL" value={saml.saml_idp_sso_url} onChange={(e) => setSaml({ ...saml, saml_idp_sso_url: e.target.value })} placeholder="https://idp.example.com/sso" mono />
             <Field label="ACS URL" value={saml.saml_acs_url} onChange={(e) => setSaml({ ...saml, saml_acs_url: e.target.value })} placeholder="https://admin.example.com/api/saml/acs" hint="留空則預設為 /api/saml/acs（相對路徑）。需與 IdP 登記值一致。" mono />
             <div className="field">
@@ -696,6 +729,18 @@ export default function Settings() {
             <Field label="登入鈕顯示名稱" value={saml.saml_display_name} onChange={(e) => setSaml({ ...saml, saml_display_name: e.target.value })} placeholder="SAML SSO" />
           </div>{actions('saml')}</form>
           <div className="form-actions"><button type="button" className="btn" onClick={testSaml} disabled={busy === 'samlTest'}><Icon name="wifi" size={16} />測試 metadata</button>{saved === 'samlTest' && <span className="badge badge--success"><Icon name="check" size={13} />{savedText}</span>}</div>
+          <div className="stack" style={{ marginTop: 16 }}>
+            <h4>SAML 預綁定（管理員專用）</h4>
+            <p className="field__hint">未綁定的管理員無法經 SAML 登入；email 為空的斷言也必須先預綁定。NameID 須與 IdP 斷言完全一致，綁定以雜湊儲存。</p>
+            <Field label="使用者 guid" value={bindUserGuid} onChange={(e) => setBindUserGuid(e.target.value)} placeholder="使用者管理頁的 guid" mono />
+            <Field label="IdP NameID" value={bindNameId} onChange={(e) => setBindNameId(e.target.value)} placeholder="例如 alice@example.com" mono />
+            <div className="form-actions"><button type="button" className="btn btn--primary" onClick={createSamlBinding} disabled={busy === 'saml'}>建立綁定</button></div>
+            {samlBindings.length > 0 && <ul className="stack">
+              {samlBindings.map((b) => (
+                <li key={b.identity_hash} className="field__hint">{b.user_name}（{b.user_guid}）· {b.created_at} <button type="button" className="btn" onClick={() => void deleteSamlBinding(b.identity_hash)}>解除綁定</button></li>
+              ))}
+            </ul>}
+          </div>
         </Card>
 
         <Card title="LDAP / Active Directory" description="讓使用者以既有的 LDAP/AD 帳號登入；首次成功會自動建立使用者。" actions={<StatusBadge tone={ldap.ldap_enabled ? 'success' : 'warning'}>{ldap.ldap_enabled ? '已啟用' : '未啟用'}</StatusBadge>}>
@@ -744,6 +789,7 @@ export default function Settings() {
             <CheckField label="停用可存取裝置清單" hint="用戶端將無法取得帳號可存取的裝置與群組清單。" checked={other.disable_accessible_devices} onChange={(e) => setOther({ ...other, disable_accessible_devices: e.target.checked })} />
             <CheckField label="允許跨群組共享通訊錄" hint="關閉後，非管理員不能將通訊錄共享給其他使用者群組。" checked={other.allow_share_ab_cross_group} onChange={(e) => setOther({ ...other, allow_share_ab_cross_group: e.target.checked })} />
             <CheckField label="新設備需部署" hint="開啟後，新設備必須以 --deploy 搭配 API Token 註冊（官方「Require deployment for new devices」）。" checked={other.require_deploy} onChange={(e) => setOther({ ...other, require_deploy: e.target.checked })} />
+            <CheckField label="SSO 自動建帳號（JIT）" hint="開啟後，OIDC/SAML/LDAP 登入時帳號不存在會自動建立（email 未驗證）。預設關閉：須管理員先建帳號或預綁定。開啟即代表任何通過 IdP 驗證的人都會自動取得本系統帳號，請審慎開啟。" checked={other.sso_jit_enabled ?? false} onChange={(e) => setOther({ ...other, sso_jit_enabled: e.target.checked })} />
           </div>{actions('other')}</form>
         </Card>
           </SettingsCategoryGroup>
@@ -754,7 +800,8 @@ export default function Settings() {
             <Field label="通訊錄名稱" value={preset.address_book_name} onChange={(e) => setPreset({ ...preset, address_book_name: e.target.value })} placeholder="公司裝置" />
             <Field label="標籤" value={preset.tag} onChange={(e) => setPreset({ ...preset, tag: e.target.value })} placeholder="已部署" />
             <Field label="裝置別名" value={preset.alias} onChange={(e) => setPreset({ ...preset, alias: e.target.value })} hint="所有新部署裝置會使用此別名；留空則使用設備 ID。" />
-            <Field label="預設連線密碼" type="password" value={preset.password} onChange={(e) => setPreset({ ...preset, password: e.target.value })} autoComplete="new-password" />
+            <Field label="預設連線密碼" type="password" value={presetPass} onChange={(e) => setPresetPass(e.target.value)} placeholder={preset.has_password ? '（已設定，留空不變）' : ''} hint={presetClear ? '已勾選清除，送出後將清除已設密碼。' : '留空表示不變更現有密碼。'} autoComplete="new-password" disabled={presetClear} />
+            {preset.has_password && <label className="checkbox"><input type="checkbox" checked={presetClear} onChange={(e) => { setPresetClear(e.target.checked); if (e.target.checked) setPresetPass(''); }} /> 清除已設定的預設連線密碼</label>}
             <Field label="備註" value={preset.note} onChange={(e) => setPreset({ ...preset, note: e.target.value })} />
           </div>{actions('preset')}</form>
         </Card>
@@ -816,7 +863,7 @@ export default function Settings() {
                           a.href = url;
                           a.download = 'config.json';
                           a.click();
-                          URL.revokeObjectURL(url);
+                          window.setTimeout(() => URL.revokeObjectURL(url), 1000);
                         } catch (err) {
                           setError(err instanceof Error ? err.message : '下載用戶端設定失敗');
                         }
@@ -937,7 +984,7 @@ export default function Settings() {
                     a.href = url;
                     a.download = 'rustdesk-settings-backup.json';
                     a.click();
-                    URL.revokeObjectURL(url);
+                    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
                   } catch (err) {
                     setError(err instanceof Error ? err.message : '匯出設定失敗');
                   }

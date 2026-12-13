@@ -33,6 +33,14 @@ spec:
         client can use a domain instead of a raw IP for the Relay Server. After deployment, create a
         DNS A record for this domain pointing to the host shown in hbbr's Networking tab. Leave
         blank to use the raw forwarded IP instead.
+    - key: HBBS_PUBLIC_KEY
+      type: STRING
+      name: HBBS Public Key
+      description: >-
+        hbbs's Ed25519 public key (the content of id_ed25519.pub), used by hbbr to verify relay
+        clients. hbbs generates it on first start, so fill this in after the first deploy (open a
+        shell in the hbbs service and run `cat id_ed25519.pub`), then redeploy hbbr. Until it is
+        filled in, hbbr runs with an empty key and relay verification is not active.
   readme: |
     # RustDesk Server
 
@@ -47,7 +55,7 @@ spec:
 
     1. Open the `web` admin dashboard at `https://<your-domain>`, and log in with the `ADMIN_USER` /
        `ADMIN_PASS` values shown in the `api` service's environment variables (default user `admin`,
-       password is a randomly generated `${PASSWORD}` — check the `api` service's variables tab).
+       password is randomly generated — check the `api` service's variables tab; it is never printed here).
     2. Open the **Networking** tab of the `hbbs` and `hbbr` services to find the externally forwarded
        host/port for each port (21115/21116 on `hbbs`, 21117 on `hbbr`).
     3. (Optional, recommended) `hbbs`/`hbbr` use raw TCP/UDP, so Zeabur cannot bind a domain to them
@@ -64,19 +72,28 @@ spec:
          (Zeabur's service Shell/exec) and run `cat id_ed25519.pub` to get the value. Required —
          clients without the matching key are rejected.
 
+    5. Fill in `HBBS_PUBLIC_KEY` (template variable): after `hbbs` first starts, open a shell in
+       the `hbbs` service and run `cat id_ed25519.pub`, paste the value into the `HBBS_PUBLIC_KEY`
+       template variable, and redeploy the `hbbr` service. Until it is filled in, `hbbr` runs with
+       an empty key and relay verification is not active — verify the relay connection after filling
+       it in (review3-D R3-N1; Zeabur relay has not been tested end-to-end in this repo).
+
     ## Security note
 
     `hbbs` auto-generates its own Ed25519 key pair on first start and persists it in its mounted data
     volume, so it survives restarts and redeploys without any manual configuration. Clients must use
     the matching public key (`id_ed25519.pub`, retrieved as described above) to register with `hbbs`.
 
-    `hbbr` runs with no key set, which is the RustDesk upstream default: it does not validate a relay
-    key, since clients already need `hbbs`'s key to register a session in the first place. If you want
-    `hbbr` to also validate the relay key, copy `hbbs`'s `id_ed25519` / `id_ed25519.pub` files into
-    `hbbr`'s data volume and add `-k <the key>` to `hbbr`'s start command yourself.
+    `hbbr` runs with `-k ${HBBS_PUBLIC_KEY}` and `ENCRYPTED_ONLY=1` (review3-D R3-N1): hbbr and
+    hbbs are separate services with separate data volumes, so `-k _` would generate an unrelated
+    key pair in hbbr's own volume and the relay would reject clients holding hbbs's key. Only
+    clients holding the matching key may use this relay, and only encrypted connections are
+    accepted. `hbbs` likewise runs with `-k _` and `ENCRYPTED_ONLY=1`.
 
     To rotate the key, delete `id_ed25519` / `id_ed25519.pub` from the `hbbs` service's data volume
-    and restart `hbbs` — a new key pair is generated automatically.
+    and restart `hbbs` — a new key pair is generated automatically. Then paste the new public key
+    into the `HBBS_PUBLIC_KEY` template variable and redeploy `hbbr` as well, or hbbr will keep
+    verifying against the old key.
 
     ## License
 
@@ -109,8 +126,7 @@ spec:
             content: ${MYSQL_DATABASE}
           - title: MySQL user
             content: ${MYSQL_USER}
-          - title: MySQL password
-            content: ${MYSQL_PASSWORD}
+          # 密碼不印在此：請到 mysql 服務的變數頁查看 MYSQL_PASSWORD。
         env:
           MYSQL_ROOT_PASSWORD:
             default: ${PASSWORD}
@@ -122,7 +138,6 @@ spec:
             expose: true
           MYSQL_PASSWORD:
             default: ${PASSWORD}
-            expose: true
           MYSQL_HOST:
             default: ${CONTAINER_HOSTNAME}
             expose: true
@@ -138,15 +153,20 @@ spec:
       spec:
         source:
           image: rustdesk/rustdesk-server:1.1.16
+          # R3-N1：hbbr 與 hbbs 是兩個獨立 service、各有自己的資料 volume，
+          # `-k _` 會在 hbbr 自己的 volume 產生與 hbbs 無關的新金鑰對，
+          # 中繼將拒絕持 hbbs 金鑰的用戶端。故改以 HBBS_PUBLIC_KEY 模板變數
+          # 傳 hbbs 公鑰驗證（與 GKE managed 的 $(HBBS_PUBLIC_KEY) 做法相同）。
           command:
             - hbbr
+            - -k
+            - ${HBBS_PUBLIC_KEY}
         ports:
           - id: relay
             port: 21117
             type: TCP
-          - id: relayweb
-            port: 21119
-            type: TCP
+          # 21119（明文 WebSocket 中繼）不對外暴露（review2-D D-M2）：
+          # Web 用戶端經 TLS 反代的 /ws/relay（WSS）進入。
         portForwarding:
           enabled: true
         volumes:
@@ -158,6 +178,8 @@ spec:
           - title: Relay Server via domain (if RELAY_SERVER_DOMAIN is set; point its DNS A record to the host above)
             content: ${RELAY_SERVER_DOMAIN}:${RELAY_PORT_FORWARDED_PORT}
         env:
+          ENCRYPTED_ONLY:
+            default: "1"
           HBBR_HOST:
             default: ${CONTAINER_HOSTNAME}
             expose: true
@@ -175,6 +197,8 @@ spec:
             - hbbs
             - -r
             - ${HBBR_HOST}:21117
+            - -k
+            - _
         ports:
           - id: nat
             port: 21115
@@ -185,14 +209,16 @@ spec:
           - id: idudp
             port: 21116
             type: UDP
-          - id: webclient
-            port: 21118
-            type: TCP
+          # 21118（明文 WebSocket）不對外暴露（review2-D D-M2）：
+          # Web 用戶端經 TLS 反代的 /ws/id（WSS）進入。
         portForwarding:
           enabled: true
         volumes:
           - id: data
             dir: /root
+        env:
+          ENCRYPTED_ONLY:
+            default: "1"
         instructions:
           - title: ID Server (fill into RustDesk client "ID Server")
             content: ${PORT_FORWARDED_HOSTNAME}:${ID_PORT_FORWARDED_PORT}
@@ -208,7 +234,7 @@ spec:
       template: PREBUILT_V2
       spec:
         source:
-          image: es94111/rustdesk-api:v0.14.1
+          image: es94111/rustdesk-api:v0.21.0
         ports:
           - id: api
             port: 21114
@@ -235,9 +261,8 @@ spec:
             expose: true
           ADMIN_PASS:
             default: ${PASSWORD}
-            expose: true
           CORS_ORIGIN:
-            default: "*"
+            default: 
           GEOIP_DB_PATH:
             default: /data/geoip/GeoLite2-Country.mmdb
 
@@ -249,7 +274,7 @@ spec:
       template: PREBUILT_V2
       spec:
         source:
-          image: es94111/rustdesk-web:v0.14.1
+          image: es94111/rustdesk-web:v0.21.0
         ports:
           - id: web
             port: 80
@@ -276,6 +301,13 @@ localization:
           你自己的網域（例如 relay.example.com），指向 hbbr 的對外連線位址，讓 RustDesk 用戶端可以用網域
           而非裸 IP 填寫中繼伺服器。部署後請在你的 DNS 服務商為此網域新增 A 記錄，指向 hbbr「網路」分頁
           顯示的對外主機。留空則直接使用裸 IP。
+      - key: HBBS_PUBLIC_KEY
+        type: STRING
+        name: hbbs 公開金鑰
+        description: >-
+          hbbs 的 Ed25519 公開金鑰（id_ed25519.pub 內容），供 hbbr 驗證中繼用戶端。
+          hbbs 首次啟動後才產生，請先部署、到 hbbs 服務執行 `cat id_ed25519.pub` 取得並填入，
+          再重新部署 hbbr；未填前中繼驗證未生效。
     readme: |
       # RustDesk Server
 
@@ -289,7 +321,7 @@ localization:
       ## 部署後設定
 
       1. 開啟 `https://<你的網域>` 進入 `web` 管理後台，使用 `api` 服務環境變數中的 `ADMIN_USER` /
-         `ADMIN_PASS` 登入（預設帳號 `admin`，密碼為自動產生的 `${PASSWORD}`，請至 `api` 服務的變數頁查看）。
+         `ADMIN_PASS` 登入（預設帳號 `admin`，密碼為自動產生的隨機值，請至 `api` 服務的變數頁查看，此處不顯示密碼）。
       2. 到 `hbbs` 與 `hbbr` 服務的「網路」分頁，查看對外轉發的主機與連接埠（`hbbs` 的 21115/21116，`hbbr` 的 21117）。
       3.（選填，建議設定）`hbbs`/`hbbr` 使用原始 TCP/UDP，Zeabur 無法直接為其綁定網域——對外主機是裸 IP，
          重新部署後可能變動。若你有填寫 `ID_SERVER_DOMAIN` / `RELAY_SERVER_DOMAIN`，請為這兩個網域各自新增
@@ -308,13 +340,13 @@ localization:
       都不會遺失，也不需要任何手動設定。用戶端必須使用對應的公鑰（`id_ed25519.pub`，取得方式見上方）
       才能向 `hbbs` 註冊。
 
-      `hbbr` 未設定金鑰即啟動，這是 RustDesk 官方預設行為：因為用戶端一開始就需要 `hbbs` 的金鑰才能
-      註冊連線，所以 `hbbr` 端不驗證金鑰。若你想讓 `hbbr` 也驗證中繼金鑰，可以把 `hbbs` 的
-      `id_ed25519` / `id_ed25519.pub` 複製到 `hbbr` 的資料 volume 中，並自行在 `hbbr` 的啟動指令加上
-      `-k <該金鑰>`。
+      `hbbr` 以 `-k ${HBBS_PUBLIC_KEY}` 與 `ENCRYPTED_ONLY=1` 啟動（review3-D R3-N1）：只有持有對應金鑰的
+      用戶端能使用此中繼，且只接受加密連線。`hbbs` 亦以 `-k _` 與 `ENCRYPTED_ONLY=1` 啟動。
+
+      （review3-D R3-N1：hbbr 與 hbbs 各有自己的資料 volume，`-k _` 會在 hbbr 自己的 volume 產生無關金鑰，故改以 `HBBS_PUBLIC_KEY` 模板變數傳 hbbs 公鑰；請先部署、到 hbbs 服務執行 `cat id_ed25519.pub` 取得公鑰填入變數，再重新部署 hbbr。未填前中繼驗證未生效。）
 
       若要更換金鑰，刪除 `hbbs` 服務資料 volume 中的 `id_ed25519` / `id_ed25519.pub`，重新啟動
-      `hbbs` 即會自動產生新的金鑰對。
+      `hbbs` 即會自動產生新的金鑰對。 更換金鑰後也須把新公鑰填入 `HBBS_PUBLIC_KEY` 並重新部署 `hbbr`，否則 hbbr 仍以舊金鑰驗證。
 
       ## 授權
 
@@ -341,6 +373,13 @@ localization:
           你自己的域名（例如 relay.example.com），指向 hbbr 的对外连接地址，让 RustDesk 客户端可以用域名
           而不是裸 IP 填写中继服务器。部署后请到你的 DNS 服务商为该域名新增 A 记录，指向 hbbr「网络」
           标签页显示的对外主机。留空则直接使用裸 IP。
+      - key: HBBS_PUBLIC_KEY
+        type: STRING
+        name: hbbs 公钥
+        description: >-
+          hbbs 的 Ed25519 公钥（id_ed25519.pub 内容），供 hbbr 验证中继客户端。
+          hbbs 首次启动后才产生，请先部署、到 hbbs 服务执行 `cat id_ed25519.pub` 取得并填入，
+          再重新部署 hbbr；未填前中继验证未生效。
     readme: |
       # RustDesk Server
 
@@ -354,7 +393,7 @@ localization:
       ## 部署后设置
 
       1. 打开 `https://<你的域名>` 进入 `web` 管理后台，使用 `api` 服务环境变量中的 `ADMIN_USER` /
-         `ADMIN_PASS` 登录（默认账号 `admin`，密码为自动生成的 `${PASSWORD}`，请到 `api` 服务的变量页查看）。
+         `ADMIN_PASS` 登录（默认账号 `admin`，密码为自动生成的随机值，请到 `api` 服务的变量页查看，此处不显示密码）。
       2. 到 `hbbs` 与 `hbbr` 服务的「网络」标签页，查看对外转发的主机与端口（`hbbs` 的 21115/21116，`hbbr` 的 21117）。
       3.（可选，建议设置）`hbbs`/`hbbr` 使用原始 TCP/UDP，Zeabur 无法直接为其绑定域名——对外主机是裸 IP，
          重新部署后可能变化。若你填写了 `ID_SERVER_DOMAIN` / `RELAY_SERVER_DOMAIN`，请为这两个域名分别新增
@@ -373,13 +412,13 @@ localization:
       都不会丢失，也不需要任何手动设置。客户端必须使用对应的公钥（`id_ed25519.pub`，获取方式见上方）
       才能向 `hbbs` 注册。
 
-      `hbbr` 不设置密钥即启动，这是 RustDesk 官方默认行为：因为客户端一开始就需要 `hbbs` 的密钥才能
-      注册连接，所以 `hbbr` 端不校验密钥。若你想让 `hbbr` 也校验中继密钥，可以把 `hbbs` 的
-      `id_ed25519` / `id_ed25519.pub` 复制到 `hbbr` 的数据 volume 中，并自行在 `hbbr` 的启动命令加上
-      `-k <该密钥>`。
+      `hbbr` 以 `-k ${HBBS_PUBLIC_KEY}` 与 `ENCRYPTED_ONLY=1` 启动（review3-D R3-N1）：只有持有对应密钥的
+      客户端能使用此中继，且只接受加密连接。`hbbs` 亦以 `-k _` 与 `ENCRYPTED_ONLY=1` 启动。
+
+      （review3-D R3-N1：hbbr 与 hbbs 各有自己的数据 volume，`-k _` 会在 hbbr 自己的 volume 产生无关密钥，故改以 `HBBS_PUBLIC_KEY` 模板变量传 hbbs 公钥；请先部署、到 hbbs 服务执行 `cat id_ed25519.pub` 取得公钥填入变量，再重新部署 hbbr。未填前中继验证未生效。）
 
       若要更换密钥，删除 `hbbs` 服务数据 volume 中的 `id_ed25519` / `id_ed25519.pub`，重新启动
-      `hbbs` 即会自动生成新的密钥对。
+      `hbbs` 即会自动生成新的密钥对。 更换密钥后也须把新公钥填入 `HBBS_PUBLIC_KEY` 并重新部署 `hbbr`，否则 hbbr 仍以旧密钥验证。
 
       ## 许可
 
@@ -406,6 +445,14 @@ localization:
           hbbr の外部接続先を指す独自ドメイン（例: relay.example.com）。RustDesk クライアントのリレーサーバー欄に
           生の IP ではなくドメインを設定できます。デプロイ後、hbbr の「ネットワーク」タブに表示されるホストへ
           このドメインの DNS **A レコード**を作成してください。空欄の場合は生の IP がそのまま使われます。
+      - key: HBBS_PUBLIC_KEY
+        type: STRING
+        name: HBBS 公開鍵
+        description: >-
+          hbbs の Ed25519 公開鍵（id_ed25519.pub の内容）。hbbr がリレークライアントを
+          検証するために使います。hbbs の初回起動後に生成されるため、まずデプロイし、hbbs
+          サービスで `cat id_ed25519.pub` を実行して取得・設定してから hbbr を再デプロイ
+          してください。未設定の間はリレー検証は有効ではありません。
     readme: |
       # RustDesk Server
 
@@ -420,7 +467,7 @@ localization:
 
       1. `https://<あなたのドメイン>` を開いて `web` 管理ダッシュボードにアクセスし、`api` サービスの環境変数にある
          `ADMIN_USER` / `ADMIN_PASS` でログインします（デフォルトユーザーは `admin`、パスワードは自動生成された
-         `${PASSWORD}`。`api` サービスの変数タブで確認してください）。
+         ランダム値です。`api` サービスの変数タブで確認してください。ここには表示されません）。
       2. `hbbs` と `hbbr` サービスの「ネットワーク」タブで、外部に転送されているホスト/ポート
          （`hbbs` は 21115/21116、`hbbr` は 21117）を確認します。
       3.（任意・推奨）`hbbs`/`hbbr` は生の TCP/UDP を使用するため、Zeabur は直接ドメインを紐付けられません
@@ -442,13 +489,13 @@ localization:
       するため、再起動や再デプロイをしても失われず、手動設定も不要です。クライアントは対応する公開鍵
       （`id_ed25519.pub`、取得方法は上記参照）を使って `hbbs` に登録する必要があります。
 
-      `hbbr` はキーを設定せずに起動します。これは RustDesk 本家のデフォルト動作で、クライアントはそもそも
-      `hbbs` のキーがないとセッション登録できないため、`hbbr` 側ではキー検証を行いません。`hbbr` でも
-      リレーキーの検証を有効にしたい場合は、`hbbs` の `id_ed25519` / `id_ed25519.pub` を `hbbr` の
-      データボリュームにコピーし、`hbbr` の起動コマンドに `-k <そのキー>` を自分で追加してください。
+      `hbbr` は `-k ${HBBS_PUBLIC_KEY}` と `ENCRYPTED_ONLY=1` で起動します（review3-D R3-N1）。対応する鍵を持つクライアントのみがこのリレーを使用でき、
+      暗号化された接続のみが受け入れられます。`hbbs` も同様に `-k _` と `ENCRYPTED_ONLY=1` で起動します。
+
+      （review3-D R3-N1：hbbr と hbbs は別々のデータボリュームを持つため、`-k _` では hbbr 自身のボリュームに無関係な鍵ペアが生成されます。`HBBS_PUBLIC_KEY` テンプレート変数に hbbs の公開鍵を入れてください。hbbs の初回起動後に `cat id_ed25519.pub` で取得し、変数に設定してから hbbr を再デプロイします。未設定の間はリレー検証は有効ではありません。）
 
       キーをローテーションするには、`hbbs` サービスのデータボリュームから `id_ed25519` /
-      `id_ed25519.pub` を削除して `hbbs` を再起動すれば、新しい鍵ペアが自動生成されます。
+      `id_ed25519.pub` を削除して `hbbs` を再起動すれば、新しい鍵ペアが自動生成されます。 ローテーション後は新しい公開鍵を `HBBS_PUBLIC_KEY` に設定し、`hbbr` も再デプロイしてください。設定しない場合、hbbr は古い鍵で検証し続けます。
 
       ## ライセンス
 
@@ -477,6 +524,14 @@ localization:
           el cliente de RustDesk pueda usar un dominio en vez de una IP en el Relay Server. Después del
           despliegue, crea un registro DNS **A** para este dominio apuntando al host mostrado en la
           pestaña Networking de hbbr. Déjalo en blanco para usar la IP directamente.
+      - key: HBBS_PUBLIC_KEY
+        type: STRING
+        name: Clave pública de HBBS
+        description: >-
+          Clave pública Ed25519 de hbbs (contenido de id_ed25519.pub), que hbbr usa para
+          verificar a los clientes del relay. Se genera en el primer arranque de hbbs: despliega
+          primero, ejecuta `cat id_ed25519.pub` en el servicio `hbbs`, pega el valor y
+          redespliega `hbbr`. Hasta entonces, la verificación del relay no está activa.
     readme: |
       # RustDesk Server
 
@@ -491,7 +546,7 @@ localization:
 
       1. Abre `https://<tu-dominio>` para acceder al panel `web`, e inicia sesión con los valores
          `ADMIN_USER` / `ADMIN_PASS` que aparecen en las variables de entorno del servicio `api`
-         (usuario por defecto `admin`, contraseña generada aleatoriamente `${PASSWORD}`).
+         (usuario por defecto `admin`, contraseña generada aleatoriamente; consúltala en la pestaña de variables del servicio `api`, nunca se muestra aquí).
       2. Abre la pestaña **Networking** de los servicios `hbbs` y `hbbr` para ver el host/puerto
          reenviado externamente (21115/21116 en `hbbs`, 21117 en `hbbr`).
       3. (Opcional, recomendado) `hbbs`/`hbbr` usan TCP/UDP crudo, así que Zeabur no puede enlazar un
@@ -515,14 +570,13 @@ localization:
       configuración manual. Los clientes deben usar la clave pública correspondiente (`id_ed25519.pub`,
       obtenida como se describe arriba) para registrarse en `hbbs`.
 
-      `hbbr` arranca sin ninguna clave configurada, que es el comportamiento por defecto de RustDesk:
-      como los clientes ya necesitan la clave de `hbbs` para registrar una sesión, `hbbr` no valida
-      ninguna clave. Si quieres que `hbbr` también valide la clave de relay, copia los archivos
-      `id_ed25519` / `id_ed25519.pub` de `hbbs` al volumen de datos de `hbbr` y añade `-k <esa clave>`
-      al comando de inicio de `hbbr` tú mismo.
+      `hbbr` se inicia con `-k ${HBBS_PUBLIC_KEY}` y `ENCRYPTED_ONLY=1` (review3-D R3-N1): solo los clientes con la clave correspondiente pueden
+      usar este relay, y solo se aceptan conexiones cifradas. `hbbs` también se inicia con `-k _` y `ENCRYPTED_ONLY=1`.
+
+      (review3-D R3-N1: hbbr y hbbs tienen volúmenes de datos separados, así que `-k _` generaría un par de claves sin relación en el volumen de hbbr. Usa la variable de plantilla `HBBS_PUBLIC_KEY` con la clave pública de hbbs: despliega primero, ejecuta `cat id_ed25519.pub` en el servicio `hbbs`, pega el valor y redespliega `hbbr`. Hasta entonces, la verificación del relay no está activa.)
 
       Para rotar la clave, borra `id_ed25519` / `id_ed25519.pub` del volumen de datos del servicio
-      `hbbs` y reinícialo — se generará un nuevo par de claves automáticamente.
+      `hbbs` y reinícialo — se generará un nuevo par de claves automáticamente. Después de rotar, pega la nueva clave pública en `HBBS_PUBLIC_KEY` y redespliega `hbbr`; de lo contrario, hbbr seguirá verificando con la clave antigua.
 
       ## Licencia
 
@@ -552,6 +606,14 @@ localization:
           klien RustDesk bisa memakai domain, bukan IP mentah, di Relay Server. Setelah deploy, buat
           DNS record **A** untuk domain ini mengarah ke host yang tampil di tab Networking hbbr.
           Biarkan kosong untuk memakai IP mentah.
+      - key: HBBS_PUBLIC_KEY
+        type: STRING
+        name: Kunci Publik HBBS
+        description: >-
+          Kunci publik Ed25519 hbbs (isi id_ed25519.pub), dipakai hbbr untuk memverifikasi
+          klien relay. Kunci ini baru dibuat saat hbbs pertama kali start: deploy dulu,
+          jalankan `cat id_ed25519.pub` di layanan `hbbs`, isi variabelnya, lalu redeploy
+          `hbbr`. Sebelum diisi, verifikasi relay belum aktif.
     readme: |
       # RustDesk Server
 
@@ -566,7 +628,7 @@ localization:
 
       1. Buka `https://<domain-anda>` untuk masuk ke dashboard `web`, login menggunakan nilai
          `ADMIN_USER` / `ADMIN_PASS` pada environment variable layanan `api` (default `admin`,
-         password dibuat otomatis via `${PASSWORD}`, cek di tab variabel layanan `api`).
+         password dibuat otomatis secara acak, cek di tab variabel layanan `api`; tidak pernah ditampilkan di sini).
       2. Buka tab **Networking** pada layanan `hbbs` dan `hbbr` untuk melihat host/port yang
          diteruskan secara eksternal (21115/21116 pada `hbbs`, 21117 pada `hbbr`).
       3. (Opsional, disarankan) `hbbs`/`hbbr` memakai TCP/UDP mentah, jadi Zeabur tidak bisa mengikat
@@ -591,14 +653,14 @@ localization:
       atau redeploy dan tidak perlu konfigurasi manual apa pun. Klien harus memakai kunci publik yang
       sesuai (`id_ed25519.pub`, cara mendapatkannya lihat di atas) untuk mendaftar ke `hbbs`.
 
-      `hbbr` dijalankan tanpa kunci sama sekali, ini adalah perilaku default resmi RustDesk: karena
-      klien sudah butuh kunci `hbbs` lebih dulu untuk mendaftarkan sesi, `hbbr` tidak memvalidasi kunci
-      apa pun. Jika Anda ingin `hbbr` juga memvalidasi kunci relay, salin file `id_ed25519` /
-      `id_ed25519.pub` milik `hbbs` ke volume data `hbbr`, lalu tambahkan `-k <kunci tersebut>` sendiri
+      `hbbr` dijalankan dengan `-k ${HBBS_PUBLIC_KEY}` dan `ENCRYPTED_ONLY=1` (review3-D R3-N1): hanya klien yang memegang kunci yang cocok yang dapat memakai
+      relay ini, dan hanya koneksi terenkripsi yang diterima. `hbbs` juga dijalankan dengan `-k _` dan `ENCRYPTED_ONLY=1`.
       ke perintah start `hbbr`.
 
+      (review3-D R3-N1: hbbr dan hbbs memiliki volume data terpisah, sehingga `-k _` akan membuat pasangan kunci yang tidak terkait di volume hbbr sendiri. Gunakan variabel template `HBBS_PUBLIC_KEY` berisi kunci publik hbbs: deploy dulu, jalankan `cat id_ed25519.pub` di layanan `hbbs`, isi variabelnya, lalu redeploy `hbbr`. Sebelum diisi, verifikasi relay belum aktif.)
+
       Untuk merotasi kunci, hapus `id_ed25519` / `id_ed25519.pub` dari volume data layanan `hbbs` lalu
-      restart `hbbs` — pasangan kunci baru akan dibuat otomatis.
+      restart `hbbs` — pasangan kunci baru akan dibuat otomatis. Setelah rotasi, isi kunci publik baru ke `HBBS_PUBLIC_KEY` dan redeploy `hbbr`; jika tidak, hbbr akan tetap memverifikasi dengan kunci lama.
 
       ## Lisensi
 

@@ -23,6 +23,7 @@
 
 import argparse
 import sys
+from urllib.parse import quote
 
 from lib import CliError, add_common_args, find_guid, out_json, request, require_token
 
@@ -88,74 +89,74 @@ def cmd_add(args):
 
 def cmd_delete(args):
     require_token(args)
-    out_json(api(args, f"/api/users/{args.guid}", "DELETE"), args)
+    out_json(api(args, f"/api/users/{quote(args.guid, safe="")}", "DELETE"), args)
 
 
 def cmd_enable(args, enabled):
     require_token(args)
     action = "enable" if enabled else "disable"
-    out_json(api(args, f"/api/users/{args.guid}/{action}", "POST"), args)
+    out_json(api(args, f"/api/users/{quote(args.guid, safe="")}/{action}", "POST"), args)
 
 
 def cmd_group(args):
     require_token(args)
     gid = _resolve_guid(args, args.group, "使用者群組", "/api/admin/groups/users")
-    out_json(api(args, f"/api/users/{args.guid}/group", "POST", {"group_guid": gid}), args)
+    out_json(api(args, f"/api/users/{quote(args.guid, safe="")}/group", "POST", {"group_guid": gid}), args)
 
 
 def cmd_role(args):
     require_token(args)
     rid = _resolve_guid(args, args.role, "角色", "/api/admin/roles")
-    out_json(api(args, f"/api/users/{args.guid}/role", "POST", {"role_guid": rid}), args)
+    out_json(api(args, f"/api/users/{quote(args.guid, safe="")}/role", "POST", {"role_guid": rid}), args)
 
 
 def cmd_roles(args):
     require_token(args)
     guids = [g.strip() for g in args.roles.split(",") if g.strip()]
-    out_json(api(args, f"/api/users/{args.guid}/admin-roles", "POST", {"role_guids": guids}), args)
+    out_json(api(args, f"/api/users/{quote(args.guid, safe="")}/admin-roles", "POST", {"role_guids": guids}), args)
 
 
 def cmd_assign_devices(args):
     require_token(args)
     guids = [g.strip() for g in args.devices.split(",") if g.strip()]
-    out_json(api(args, f"/api/users/{args.guid}/assign-devices", "POST", {"device_guids": guids}), args)
+    out_json(api(args, f"/api/users/{quote(args.guid, safe="")}/assign-devices", "POST", {"device_guids": guids}), args)
 
 
 def cmd_force_logout(args):
     require_token(args)
-    out_json(api(args, f"/api/users/{args.guid}/force-logout", "POST"), args)
+    out_json(api(args, f"/api/users/{quote(args.guid, safe="")}/force-logout", "POST"), args)
 
 
 def cmd_ip_whitelist(args):
     require_token(args)
-    out_json(api(args, f"/api/users/{args.guid}/ip-whitelist", "POST", {"whitelist": args.ips}), args)
+    out_json(api(args, f"/api/users/{quote(args.guid, safe="")}/ip-whitelist", "POST", {"whitelist": args.ips}), args)
 
 
 def cmd_email_2fa(args):
     require_token(args)
     if args.on and args.off:
         raise CliError("email-2fa 不能同時給 --on 與 --off")
-    out_json(api(args, f"/api/users/{args.guid}/email-2fa", "POST", {"enabled": bool(args.on)}), args)
+    out_json(api(args, f"/api/users/{quote(args.guid, safe="")}/email-2fa", "POST", {"enabled": bool(args.on)}), args)
 
 
 def cmd_tfa_generate(args):
     require_token(args)
-    out_json(api(args, f"/api/admin/users/{args.guid}/tfa/generate", "POST"), args)
+    out_json(api(args, f"/api/admin/users/{quote(args.guid, safe="")}/tfa/generate", "POST"), args)
 
 
 def cmd_tfa_enable(args):
     require_token(args)
-    out_json(api(args, f"/api/admin/users/{args.guid}/tfa/enable", "POST", {"code": args.code}), args)
+    out_json(api(args, f"/api/admin/users/{quote(args.guid, safe="")}/tfa/enable", "POST", {"code": args.code}), args)
 
 
 def cmd_tfa_disable(args):
     require_token(args)
-    out_json(api(args, f"/api/admin/users/{args.guid}/tfa/disable", "POST"), args)
+    out_json(api(args, f"/api/admin/users/{quote(args.guid, safe="")}/tfa/disable", "POST"), args)
 
 
 def cmd_tfa_backup(args):
     require_token(args)
-    out_json(api(args, f"/api/admin/users/{args.guid}/tfa/backup-codes", "GET"), args)
+    out_json(api(args, f"/api/admin/users/{quote(args.guid, safe="")}/tfa/backup-codes", "GET"), args)
 
 
 def main():

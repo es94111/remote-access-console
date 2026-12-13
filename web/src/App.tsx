@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Link, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import {
-  api, clearSession, getIsAdmin, getPerms, getSessionSnapshot, getUserName, setTimezoneLocal, subscribeSessionChanged,
+  api, getIsAdmin, getPerms, getSessionSnapshot, getUserName, logoutAndRedirect, setTimezoneLocal, subscribeSessionChanged,
 } from './api';
 import { BrandingProvider, useBranding } from './context/BrandingContext';
 import BrandMark from './components/BrandMark';
@@ -123,7 +123,7 @@ function Layout() {
           <button
             type="button"
             className="sidebar__action"
-            onClick={() => { clearSession(); window.location.href = '/login'; }}
+            onClick={() => void logoutAndRedirect()}
           >
             <Icon name="logout" />
             登出

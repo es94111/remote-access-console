@@ -217,6 +217,15 @@ pub async fn login(
         _ => {}
     }
 
+    // A-H1：鎖定檢查必須在密碼驗證之前。否則鎖定帳號仍可無限次猜密碼
+    // （Argon2/LDAP bind 先跑），且正確密碼回 403、錯誤密碼回 400，
+    // 鎖定狀態反而成為正確密碼的預言機。鎖定中一律先拒絕、不做密碼驗證。
+    if check_login_locked(&state, &body.username).await {
+        return Err(ApiError::forbidden(
+            "Too many failed attempts, please try later",
+        ));
+    }
+
     let Some(user) =
         super::admin_ldap::authenticate(&state, &body.username, &body.password).await?
     else {
@@ -226,13 +235,6 @@ pub async fn login(
 
     if user.status == 0 {
         return Err(ApiError::forbidden("Account disabled"));
-    }
-
-    // 登入策略：失敗次數限制（每 5 分鐘內超過 N 次失敗則暫時鎖定）
-    if check_login_locked(&state, &body.username).await {
-        return Err(ApiError::forbidden(
-            "Too many failed attempts, please try later",
-        ));
     }
 
     // TOTP 強制：若管理員已啟用強制，未啟用 2FA 的使用者登入被拒
@@ -273,7 +275,10 @@ pub async fn login(
 
     // 若帶了 tfaCode，驗證 TOTP 或備用碼。
     if user.tfa_enabled && !body.tfaCode.is_empty() {
-        let otp_ok = crate::tfa::verify_otp(&user.tfa_secret, &body.tfaCode);
+        let otp_ok = crate::tfa::verify_otp(
+            &crate::secret::totp_plaintext(&user.tfa_secret),
+            &body.tfaCode,
+        );
         let backup_ok = verify_backup_code(&state, user.id, &body.tfaCode).await;
         if !otp_ok && !backup_ok {
             detect_brute_force(&state, &body.username).await;
@@ -286,20 +291,25 @@ pub async fn login(
         }
     }
 
-    login_response(&state, user, &body).await
+    login_response(&state, user, &body, None).await
 }
 
 async fn login_response(
     state: &AppState,
     user: User,
     body: &LoginRequest,
+    sso_reauth_until: Option<i64>,
 ) -> Result<Json<Value>, ApiError> {
-    let token = crate::auth::sign_token(
+    // R3-A1：SSO 續接（SAML MFA 挑戰）完成時，呼叫端傳入 Some(now+300)，
+    // 使 SAML-only 使用者也能以新鮮 IdP/TOTP 證明做 step-up（見 admin_me
+    // reauthenticate 的 SSO-only 例外）。密碼登入一律傳 None。
+    let token = crate::auth::sign_session(
         &state.cfg.jwt_secret,
         user.id,
         user.is_admin,
         user.token_version,
-        7 * 24 * 3600,
+        crate::auth::JWT_TTL_SECS,
+        sso_reauth_until,
     )?;
 
     // 登記設備
@@ -324,11 +334,33 @@ pub(crate) async fn tfa_enforced(state: &AppState) -> bool {
 
 /// 產生並寄送 Email 登入驗證碼到指定信箱。
 /// 驗證碼存 `email_codes` 表，5 分鐘內有效，單次使用。
+/// A-M9：Email 驗證碼寄送節流改存 DB（`email_logs` 計數），跨進程／多副本一致。
+/// 同一收件者 60 秒內只寄一次；`login()`／`admin_login` 內的 `send_login_code`
+/// 同樣經過此檢查，避免以密碼登入流程反覆寄信作廢受害者尚未使用的驗證碼。
+pub(crate) async fn check_email_send_throttle(
+    state: &AppState,
+    email: &str,
+) -> Result<(), ApiError> {
+    let recent: (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM email_logs
+         WHERE recipient = ? AND status = 'sent' AND created_at > NOW() - INTERVAL 60 SECOND",
+    )
+    .bind(email)
+    .fetch_one(&state.pool)
+    .await
+    .unwrap_or((0,));
+    if recent.0 > 0 {
+        return Err(ApiError::bad_request("寄信過於頻繁，請稍後再試"));
+    }
+    Ok(())
+}
+
 pub(crate) async fn send_login_code(state: &AppState, email: &str) -> Result<(), ApiError> {
     let smtp = crate::smtp::SmtpConfig::load(&state.pool).await;
     if !smtp.is_configured() {
         return Err(ApiError::bad_request("SMTP 尚未設定，無法寄送驗證碼"));
     }
+    check_email_send_throttle(state, email).await?;
 
     // 產生 6 位數字驗證碼並 hash 儲存
     let code: String = {
@@ -420,17 +452,6 @@ async fn consume_login_code(state: &AppState, id: i64) -> Result<bool, ApiError>
     Ok(changed.rows_affected() == 1)
 }
 
-/// 每個 email 的寄信頻率限制（60 秒內只寄一次）。
-/// 避免攻擊者反覆呼叫造成 email 轟炸，或持續作廢受害者尚未使用的驗證碼（登入 DoS）。
-fn email_code_send_limits() -> &'static std::sync::Mutex<std::collections::HashMap<String, i64>> {
-    static M: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, i64>>> =
-        std::sync::OnceLock::new();
-    M.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-}
-
-const EMAIL_CODE_SEND_MIN_INTERVAL_SECS: i64 = 60;
-const EMAIL_CODE_SEND_TRACK_SECS: i64 = 600;
-
 /// 寄送 Email 驗證碼到指定信箱。body: {username: <email>}。
 /// 驗證碼存 `email_codes` 表，5 分鐘內有效，單次使用。
 pub async fn send_email_code(
@@ -454,19 +475,8 @@ pub async fn send_email_code(
         return Ok(Json(json!({ "sent": true })));
     }
 
-    // 寄信頻率限制：60 秒內同一 email 只允許寄一次。
-    {
-        let now = time::OffsetDateTime::now_utc().unix_timestamp();
-        let mut map = email_code_send_limits().lock().unwrap();
-        if let Some(&last) = map.get(&email) {
-            if now - last < EMAIL_CODE_SEND_MIN_INTERVAL_SECS {
-                return Err(ApiError::bad_request("寄信過於頻繁，請稍後再試"));
-            }
-        }
-        map.insert(email.clone(), now);
-        // 清理過期（避免無限增長）
-        map.retain(|_, t| now - *t < EMAIL_CODE_SEND_TRACK_SECS);
-    }
+    // 寄信頻率限制：60 秒內同一 email 只允許寄一次（DB 計數，見 check_email_send_throttle）。
+    check_email_send_throttle(&state, &email).await?;
 
     send_login_code(&state, &email).await?;
     Ok(Json(json!({ "sent": true })))
@@ -484,10 +494,20 @@ async fn email_code_login(
         return Err(ApiError::bad_request("email 和驗證碼不能為空"));
     }
 
+    // A-H6：Email 驗證碼登入與密碼登入一致：先檢查鎖定，錯誤驗證碼計入失敗次數。
+    if check_login_locked(state, email).await {
+        return Err(ApiError::forbidden(
+            "Too many failed attempts, please try later",
+        ));
+    }
     let invalid_code = || ApiError::bad_request("驗證碼錯誤或已過期");
-    let code_id = find_login_code(state, email, code)
-        .await?
-        .ok_or_else(invalid_code)?;
+    let code_id = match find_login_code(state, email, code).await? {
+        Some(id) => id,
+        None => {
+            detect_brute_force(state, email).await;
+            return Err(invalid_code());
+        }
+    };
 
     // 依 email 找使用者並登入
     let user: User = sqlx::query_as("SELECT * FROM users WHERE email = ?")
@@ -506,7 +526,7 @@ async fn email_code_login(
         return Err(invalid_code());
     }
 
-    login_response(state, user, body).await
+    login_response(state, user, body, None).await
 }
 
 /// 用戶端完成密碼驗證後，以同一設備的短效 challenge 續接第二因素。
@@ -548,8 +568,10 @@ async fn tfa_continuation_login(
     require_login_ip(state, &user, ip).await?;
     let valid = match method.as_str() {
         "tfa_check" if user.tfa_enabled => {
-            crate::tfa::verify_otp(&user.tfa_secret, &body.tfaCode)
-                || verify_backup_code(state, user.id, &body.tfaCode).await
+            crate::tfa::verify_otp(
+                &crate::secret::totp_plaintext(&user.tfa_secret),
+                &body.tfaCode,
+            ) || verify_backup_code(state, user.id, &body.tfaCode).await
         }
         "email_check"
             if !user.tfa_enabled
@@ -574,17 +596,38 @@ async fn tfa_continuation_login(
     if used.rows_affected() != 1 {
         return Err(expired());
     }
-    login_response(state, user, body).await
+    // R3-A1：SAML MFA 續接（挑戰由 issue_saml_mfa_challenge 以 device
+    // id/uuid 皆為 "saml" 發出，當下剛驗過 TOTP）發放 5 分鐘 SSO step-up
+    // 窗口，與 OIDC MFA 完成後發 now+300 的邏輯相同。密碼登入的續接
+    // （device 為真實設備）不發放：該使用者的 step-up 須以密碼/TOTP 證明。
+    // 僅比對 device_hash 不足以偽造——挑戰列本身須由 SAML ACS 先發出，
+    // 且 5 分鐘內有效、綁定 token_version。
+    let saml_device_hash =
+        super::oidc_login::hash(&serde_json::json!(["saml", "saml"]).to_string());
+    let sso_reauth_until = if login_device_hash(body) == saml_device_hash {
+        Some(time::OffsetDateTime::now_utc().unix_timestamp() + 300)
+    } else {
+        None
+    };
+    login_response(state, user, body, sso_reauth_until).await
 }
 
 // ---------- 登出 ----------
 
 pub async fn logout(
-    State(_state): State<AppState>,
-    _auth: AuthUser,
+    State(state): State<AppState>,
+    auth: AuthUser,
     Json(_body): Json<IdUuidRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    // 無狀態 JWT：登出僅為告知，前端會刪除 token。
+    // A-H7/C-06：登出必須使既有 JWT 失效，否則竊得的 token 在登出後仍可使用
+    // 至到期（原 7 天）。做法與 force_logout 相同：遞增 token_version，
+    // 該使用者全部既有 JWT 立即失效（API token 不受影響，見 force_logout）。
+    // 注意：同一使用者在多裝置登入時，登出會使其他裝置的 token 同時失效；
+    // 後續導入 refresh token 後可改為僅撤銷本次 token。
+    let _ = sqlx::query("UPDATE users SET token_version = token_version + 1 WHERE id = ?")
+        .bind(auth.0.sub)
+        .execute(&state.pool)
+        .await;
     Ok(Json(json!({})))
 }
 
@@ -2263,13 +2306,28 @@ pub(crate) async fn detect_brute_force(state: &AppState, username: &str) {
     .await
     .unwrap_or((0,));
 
-    // 每次失敗登入先寫一筆 kind='conn' 的失敗記錄，作為偵測依據
-    let _ = sqlx::query(
-        "INSERT INTO audit_logs (kind, action, detail) VALUES ('conn', 'login_failed', ?)",
+    // A-L4：失敗登入審計灌水節流——同一帳號 1 分鐘內已有 20 筆失敗紀錄
+    // 時不再寫入（鎖定閾值預設 10 次／5 分鐘，20 筆已足夠觸發鎖定與警示；
+    // 超過部分只計數不寫列，避免未登入者灌爆 audit_logs）。
+    // 殘留風險：攻擊者輪換不同使用者名稱仍可寫入（每個名稱各 20 筆／分鐘），
+    // 完整緩解需全域速率限制或獨立計數表，見 CONSOLIDATED-FIXES.md。
+    let failed_before: (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM audit_logs
+         WHERE kind = 'conn' AND action = 'login_failed'
+           AND detail = ? AND created_at > NOW() - INTERVAL 1 MINUTE",
     )
     .bind(format!("username={}", username))
-    .execute(&state.pool)
-    .await;
+    .fetch_one(&state.pool)
+    .await
+    .unwrap_or((0,));
+    if failed_before.0 < 20 {
+        let _ = sqlx::query(
+            "INSERT INTO audit_logs (kind, action, detail) VALUES ('conn', 'login_failed', ?)",
+        )
+        .bind(format!("username={}", username))
+        .execute(&state.pool)
+        .await;
+    }
 
     // 最近 1 分鐘失敗登入次數
     let failed: (i64,) = sqlx::query_as(
@@ -2363,16 +2421,23 @@ async fn failed_1h(state: &AppState, username: &str) -> i64 {
 }
 // ---------- SAML 2.0 登入流程（瀏覽器 SSO，SP-initiated） ----------
 
-/// SAML state（RelayState，防 CSRF）的簡易記憶體表。
-fn saml_states() -> &'static std::sync::Mutex<std::collections::HashMap<String, i64>> {
-    static S: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, i64>>> =
+/// SAML state（RelayState → 發出的 AuthnRequest ID，防 CSRF 與重放）。
+/// A-C1：InResponseTo 檢查需要知道當初發出的 AuthnRequest ID，故 state 須同時
+/// 存 request ID，而非只有時間戳。
+struct SamlState {
+    created: i64,
+    request_id: String,
+}
+
+fn saml_states() -> &'static std::sync::Mutex<std::collections::HashMap<String, SamlState>> {
+    static S: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, SamlState>>> =
         std::sync::OnceLock::new();
     S.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-/// 產生 SAML AuthnRequest XML（base64 編碼）。
+/// 產生 SAML AuthnRequest XML，回傳 (AuthnRequest ID, base64 編碼 XML)。
 /// 最小可運作的 AuthnRequest；多數 IdP 接受此格式。
-fn build_authn_request(entity_id: &str, acs_url: &str) -> String {
+fn build_authn_request(entity_id: &str, acs_url: &str) -> (String, String) {
     let id = format!("id-{}", super::oidc_login::secret());
     let now = crate::datetime::utc_seconds();
     let xml = format!(
@@ -2384,7 +2449,20 @@ fn build_authn_request(entity_id: &str, acs_url: &str) -> String {
 </samlp:AuthnRequest>"#
     );
     use base64::Engine;
-    base64::engine::general_purpose::STANDARD.encode(xml.as_bytes())
+    (
+        id,
+        base64::engine::general_purpose::STANDARD.encode(xml.as_bytes()),
+    )
+}
+
+/// SSO JIT 允許清單設定（A-M5）：預設 false，即預設需預先建立帳號／綁定，
+/// IdP 斷言不得自動建立新帳號。管理員明確開啟 `sso_jit_enabled` 才允許
+/// OIDC/SAML/LDAP 首次登入自動建帳號。
+pub async fn sso_jit_enabled(pool: &sqlx::MySqlPool) -> bool {
+    crate::routes::admin_settings::get_setting(pool, "sso_jit_enabled")
+        .await
+        .and_then(|s| s.parse::<bool>().ok())
+        .unwrap_or(false)
 }
 
 /// `/api/saml/redirect` — 產生 AuthnRequest，302 到 IdP SSO URL。
@@ -2400,16 +2478,19 @@ pub async fn saml_redirect(
     } else {
         saml.acs_url.clone()
     };
-    let request = build_authn_request(&saml.entity_id, &acs_url);
+    let (request_id, request) = build_authn_request(&saml.entity_id, &acs_url);
     // 清理過期 state
     saml_states()
         .lock()
         .unwrap()
-        .retain(|_, created| time::OffsetDateTime::now_utc().unix_timestamp() - *created <= 600);
+        .retain(|_, state| time::OffsetDateTime::now_utc().unix_timestamp() - state.created <= 600);
     let relay = super::oidc_login::secret();
     saml_states().lock().unwrap().insert(
         relay.clone(),
-        time::OffsetDateTime::now_utc().unix_timestamp(),
+        SamlState {
+            created: time::OffsetDateTime::now_utc().unix_timestamp(),
+            request_id,
+        },
     );
     let sso_url = saml.idp_sso_url.trim_end_matches('?');
     let url = format!(
@@ -2433,13 +2514,16 @@ pub async fn saml_acs(
         return Err(ApiError::bad_request("SAML 尚未設定"));
     }
     let relay = form.relay_state.clone();
-    {
+    let request_id = {
         let mut states = saml_states().lock().unwrap();
-        if relay.is_empty() || !states.contains_key(&relay) {
+        if relay.is_empty() {
             return Err(ApiError::bad_request("RelayState 不符（可能為 CSRF）"));
         }
-        states.remove(&relay);
-    }
+        match states.remove(&relay) {
+            Some(state) => state.request_id,
+            None => return Err(ApiError::bad_request("RelayState 不符（可能為 CSRF）")),
+        }
+    };
     if form.saml_response.is_empty() {
         return Err(ApiError::bad_request("缺少 SAMLResponse"));
     }
@@ -2462,50 +2546,67 @@ pub async fn saml_acs(
         }
     };
 
-    // 解析 NameID 與 email attribute。
+    // 解析 NameID、email attribute 與驗證用中繼資料。
     // 安全關鍵：只從「被 digest 驗證的 Assertion」取值，避免 signature wrapping
     // 攻擊——攻擊者可在合法已簽章 Assertion 前後插入未簽章的偽造 Assertion，
     // 若解析整份文件會取到偽造內容而冒用他人身分。
-    let (nameid, email) = parse_saml_assertion(&xml, &verified_id);
-    let email = email.trim().to_string();
-    let nameid = nameid.trim().to_string();
+    let parsed = parse_saml_assertion(&xml, &verified_id);
+    let email = parsed.email.trim().to_string();
+    let nameid = parsed.nameid.trim().to_string();
     if email.is_empty() && nameid.is_empty() {
         return Err(ApiError::bad_request(
             "SAML Assertion 未含 NameID 或 email，無法登入",
         ));
     }
 
-    // 依 email 找/建使用者（email 為主；若無 email 用 nameid 作為 name）
-    let user: User = if !email.is_empty() {
-        match sqlx::query_as("SELECT * FROM users WHERE email = ?")
-            .bind(&email)
-            .fetch_optional(&state.pool)
-            .await?
-        {
-            Some(u) => u,
-            None => create_saml_user(&state, &nameid, &email).await?,
-        }
+    // A-C1：驗證 Conditions/NotOnOrAfter/Audience/Issuer/Destination/
+    // InResponseTo，並以 saml_used_assertions 做 Assertion ID 一次性去重
+    // （防重放）。任一項不符即拒絕登入。
+    let acs_url = if saml.acs_url.is_empty() {
+        std::env::var("SAML_REDIRECT_URI").unwrap_or_else(|_| state.cfg.saml_redirect_uri.clone())
     } else {
-        // 無 email：以 nameid 當 name 找/建（避免 email 唯一約束衝突）
-        match sqlx::query_as("SELECT * FROM users WHERE name = ?")
-            .bind(&nameid)
-            .fetch_optional(&state.pool)
-            .await?
-        {
-            Some(u) => u,
-            None => create_saml_user(&state, &nameid, "").await?,
-        }
+        saml.acs_url.clone()
     };
+    validate_saml_meta(&parsed.meta, &saml, &request_id, &acs_url)?;
+    check_saml_assertion_replay(
+        &state.pool,
+        &verified_id,
+        parsed.meta.subject_not_on_or_after,
+    )
+    .await?;
+
+    // A-C2：依 SAML 綁定（saml_accounts）認人，不再僅憑 email 認管理員。
+    // 未綁定的管理員帳號一律拒絕；未綁定的一般帳號以 email 連結（需
+    // email_verified 且 email 全表唯一）；無既有帳號時依 JIT 設定決定
+    // 是否自動建立（預設需管理員先建帳號）。
+    let user: User = resolve_saml_user(&state, &saml, &nameid, &email).await?;
     if user.status == 0 {
         return Err(ApiError::forbidden("Account disabled"));
     }
     require_login_ip(&state, &user, &ip).await?;
-    let token = crate::auth::sign_token(
+    // A-C2：SAML 登入也要走 2FA。已啟用 TOTP 者先發 5 分鐘續接挑戰，
+    // 前端以 /api/login 續接（type=email_code + secret + tfaCode）完成登入；
+    // 強制 2FA 但尚未啟用者直接拒絕（與密碼登入一致）。
+    if tfa_enforced(&state).await && !user.tfa_enabled {
+        return Err(ApiError::forbidden(
+            "Two-factor authentication required, please enable 2FA first",
+        ));
+    }
+    if user.tfa_enabled {
+        return issue_saml_mfa_challenge(&state, &user).await;
+    }
+    // R3-A1（N7 的 SAML 缺口）：SAML 斷言本身就是數秒前在 IdP 完成的新鮮
+    // 驗證（Conditions NotOnOrAfter 已驗證），直接登入時發放 5 分鐘
+    // sso_reauth_until，使 SAML-only（無本地密碼、未啟用 TOTP）使用者能
+    // 以此窗口做 step-up（啟用/停用 TOTP），與 OIDC 登入發 now+300 相同。
+    // 否則 admin_me 的 SSO-only 例外對 SAML 使用者永遠不成立。
+    let token = crate::auth::sign_session(
         &state.cfg.jwt_secret,
         user.id,
         user.is_admin,
         user.token_version,
-        7 * 24 * 3600,
+        crate::auth::JWT_TTL_SECS,
+        Some(time::OffsetDateTime::now_utc().unix_timestamp() + 300),
     )?;
     let permissions = crate::routes::load_perms(&state.pool, user.id, user.is_admin).await;
     let payload = json!({
@@ -2544,15 +2645,17 @@ async fn create_saml_user(state: &AppState, name: &str, email: &str) -> Result<U
     } else {
         name.to_string()
     };
+    // A-C2：SAML 斷言的 email 未經本系統驗證，不得逕行標為已驗證
+    // （舊版以 !email.is_empty() 直接設 true，攻擊者可藉自架 IdP
+    // 冒用他人 email 取得已驗證身分）。
     sqlx::query(
         "INSERT INTO users (guid, name, password_hash, email, display_name, is_admin, status, email_verified)
-         VALUES (?, ?, '', ?, ?, FALSE, 1, ?)",
+         VALUES (?, ?, '', ?, ?, FALSE, 1, FALSE)",
     )
     .bind(&guid)
     .bind(if name.is_empty() { email } else { name })
     .bind(email)
     .bind(&display)
-    .bind(!email.is_empty())
     .execute(&state.pool)
     .await?;
     if !email.is_empty() {
@@ -2571,7 +2674,58 @@ async fn create_saml_user(state: &AppState, name: &str, email: &str) -> Result<U
 /// 從 SAML Response XML 解析 NameID 與 email attribute（簡易事件掃描）。
 /// `only_element_id`：只解析該 ID 元素內的 NameID/email（即被 digest 驗證的
 /// Assertion），忽略文件其他位置的內容，防 signature wrapping 冒用。
-fn parse_saml_assertion(xml: &str, only_element_id: &str) -> (String, String) {
+/// SAML Assertion 驗證用中繼資料（A-C1）。
+#[derive(Default)]
+struct SamlMeta {
+    /// Response 根元素的 InResponseTo（須等於發出的 AuthnRequest ID）
+    response_in_response_to: Option<String>,
+    /// Response 根元素的 Destination（須等於 ACS URL）
+    destination: Option<String>,
+    /// Response 層 Issuer（若有，須等於 IdP entityID）
+    response_issuer: String,
+    /// 被驗證 Assertion 的 Issuer（須等於 IdP entityID）
+    assertion_issuer: String,
+    /// Conditions NotBefore（可選）
+    not_before: Option<i64>,
+    /// Conditions NotOnOrAfter（必填）
+    not_on_or_after: Option<i64>,
+    /// Audience 列表（須含 SP entity_id）
+    audiences: Vec<String>,
+    /// SubjectConfirmationData NotOnOrAfter（必填）
+    subject_not_on_or_after: Option<i64>,
+    /// SubjectConfirmationData InResponseTo（若有，須等於 AuthnRequest ID）
+    subject_in_response_to: Option<String>,
+    /// SubjectConfirmationData Recipient（若有，須等於 ACS URL）
+    recipient: Option<String>,
+}
+
+struct SamlParsed {
+    nameid: String,
+    email: String,
+    meta: SamlMeta,
+}
+
+/// 解析 SAML 時間戳（RFC 3339，如 2026-12-13T03:00:00Z，含小數秒亦可）。
+fn parse_saml_time(value: &str) -> Option<i64> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
+        .ok()
+        .map(|dt| dt.unix_timestamp())
+        .or_else(|| {
+            // 寬容：無時區後綴者視為 UTC。
+            time::PrimitiveDateTime::parse(
+                value,
+                &time::macros::format_description!("[year]-[month]-[day]T[hour]:[minute]:[second]"),
+            )
+            .ok()
+            .map(|dt| dt.assume_utc().unix_timestamp())
+        })
+}
+
+fn parse_saml_assertion(xml: &str, only_element_id: &str) -> SamlParsed {
     use quick_xml::events::Event;
     use quick_xml::Reader;
     let mut reader = Reader::from_str(xml);
@@ -2579,8 +2733,17 @@ fn parse_saml_assertion(xml: &str, only_element_id: &str) -> (String, String) {
     let mut buf = Vec::new();
     let mut nameid = String::new();
     let mut email = String::new();
+    let mut meta = SamlMeta::default();
     let mut in_nameid = false;
     let mut in_attr_email = false;
+    let mut in_issuer = false;
+    // review2-A N12：Issuer 文字歸屬必須在 Start 事件當下按 in_target 判定
+    // 並鎖定，不可在 Text 事件時再讀當下的 in_target（in_target 可能在
+    // Assertion 關閉後仍殘留，導致未驗證 Assertion 內的 Issuer 文字被拼進
+    // response_issuer，或反之）。
+    let mut issuer_in_target = false;
+    let mut in_audience = false;
+    let mut audience_buf = String::new();
     // 目標元素深度追蹤：進入 only_element_id 元素後才開始收集，離開即停止。
     let mut depth: usize = 0;
     let mut in_target = false;
@@ -2592,17 +2755,59 @@ fn parse_saml_assertion(xml: &str, only_element_id: &str) -> (String, String) {
             Ok(Event::Start(e)) => {
                 let name = e.name();
                 let name_str = name.as_ref();
+                if depth == 0 && name_str.ends_with("Response") {
+                    // Response 根元素屬性：Destination / InResponseTo
+                    for attr in e.attributes().flatten() {
+                        let key = attr.key.as_ref();
+                        let val = attr.value.as_ref().to_string();
+                        if key.ends_with("Destination") {
+                            meta.destination = Some(val);
+                        } else if key.ends_with("InResponseTo") {
+                            meta.response_in_response_to = Some(val);
+                        }
+                    }
+                }
                 if !in_target && element_has_id(&e, only_element_id) {
                     in_target = true;
                     target_depth = depth;
                 }
-                depth += 1;
-                if !in_target {
-                    continue;
+                if in_target {
+                    // Assertion 內：Conditions / SubjectConfirmationData 屬性
+                    if name_str.ends_with("Conditions") {
+                        for attr in e.attributes().flatten() {
+                            let key = attr.key.as_ref();
+                            let val = attr.value.as_ref().to_string();
+                            if key.ends_with("NotBefore") {
+                                meta.not_before = parse_saml_time(&val);
+                            } else if key.ends_with("NotOnOrAfter") {
+                                meta.not_on_or_after = parse_saml_time(&val);
+                            }
+                        }
+                    } else if name_str.ends_with("SubjectConfirmationData") {
+                        for attr in e.attributes().flatten() {
+                            let key = attr.key.as_ref();
+                            let val = attr.value.as_ref().to_string();
+                            if key.ends_with("NotOnOrAfter") {
+                                meta.subject_not_on_or_after = parse_saml_time(&val);
+                            } else if key.ends_with("InResponseTo") {
+                                meta.subject_in_response_to = Some(val);
+                            } else if key.ends_with("Recipient") {
+                                meta.recipient = Some(val);
+                            }
+                        }
+                    }
                 }
-                if name_str.ends_with("NameID") {
+                depth += 1;
+                if name_str.ends_with("NameID") && in_target {
                     in_nameid = true;
-                } else if name_str.ends_with("Attribute") {
+                } else if name_str.ends_with("Issuer") {
+                    // Assertion 內的 Issuer 歸 assertion_issuer；Response 層的歸 response_issuer。
+                    // 歸屬在 Start 當下鎖定（見 issuer_in_target）。
+                    in_issuer = true;
+                    issuer_in_target = in_target;
+                } else if name_str.ends_with("Audience") && in_target {
+                    in_audience = true;
+                } else if name_str.ends_with("Attribute") && in_target {
                     for attr in e.attributes().flatten() {
                         if attr.key.as_ref().ends_with("Name") {
                             let val = attr.value.as_ref().to_string();
@@ -2614,18 +2819,59 @@ fn parse_saml_assertion(xml: &str, only_element_id: &str) -> (String, String) {
                     }
                 }
             }
+            Ok(Event::Empty(e)) => {
+                // 自閉合元素（如 <AudienceRestriction/> 無文字內容）：屬性仍需處理。
+                // Conditions/SubjectConfirmationData 常為 Start 事件；此處僅處理
+                // 自閉合的同類元素以防遺漏。
+                let name = e.name();
+                let name_str = name.as_ref();
+                if in_target {
+                    if name_str.ends_with("Conditions") {
+                        for attr in e.attributes().flatten() {
+                            let key = attr.key.as_ref();
+                            let val = attr.value.as_ref().to_string();
+                            if key.ends_with("NotBefore") {
+                                meta.not_before = parse_saml_time(&val);
+                            } else if key.ends_with("NotOnOrAfter") {
+                                meta.not_on_or_after = parse_saml_time(&val);
+                            }
+                        }
+                    } else if name_str.ends_with("SubjectConfirmationData") {
+                        for attr in e.attributes().flatten() {
+                            let key = attr.key.as_ref();
+                            let val = attr.value.as_ref().to_string();
+                            if key.ends_with("NotOnOrAfter") {
+                                meta.subject_not_on_or_after = parse_saml_time(&val);
+                            } else if key.ends_with("InResponseTo") {
+                                meta.subject_in_response_to = Some(val);
+                            } else if key.ends_with("Recipient") {
+                                meta.recipient = Some(val);
+                            }
+                        }
+                    }
+                }
+            }
             Ok(Event::End(e)) => {
                 let name = e.name();
                 let name_str = name.as_ref();
-                if in_target && depth == target_depth {
+                // review2-A N12：End 事件到達時 depth 仍含即將關閉的元素
+                // （Start 時已 +1），故目標元素關閉的條件是 depth ==
+                // target_depth + 1；舊版 `depth == target_depth` 永遠不成立，
+                // in_target 在 Assertion 關閉後仍殘留，後續 Issuer 文字會被
+                // 誤歸為 Assertion 層。
+                if in_target && depth == target_depth + 1 {
                     in_target = false;
                 }
                 depth = depth.saturating_sub(1);
-                if !in_target {
-                    continue;
-                }
                 if name_str.ends_with("NameID") {
                     in_nameid = false;
+                } else if name_str.ends_with("Issuer") {
+                    in_issuer = false;
+                } else if name_str.ends_with("Audience") {
+                    in_audience = false;
+                    if !audience_buf.is_empty() {
+                        meta.audiences.push(std::mem::take(&mut audience_buf));
+                    }
                 } else if name_str.ends_with("Attribute") {
                     in_attr_email = false;
                 }
@@ -2642,6 +2888,16 @@ fn parse_saml_assertion(xml: &str, only_element_id: &str) -> (String, String) {
                 if in_target && in_attr_email {
                     email.push_str(&text);
                 }
+                if in_issuer {
+                    if issuer_in_target {
+                        meta.assertion_issuer.push_str(&text);
+                    } else {
+                        meta.response_issuer.push_str(&text);
+                    }
+                }
+                if in_target && in_audience {
+                    audience_buf.push_str(&text);
+                }
             }
             Ok(Event::GeneralRef(r)) => {
                 let resolved = resolve_general_ref(&r);
@@ -2651,12 +2907,279 @@ fn parse_saml_assertion(xml: &str, only_element_id: &str) -> (String, String) {
                 if in_target && in_attr_email {
                     email.push_str(&resolved);
                 }
+                if in_issuer {
+                    if issuer_in_target {
+                        meta.assertion_issuer.push_str(&resolved);
+                    } else {
+                        meta.response_issuer.push_str(&resolved);
+                    }
+                }
+                if in_target && in_audience {
+                    audience_buf.push_str(&resolved);
+                }
             }
             _ => {}
         }
         buf.clear();
     }
-    (nameid, email)
+    SamlParsed {
+        nameid,
+        email,
+        meta,
+    }
+}
+
+/// A-C1：驗證 SAML Response/Assertion 的中繼資料。時鐘容差 300 秒。
+/// 檢查順序：InResponseTo → Issuer → Destination → Conditions 時間窗 →
+/// Audience → SubjectConfirmation 時間窗/Recipient。
+fn validate_saml_meta(
+    meta: &SamlMeta,
+    saml: &crate::routes::admin_saml::SamlFull,
+    request_id: &str,
+    acs_url: &str,
+) -> Result<(), ApiError> {
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    const SKEW: i64 = 300;
+    let reject = |msg: &str| ApiError::bad_request(format!("SAML 驗證失敗：{msg}"));
+    // InResponseTo：必須等於本次發出的 AuthnRequest ID（防 IdP-initiated /
+    // 偷來的 Response 重放）。Response 層缺失即拒絕。
+    match meta.response_in_response_to.as_deref() {
+        Some(v) if v == request_id => {}
+        _ => return Err(reject("InResponseTo 與本次登入請求不符")),
+    }
+    if let Some(v) = meta.subject_in_response_to.as_deref() {
+        if v != request_id {
+            return Err(reject("SubjectConfirmation InResponseTo 不符"));
+        }
+    }
+    // Issuer：須等於設定的 IdP entityID。未設定時降級為僅要求非空
+    // （管理員應補設 saml_idp_entity_id；見 admin_saml::set_saml_config
+    // 的 metadata 自動填入）。
+    let expected_issuer = saml.idp_entity_id.trim();
+    if expected_issuer.is_empty() {
+        tracing::warn!("SAML IdP entityID 未設定，Issuer 僅做非空檢查（降級模式）");
+        if meta.assertion_issuer.trim().is_empty() {
+            return Err(reject("Assertion Issuer 缺失"));
+        }
+    } else {
+        if meta.assertion_issuer.trim() != expected_issuer {
+            return Err(reject("Assertion Issuer 與設定的 IdP 不符"));
+        }
+        if !meta.response_issuer.trim().is_empty() && meta.response_issuer.trim() != expected_issuer
+        {
+            return Err(reject("Response Issuer 與設定的 IdP 不符"));
+        }
+    }
+    // Destination：必填且須等於本 ACS URL（review2-A N12：缺失時不再放行；
+    // IdP 必須提供，否則無法確認此 Response 是發給本 ACS 的）。
+    match meta.destination.as_deref() {
+        Some(dest) if dest == acs_url => {}
+        _ => return Err(reject("Destination 缺失或與 ACS URL 不符")),
+    }
+    // Conditions 時間窗：NotOnOrAfter 必填且未過期；NotBefore 若有則未到生效前。
+    // 最長有效期上限 1 小時（review2-A C1 殘留）：IdP 簽發一年有效的斷言
+    // 照單全收會讓重放表擋到該時間為止，風險過大；一般 IdP 的有效期僅數分鐘。
+    const MAX_VALIDITY_SECS: i64 = 3600;
+    let not_on_or_after = meta
+        .not_on_or_after
+        .ok_or_else(|| reject("Conditions 缺少 NotOnOrAfter"))?;
+    if now >= not_on_or_after + SKEW {
+        return Err(reject("Assertion 已過期"));
+    }
+    if not_on_or_after > now + MAX_VALIDITY_SECS + SKEW {
+        return Err(reject("Assertion 有效期過長（超過 1 小時），拒絕"));
+    }
+    if let Some(not_before) = meta.not_before {
+        if now < not_before - SKEW {
+            return Err(reject("Assertion 尚未生效"));
+        }
+    }
+    // Audience：須含 SP entity_id（防 IdP 把給別的 SP 的斷言拿來冒用）。
+    if !meta.audiences.iter().any(|a| a.trim() == saml.entity_id) {
+        return Err(reject("Audience 不含本服務 entityID"));
+    }
+    // SubjectConfirmation：NotOnOrAfter 必填且未過期；Recipient 必填且須等於
+    // ACS URL（review2-A N12：缺失時不再放行）。同樣套用 1 小時最長有效期。
+    let scd_expiry = meta
+        .subject_not_on_or_after
+        .ok_or_else(|| reject("SubjectConfirmation 缺少 NotOnOrAfter"))?;
+    if now >= scd_expiry + SKEW {
+        return Err(reject("SubjectConfirmation 已過期"));
+    }
+    if scd_expiry > now + MAX_VALIDITY_SECS + SKEW {
+        return Err(reject(
+            "SubjectConfirmation 有效期過長（超過 1 小時），拒絕",
+        ));
+    }
+    match meta.recipient.as_deref() {
+        Some(recipient) if recipient == acs_url => {}
+        _ => {
+            return Err(reject(
+                "SubjectConfirmation Recipient 缺失或與 ACS URL 不符",
+            ))
+        }
+    }
+    Ok(())
+}
+
+/// A-C1：Assertion ID 一次性去重（防重放）。先清過期列，再以
+/// INSERT 搶佔該 Assertion ID；搶佔失敗（已存在）即為重放，拒絕登入。
+/// 依賴 saml_used_assertions 表（見 db.rs）。
+async fn check_saml_assertion_replay(
+    pool: &sqlx::MySqlPool,
+    assertion_id: &str,
+    subject_not_on_or_after: Option<i64>,
+) -> Result<(), ApiError> {
+    let _ = sqlx::query("DELETE FROM saml_used_assertions WHERE expires_at < UTC_TIMESTAMP()")
+        .execute(pool)
+        .await;
+    let expiry = subject_not_on_or_after
+        .unwrap_or_else(|| time::OffsetDateTime::now_utc().unix_timestamp() + 600);
+    let expiry_dt = time::OffsetDateTime::from_unix_timestamp(expiry)
+        .unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+    let claimed = sqlx::query(
+        "INSERT INTO saml_used_assertions (assertion_id, expires_at)
+         VALUES (?, ?) ON DUPLICATE KEY UPDATE assertion_id = assertion_id",
+    )
+    .bind(assertion_id)
+    .bind(crate::datetime::DatabaseDateTime::from(expiry_dt))
+    .execute(pool)
+    .await?;
+    if claimed.rows_affected() == 0 {
+        return Err(ApiError::bad_request(
+            "SAML Assertion 已使用過（疑似重放攻擊），拒絕登入",
+        ));
+    }
+    Ok(())
+}
+
+/// A-C2：依 SAML 綁定解析使用者。
+/// 1. 查 saml_accounts（identity = SHA-256(Issuer + "\n" + NameID)）→ 直接認人。
+/// 2. 無綁定：以 email 找既有帳號——管理員一律拒絕（須管理員先綁定）；
+///    一般帳號需 email_verified 且 email 全表唯一才自動連結並寫入綁定。
+///    review2-A N9：email 為空時**不**以 NameID 自動連結本地帳號（該分支
+///    跳過了 email 的驗證／唯一性檢查，IdP 自選 NameID 即可冒用同名帳號），
+///    一律要求管理員事先預綁定（見 admin_saml 預綁定端點）。
+/// 3. 無既有帳號：JIT 開啟才自動建帳號（email_verified=false），否則拒絕，
+///    請管理員先建帳號再綁定。
+async fn resolve_saml_user(
+    state: &AppState,
+    saml: &crate::routes::admin_saml::SamlFull,
+    nameid: &str,
+    email: &str,
+) -> Result<User, ApiError> {
+    let identity = crate::routes::admin_saml::saml_identity_hash(&saml.idp_entity_id, nameid);
+    if let Some(user) = sqlx::query_as::<_, User>(
+        "SELECT u.* FROM users u JOIN saml_accounts s ON s.user_id = u.id
+         WHERE s.identity_hash = ?",
+    )
+    .bind(&identity)
+    .fetch_optional(&state.pool)
+    .await?
+    {
+        return Ok(user);
+    }
+    if email.is_empty() {
+        return Err(ApiError::forbidden(
+            "SAML 斷言未含 email 且未預綁定，請管理員先在後台綁定此 SAML 身分",
+        ));
+    }
+    let existing: Option<User> = sqlx::query_as("SELECT * FROM users WHERE email = ?")
+        .bind(email)
+        .fetch_optional(&state.pool)
+        .await?;
+    if let Some(user) = existing {
+        if user.is_admin {
+            return Err(ApiError::forbidden(
+                "SAML 未綁定管理員帳號，請管理員先在後台綁定後再登入",
+            ));
+        }
+        // 一般帳號自動連結：email 須已驗證且全表唯一（防冒用他人 email 綁定）。
+        let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users WHERE email = ?")
+            .bind(email)
+            .fetch_one(&state.pool)
+            .await?;
+        if !user.email_verified || count.0 != 1 {
+            return Err(ApiError::forbidden(
+                "SAML email 未驗證或不唯一，無法自動連結，請管理員先綁定",
+            ));
+        }
+        // 防覆寫：identity 已綁給他人時拒絕；同一使用者重複連結時不覆寫。
+        bind_saml_identity(&state.pool, &identity, user.id).await?;
+        return Ok(user);
+    }
+    if !sso_jit_enabled(&state.pool).await {
+        return Err(ApiError::forbidden(
+            "帳號不存在且未開啟 SAML 自動建帳號（JIT），請管理員先建立帳號",
+        ));
+    }
+    let user = create_saml_user(state, nameid, email).await?;
+    bind_saml_identity(&state.pool, &identity, user.id).await?;
+    Ok(user)
+}
+
+/// 寫入 SAML 綁定：identity 已綁給其他使用者時拒絕（防 TOCTOU 覆寫）；
+/// 已綁給同一使用者時為冪等成功。
+async fn bind_saml_identity(
+    pool: &sqlx::MySqlPool,
+    identity: &str,
+    user_id: i64,
+) -> Result<(), ApiError> {
+    let existing: Option<(i64,)> =
+        sqlx::query_as("SELECT user_id FROM saml_accounts WHERE identity_hash = ?")
+            .bind(identity)
+            .fetch_optional(pool)
+            .await?;
+    if let Some((owner,)) = existing {
+        if owner != user_id {
+            return Err(ApiError::forbidden(
+                "此 SAML 身分已綁定給其他使用者，請管理員先解除綁定",
+            ));
+        }
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO saml_accounts (identity_hash, user_id) VALUES (?, ?)
+         ON DUPLICATE KEY UPDATE user_id = user_id",
+    )
+    .bind(identity)
+    .bind(user_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// A-C2：SAML 登入的 2FA 續接。沿用 client_login_challenges（與密碼登入
+/// 的 tfa_continuation_login 同機制）：前端以 /api/login 續接，
+/// body 為 {type:"email_code", secret, tfaCode, username, id:"saml", uuid:"saml"}。
+/// 挑戰 5 分鐘有效，且綁定 token_version（期間強制登出即失效）。
+async fn issue_saml_mfa_challenge(state: &AppState, user: &User) -> Result<Html<String>, ApiError> {
+    let secret = super::oidc_login::secret();
+    let device_hash = super::oidc_login::hash(&serde_json::json!(["saml", "saml"]).to_string());
+    let _ = sqlx::query(
+        "DELETE FROM client_login_challenges WHERE expires_at <= UTC_TIMESTAMP() LIMIT 100",
+    )
+    .execute(&state.pool)
+    .await;
+    sqlx::query(
+        "INSERT INTO client_login_challenges (proof_hash, user_id, auth_version, device_hash, method, expires_at)
+         VALUES (?, ?, ?, ?, 'tfa_check', TIMESTAMPADD(MINUTE, 5, UTC_TIMESTAMP()))",
+    )
+    .bind(super::oidc_login::hash(&secret))
+    .bind(user.id)
+    .bind(user.token_version)
+    .bind(&device_hash)
+    .execute(&state.pool)
+    .await?;
+    let payload = serde_json::json!({
+        "secret": secret,
+        "username": user.name,
+    })
+    .to_string()
+    .replace('<', "\\u003c");
+    Ok(Html(format!(
+        "<!doctype html><html lang=\"zh-Hant\"><head><meta charset=\"utf-8\"><title>SAML 兩步驟驗證</title></head><body><p>需要兩步驟驗證，正在返回管理主控台…</p><script>sessionStorage.setItem('rustdesk_sso_mfa', JSON.stringify({payload}));location.replace('/login?saml_mfa=1');</script></body></html>"
+    )))
 }
 
 /// 檢查元素是否帶有指定的 ID 屬性（ID/Id/id 任一）。
@@ -3119,9 +3642,9 @@ l+NfNPn+/QtqG8zH7EMYmpZXIs73VuJNMfiEetmybpfnAQ==
         assert_eq!(verified_id, "a1b2c3");
 
         // 正常情況：只解析被驗證的 Assertion
-        let (nameid, email) = parse_saml_assertion(&xml, &verified_id);
-        assert_eq!(nameid, "user");
-        assert_eq!(email, "alice@example.com");
+        let parsed = parse_saml_assertion(&xml, &verified_id);
+        assert_eq!(parsed.nameid, "user");
+        assert_eq!(parsed.email, "alice@example.com");
 
         // 攻擊情境：在合法 Assertion 前插入未簽章的偽造 Assertion（含 victim email）
         let fake = r##"<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="FAKE" IssueInstant="2026-01-01T00:00:00Z" Version="2.0">
@@ -3141,12 +3664,155 @@ l+NfNPn+/QtqG8zH7EMYmpZXIs73VuJNMfiEetmybpfnAQ==
         let verified_id_w = verify_saml_digest(&wrapped, &signed_info_w).expect("digest 應通過");
         assert_eq!(verified_id_w, "a1b2c3");
         // 關鍵：解析只取被驗證的 Assertion，偽造的 victim email 必須被忽略
-        let (nameid_w, email_w) = parse_saml_assertion(&wrapped, &verified_id_w);
-        assert_eq!(nameid_w, "user", "不得取到偽造 Assertion 的 NameID");
+        let parsed_w = parse_saml_assertion(&wrapped, &verified_id_w);
+        assert_eq!(parsed_w.nameid, "user", "不得取到偽造 Assertion 的 NameID");
         assert_eq!(
-            email_w, "alice@example.com",
+            parsed_w.email, "alice@example.com",
             "不得取到偽造 Assertion 的 email"
         );
+    }
+
+    fn saml_meta_xml(
+        in_response_to: &str,
+        issuer: &str,
+        audience: &str,
+        not_on_or_after_secs_from_now: i64,
+    ) -> String {
+        let fmt = |dt: time::OffsetDateTime| {
+            dt.format(&time::format_description::well_known::Rfc3339)
+                .expect("format time")
+        };
+        let now = time::OffsetDateTime::now_utc();
+        let expiry = fmt(now + time::Duration::seconds(not_on_or_after_secs_from_now));
+        format!(
+            r##"<?xml version="1.0" encoding="UTF-8"?>
+<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" ID="r1" Version="2.0" IssueInstant="2026-01-01T00:00:00Z" Destination="https://sp.example.com/api/saml/acs" InResponseTo="{in_response_to}">
+  <saml:Issuer xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion">{issuer}</saml:Issuer>
+  <saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="a1b2c3" IssueInstant="2026-01-01T00:00:00Z" Version="2.0">
+    <saml:Issuer>{issuer}</saml:Issuer>
+    <saml:Subject><saml:NameID>user</saml:NameID>
+      <saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer">
+        <saml:SubjectConfirmationData NotOnOrAfter="{expiry}" Recipient="https://sp.example.com/api/saml/acs" InResponseTo="{in_response_to}"/>
+      </saml:SubjectConfirmation>
+    </saml:Subject>
+    <saml:Conditions NotOnOrAfter="{expiry}">
+      <saml:AudienceRestriction><saml:Audience>{audience}</saml:Audience></saml:AudienceRestriction>
+    </saml:Conditions>
+    <saml:AttributeStatement>
+      <saml:Attribute Name="email"><saml:AttributeValue>alice@example.com</saml:AttributeValue></saml:Attribute>
+    </saml:AttributeStatement>
+  </saml:Assertion>
+</samlp:Response>"##
+        )
+    }
+
+    fn test_saml_full() -> crate::routes::admin_saml::SamlFull {
+        crate::routes::admin_saml::SamlFull {
+            entity_id: "https://sp.example.com".to_string(),
+            idp_entity_id: "https://idp.example.com".to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn saml_meta_validation_accepts_valid_and_rejects_tampered() {
+        let saml = test_saml_full();
+        let acs = "https://sp.example.com/api/saml/acs";
+        // 有效斷言通過
+        let xml = saml_meta_xml(
+            "id-req-1",
+            "https://idp.example.com",
+            "https://sp.example.com",
+            600,
+        );
+        let parsed = parse_saml_assertion(&xml, "a1b2c3");
+        assert_eq!(parsed.meta.assertion_issuer, "https://idp.example.com");
+        assert_eq!(
+            parsed.meta.response_in_response_to.as_deref(),
+            Some("id-req-1")
+        );
+        assert!(validate_saml_meta(&parsed.meta, &saml, "id-req-1", acs).is_ok());
+        // InResponseTo 不符 → 拒絕
+        let xml = saml_meta_xml(
+            "id-other",
+            "https://idp.example.com",
+            "https://sp.example.com",
+            600,
+        );
+        let parsed = parse_saml_assertion(&xml, "a1b2c3");
+        assert!(validate_saml_meta(&parsed.meta, &saml, "id-req-1", acs).is_err());
+        // Issuer 不符 → 拒絕
+        let xml = saml_meta_xml(
+            "id-req-1",
+            "https://evil.example.com",
+            "https://sp.example.com",
+            600,
+        );
+        let parsed = parse_saml_assertion(&xml, "a1b2c3");
+        assert!(validate_saml_meta(&parsed.meta, &saml, "id-req-1", acs).is_err());
+        // Audience 不含 SP → 拒絕
+        let xml = saml_meta_xml(
+            "id-req-1",
+            "https://idp.example.com",
+            "https://other.example.com",
+            600,
+        );
+        let parsed = parse_saml_assertion(&xml, "a1b2c3");
+        assert!(validate_saml_meta(&parsed.meta, &saml, "id-req-1", acs).is_err());
+        // 已過期 → 拒絕
+        let xml = saml_meta_xml(
+            "id-req-1",
+            "https://idp.example.com",
+            "https://sp.example.com",
+            -3600,
+        );
+        let parsed = parse_saml_assertion(&xml, "a1b2c3");
+        assert!(validate_saml_meta(&parsed.meta, &saml, "id-req-1", acs).is_err());
+        // Destination 不符 → 拒絕
+        let xml = saml_meta_xml(
+            "id-req-1",
+            "https://idp.example.com",
+            "https://sp.example.com",
+            600,
+        );
+        let parsed = parse_saml_assertion(&xml, "a1b2c3");
+        assert!(validate_saml_meta(
+            &parsed.meta,
+            &saml,
+            "id-req-1",
+            "https://sp.example.com/other"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn saml_meta_rejects_missing_destination_recipient_and_long_validity() {
+        let saml = test_saml_full();
+        let acs = "https://sp.example.com/api/saml/acs";
+        let base = |not_on_or_after: i64| SamlMeta {
+            response_in_response_to: Some("id-req-1".into()),
+            destination: Some(acs.into()),
+            response_issuer: "https://idp.example.com".into(),
+            assertion_issuer: "https://idp.example.com".into(),
+            not_before: None,
+            not_on_or_after: Some(not_on_or_after),
+            audiences: vec!["https://sp.example.com".into()],
+            subject_not_on_or_after: Some(not_on_or_after),
+            subject_in_response_to: Some("id-req-1".into()),
+            recipient: Some(acs.into()),
+        };
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        assert!(validate_saml_meta(&base(now + 600), &saml, "id-req-1", acs).is_ok());
+        // Destination 缺失 → 拒絕（review2-A N12）
+        let mut m = base(now + 600);
+        m.destination = None;
+        assert!(validate_saml_meta(&m, &saml, "id-req-1", acs).is_err());
+        // Recipient 缺失 → 拒絕（review2-A N12）
+        let mut m = base(now + 600);
+        m.recipient = None;
+        assert!(validate_saml_meta(&m, &saml, "id-req-1", acs).is_err());
+        // 有效期 1 年 → 拒絕（最長 1 小時）
+        assert!(validate_saml_meta(&base(now + 365 * 24 * 3600), &saml, "id-req-1", acs).is_err());
     }
 
     #[test]

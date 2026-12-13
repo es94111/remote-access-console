@@ -39,6 +39,22 @@ spec:
       storage: 1Gi
 ---
 apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: recordings-data
+  namespace: rustdesk
+spec:
+  # review3-D R3-N2：錄影目錄 /data/recordings。API 以 readOnlyRootFilesystem
+  # 執行，未掛 volume 時 set_settings 啟用錄影會因 create_dir_all 失敗而
+  # 直接報錯，錄影功能在 GKE 上無法啟用；故錄影必須有自己的 PVC。
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: standard-rwo
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: v1
 kind: Service
 metadata:
   name: mysql
@@ -69,10 +85,13 @@ spec:
         app: mysql
     spec:
       terminationGracePeriodSeconds: 60
+      # 未加 runAsNonRoot / securityContext：官方 MySQL 映像 entrypoint
+      # 需以 root 初始化資料目錄後再降權為 mysql 使用者，強制非 root 會
+      # 導致首次啟動失敗；待第二輪以 --user=mysql 方式驗證後再收斂。
       containers:
         - name: mysql
           image: mysql:8.4.13.1
-          imagePullPolicy: IfNotPresent
+          imagePullPolicy: Always
           args:
             - --character-set-server=utf8mb4
             - --collation-server=utf8mb4_unicode_ci
@@ -110,7 +129,7 @@ spec:
               command:
                 - sh
                 - -c
-                - mysqladmin ping -h 127.0.0.1 -u root --password="$MYSQL_ROOT_PASSWORD"
+                - MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysqladmin ping -h 127.0.0.1 -u root
             periodSeconds: 5
             failureThreshold: 30
           readinessProbe:
@@ -118,7 +137,7 @@ spec:
               command:
                 - sh
                 - -c
-                - mysqladmin ping -h 127.0.0.1 -u root --password="$MYSQL_ROOT_PASSWORD"
+                - MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysqladmin ping -h 127.0.0.1 -u root
             periodSeconds: 10
             timeoutSeconds: 5
             failureThreshold: 3
@@ -127,7 +146,7 @@ spec:
               command:
                 - sh
                 - -c
-                - mysqladmin ping -h 127.0.0.1 -u root --password="$MYSQL_ROOT_PASSWORD"
+                - MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysqladmin ping -h 127.0.0.1 -u root
             periodSeconds: 20
             timeoutSeconds: 5
             failureThreshold: 3
@@ -177,11 +196,30 @@ spec:
       labels:
         app: api
     spec:
+      # 非 root 執行：api 映像為 distroless nonroot（uid 65532）。
+      # readOnlyRootFilesystem：已做程式碼確認（review2-D D-H3）——正式環境
+      # 的暫存寫入皆在 volume 內（錄影 spool 與建置暫存用
+      # NamedTempFile::new_in(目錄)，GeoIP 寫入 mmdb 路徑旁的 .tmp），
+      # 不寫 /tmp 以外 rootfs；另掛 emptyDir /tmp 以防萬一。
+      # 尚未在真實叢集實測，部署後請確認 Pod 正常啟動。
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        # R4-N1：fsGroup 讓全新 PVC（recordings-data、geoip-data）可由
+        # uid 65532 寫入；未設時 kubelet 不會 chown volume 根目錄，錄影
+        # 與 GeoIP 寫入皆會權限被拒。與 deploy/gke-managed/api.yaml 一致。
+        fsGroup: 65532
       containers:
         - name: api
-          # v0.14.1（含 GeoIP 載入／更新支援）；以 manifest digest 鎖定發布內容。
+          # v0.14.1（下方 digest 即 v0.14.1 的已驗證值；review2-D D-M6：
+          # 勿把文字改成新版號卻沿用舊 digest。發版時先查新版 digest 再同步改文字與 digest）。
           image: es94111/rustdesk-api@sha256:eba98144194eaa1a68c83e8af1173ebd25b39d49fc64a724148d6d253f28f6bb
           imagePullPolicy: Always
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           env:
             - name: DATABASE_URL
               valueFrom:
@@ -296,10 +334,22 @@ spec:
           volumeMounts:
             - name: geoip-data
               mountPath: /data/geoip
+            # review3-D R3-N2：錄影目錄（預設 /data/recordings，見
+            # RUSTDESK_RECORDING_DIR）。readOnlyRootFilesystem 下未掛 volume
+            # 時啟用錄影即失敗，故掛 recordings-data PVC。
+            - name: recordings-data
+              mountPath: /data/recordings
+            - name: tmp
+              mountPath: /tmp
       volumes:
         - name: geoip-data
           persistentVolumeClaim:
             claimName: geoip-data
+        - name: recordings-data
+          persistentVolumeClaim:
+            claimName: recordings-data
+        - name: tmp
+          emptyDir: {}
 ---
 apiVersion: v1
 kind: Service
@@ -331,9 +381,22 @@ spec:
     spec:
       containers:
         - name: web
-          # 與 API 同步使用 v0.14.1 的已驗證 manifest digest。
+          # v0.14.1（下方 digest 即 v0.14.1 的已驗證值；review2-D D-M6：
+          # 勿把文字改成新版號卻沿用舊 digest。發版時先查新版 digest 再同步改文字與 digest）。
           image: es94111/rustdesk-web@sha256:3d77b7407cbc9d1dd1907d62d37ed7254c0e0c8ed8ef27ccb34e0752fd393f5e
           imagePullPolicy: Always
+          # nginx master 需 root 綁定 80 埠，故不設 runAsNonRoot；僅降權：
+          # 禁止提權、drop 全部 capabilities 後補回綁定特權埠所需的
+          # NET_BIND_SERVICE，以及 master 把 worker 降為 nginx 使用者所需的
+          # SETUID/SETGID/CHOWN（review2-D N-2：只補 NET_BIND_SERVICE 時
+          # master 無法 setuid，worker 可能被迫以 root 執行或啟動失敗；
+          # 尚未在真實容器實測，部署後請以 `docker exec ps` 確認 worker
+          # 確以 nginx 使用者執行）。
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+              add: ["NET_BIND_SERVICE", "SETUID", "SETGID", "CHOWN"]
           ports:
             - name: http
               containerPort: 80
@@ -377,10 +440,16 @@ spec:
         app: rustdesk-core
     spec:
       terminationGracePeriodSeconds: 30
+      # 未加 runAsNonRoot / securityContext 與 readOnlyRootFilesystem：
+      # rustdesk-server-s6 映像以 s6-overlay 作 PID 1，需 root 初始化且
+      # s6 需寫入 rootfs 內的執行期路徑（如 /run/s6），故 readOnly 在此
+      # 不適用——加了 readOnly 而不另掛 /run 等可寫目錄，Pod 很可能無法
+      # 啟動；收斂須先在真實叢集實測 s6 的寫入路徑，列為已知限制。
+      # 強制非 root 或 drop ALL 可能導致啟動失敗，待第二輪驗證後再收斂。
       containers:
         - name: rustdesk-server
           image: rustdesk/rustdesk-server-s6:1.1.16
-          imagePullPolicy: IfNotPresent
+          imagePullPolicy: Always
           env:
             - name: RELAY
               valueFrom:

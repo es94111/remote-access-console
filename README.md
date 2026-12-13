@@ -69,10 +69,32 @@ cp .env.example .env
 # 2. 啟動所有服務（直接 pull 現成映像檔）
 docker compose up -d
 
-# 3. 存取管理後台
-#    瀏覽器開啟 http://<主機>:8080
-#    使用 .env 中的 ADMIN_USER / ADMIN_PASS 登入
+# 3. 存取管理後台（本機開發）
+#    瀏覽器開啟 http://localhost:8080，使用 .env 中的 ADMIN_USER / ADMIN_PASS 登入
 ```
+
+## 對外存取：TLS 反向代理（Caddy，自動 HTTPS）
+
+api / web 只綁 `127.0.0.1`，不直接對外暴露明文 HTTP（review2-D D-H2）。
+對外提供管理後台時，請用下列 Caddy 疊加檔（自動向 Let's Encrypt 申請憑證）：
+
+```bash
+cp deploy/compose/Caddyfile.example deploy/compose/Caddyfile
+DOMAIN=admin.example.com docker compose -f docker-compose.yml \
+  -f deploy/compose/docker-compose.caddy.yml up -d
+
+# 之後以 https://admin.example.com 開啟管理後台
+```
+
+前置條件：`DOMAIN` 須為已指向本機的公開網域（DNS A/AAAA 紀錄），且 80/443 埠
+可從網際網路連入。流量路徑：瀏覽器 --HTTPS--> Caddy --HTTP--> web:80
+（nginx，含 `/api` 反代與 `/ws/id`、`/ws/relay` 的 WSS 反代）。
+請勿把 `8080`／`21114` 直接暴露到網際網路，也不要把 Compose 的
+`127.0.0.1` 綁定改回 `0.0.0.0` 來「解決」連不上。
+
+升級注意（v0.21.0）：API 改以 uid 65532（nonroot）執行；舊部署升級前請先執行
+`sudo chown -R 65532:65532 ./data/geoip ./data/recordings`（受管部署另含
+`./data/managed-builds`），否則 GeoIP 更新與錄影寫入會因權限失敗。
 
 首次啟動會自動建表並建立系統管理員。
 
@@ -92,7 +114,8 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 2. **ID 伺服器**：填你的 hbbs 主機（如 `hbbs.example.com`）。
 3. **Key**：填入 hbbs 產生的公鑰（`data/hbbs/id_ed25519.pub`）；只有明確以 `-k ""` 關閉金鑰要求時才留空。
 4. **Relay**：可留空（會沿用 ID 伺服器主機）；若另設主機才填 `hbbr.example.com:21117`。
-5. API 伺服器會自動推導為 `http://hbbs.example.com:21114`。
+5. API 伺服器：若經 HTTPS 反代，請明確填入完整 URL（如 `https://api.example.com`）；
+   未填時預設推導為 `http://<hbbs 主機>:21114`（僅本機／內網可用，對外請勿用明文）。
 
 用戶端首次連線會要求帳號密碼登入（即管理後台建立的使用者），登入後即可同步通訊錄。
 
@@ -199,11 +222,11 @@ npm run build # 產出 dist/
 | 變數 | 預設 | 說明 |
 |---|---|---|
 | `DATABASE_URL` | - | MySQL 連線字串（sqlx 格式） |
-| `JWT_SECRET` | change-me | JWT 簽署密鑰，**生產務必更改** |
+| `JWT_SECRET` | 無預設，必填 | JWT 簽署密鑰（請用 `openssl rand -hex 32` 產生至少 32 字元隨機字串） |
 | `ADMIN_USER` | admin | 首次啟動建立的管理員帳號 |
-| `ADMIN_PASS` | admin123 | 首次啟動建立的管理員密碼 |
+| `ADMIN_PASS` | 無預設，必填 | 首次啟動建立的管理員密碼（請設足夠長度的強密碼） |
 | `LISTEN_ADDR` | 0.0.0.0:21114 | API 監聽位址 |
-| `CORS_ORIGIN` | * | 允許的 CORS 來源 |
+| `CORS_ORIGIN` | （空）不開放跨來源 | 允許的 CORS 來源；需跨來源時填單一 origin |
 | `OIDC_REDIRECT_URI` | /api/oauth/callback | OIDC 回呼位址；生產環境請設定為 IdP 已登記的完整 HTTPS URL |
 | `SAML_REDIRECT_URI` | /api/saml/acs | SAML ACS 回呼位址；生產環境請設定為 IdP 已登記的完整 HTTPS URL |
 | `LDAP_URL` | - | LDAP/Active Directory 連線位址（後台未設定時作為 fallback） |

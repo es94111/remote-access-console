@@ -4,6 +4,7 @@
 import argparse
 import json
 from pathlib import Path
+import re
 import subprocess
 
 
@@ -22,10 +23,28 @@ def apply_patch(path, patch):
     git(path, "apply", str(patch))
 
 
+def _validate_source_url(url):
+    """A source URL must be an https://github.com/ URL (B-11, same class as
+    B-10): a leading-dash value would be parsed as a git option by
+    `git remote add` (e.g. --upload-pack=...)."""
+    if not isinstance(url, str) or not url.startswith("https://github.com/"):
+        raise ValueError(f"Invalid source URL: {url!r}")
+
+
+def _validate_revision(revision):
+    """A revision must be a full 40-hex-char commit SHA; anything else (e.g. a
+    leading-dash option such as --upload-pack=...) must never reach git (B-10)."""
+    if not isinstance(revision, str) or re.fullmatch(r"[0-9a-f]{40}", revision) is None:
+        raise ValueError(f"Invalid git revision: {revision!r}")
+
+
 def checkout(kind, target, *, profile="managed"):
     if profile not in ("managed", "ios-controller") or (profile == "ios-controller" and kind != "client"):
         raise ValueError("The iOS controller profile applies to the RustDesk client")
     source = SOURCES[kind]
+    _validate_source_url(source["url"])
+    _validate_revision(source["revision"])
+    _validate_revision(source["hbb_common"])
     target.mkdir(parents=True, exist_ok=False)
     git(target, "init", "-q")
     git(target, "config", "core.autocrlf", "false")

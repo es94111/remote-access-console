@@ -4,6 +4,7 @@
 //! mmdb 由啟動背景 task（main.rs）下載與更新；本模組負責「讀取」與「下載/更新」，
 //! 庫不存在或讀失敗時一律回 `None`，呼叫端自行 fallback。
 
+use std::io::Read as _;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -174,16 +175,21 @@ fn ensure_parent(path: &Path) -> anyhow::Result<()> {
 
 async fn download_maxmind(db_path: &Path, license_key: &str) -> anyhow::Result<()> {
     ensure_parent(db_path)?;
-    let url = format!(
-        "https://download.maxmind.com/geoip/databases/GeoLite2-Country/download?license_key={license_key}&suffix=tar.gz"
-    );
-    let bytes = http_get_bytes(&url, "MaxMind GeoLite2").await?;
+    // B-05：license key 以 query_pairs 編碼，避免 key 含 &、= 等字元時
+    // 拼出畸形 URL（或被截斷／注入額外參數）。
+    let mut url = reqwest::Url::parse(
+        "https://download.maxmind.com/geoip/databases/GeoLite2-Country/download",
+    )?;
+    url.query_pairs_mut()
+        .append_pair("license_key", license_key)
+        .append_pair("suffix", "tar.gz");
+    let bytes = http_get_bytes(url.as_str(), "MaxMind GeoLite2").await?;
     // 解 tar.gz 找到 *.mmdb
     let tar = flate2::read::GzDecoder::new(std::io::Cursor::new(bytes));
     let mut archive = tar::Archive::new(tar);
     let mut found: Option<(PathBuf, Vec<u8>)> = None;
     for entry in archive.entries()? {
-        let mut entry = entry?;
+        let entry = entry?;
         let path = entry.path()?;
         if path.extension().and_then(|e| e.to_str()) == Some("mmdb") {
             let name = path
@@ -192,7 +198,11 @@ async fn download_maxmind(db_path: &Path, license_key: &str) -> anyhow::Result<(
                 .unwrap_or("GeoLite2-Country.mmdb")
                 .to_string();
             let mut buf = Vec::new();
-            std::io::Read::read_to_end(&mut entry, &mut buf)?;
+            // B-02：解壓後的 .mmdb 也設 64 MiB 上限（防 zip 炸彈式膨脹）。
+            std::io::Read::read_to_end(&mut entry.take(MAX_DOWNLOAD_BYTES), &mut buf)?;
+            if buf.len() as u64 >= MAX_DOWNLOAD_BYTES {
+                anyhow::bail!("MaxMind .mmdb 解壓後超過 64 MiB 上限");
+            }
             found = Some((PathBuf::from(name), buf));
             break;
         }
@@ -229,9 +239,18 @@ async fn download_dbip(db_path: &Path) -> anyhow::Result<()> {
     for url in &candidates {
         match http_get_bytes(url, "DB-IP lite").await {
             Ok(bytes) => {
-                let mut gz = flate2::read::GzDecoder::new(std::io::Cursor::new(bytes));
+                let gz = flate2::read::GzDecoder::new(std::io::Cursor::new(bytes));
                 let mut mmdb_bytes = Vec::new();
-                let mmdb_bytes = match std::io::Read::read_to_end(&mut gz, &mut mmdb_bytes) {
+                let mmdb_bytes = match std::io::Read::read_to_end(
+                    &mut gz.take(MAX_DOWNLOAD_BYTES),
+                    &mut mmdb_bytes,
+                ) {
+                    Ok(_) if mmdb_bytes.len() as u64 >= MAX_DOWNLOAD_BYTES => {
+                        let err = anyhow::anyhow!("DB-IP lite 解壓後超過 64 MiB 上限");
+                        tracing::warn!("DB-IP lite 下載內容過大（{url}）：{err}");
+                        last_err = Some(err);
+                        continue;
+                    }
                     Ok(_) => mmdb_bytes,
                     Err(e) => {
                         let err = anyhow::anyhow!("DB-IP lite 解壓失敗：{e}");
@@ -260,24 +279,97 @@ async fn download_dbip(db_path: &Path) -> anyhow::Result<()> {
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("DB-IP lite 所有候選網址皆下載失敗")))
 }
 
+/// GeoIP 資料庫下載／解壓的單檔上限（64 MiB；實際 mmdb 約數 MB）。
+/// B-02：舊版無上限，惡意伺服器回超大回應可把伺服器記憶體／磁碟吃光。
+const MAX_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024;
+
+/// 允許的 GeoIP 下載來源（B-02：重定向白名單——只允許在這兩個官方網域間跳轉，
+/// 防止 DNS／中間人把下載導向任意主機；其他重定向一律停止並視為失敗）。
+const ALLOWED_DOWNLOAD_HOSTS: &[&str] = &["download.maxmind.com", "download.db-ip.com"];
+
 async fn http_get_bytes(url: &str, label: &str) -> anyhow::Result<Vec<u8>> {
+    let parsed =
+        reqwest::Url::parse(url).map_err(|_| anyhow::anyhow!("{label} 下載網址格式無效"))?;
+    if !ALLOWED_DOWNLOAD_HOSTS.contains(&parsed.host_str().unwrap_or_default()) {
+        anyhow::bail!("{label} 下載網址主機不在允許清單內");
+    }
     reject_dns_sinkhole(url, label).await?;
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(120))
         .connect_timeout(std::time::Duration::from_secs(20))
         .user_agent(concat!("rustdesk-server-oss/", env!("CARGO_PKG_VERSION")))
-        .redirect(reqwest::redirect::Policy::limited(5))
+        // R3-05：不使用 reqwest 自訂重定向政策——其 closure 是同步的，
+        // 在裡面做阻塞式 DNS 解析會佔住 Tokio worker thread。改為
+        // Policy::none，由 http_get_bytes 手動跟隨重定向，每一跳以非同步
+        // lookup_host（5 秒逾時）重做白名單 + DNS 檢查（N-03/N-04/N-05
+        // 的語意不變：至多 5 跳、只跟隨 https、逐跳驗證）。
+        .redirect(reqwest::redirect::Policy::none())
         .build()?;
     const MAX_ATTEMPTS: u32 = 3;
+    const MAX_REDIRECTS: u32 = 5;
     let mut last_err: Option<anyhow::Error> = None;
     for attempt in 1..=MAX_ATTEMPTS {
-        match client.get(url).send().await {
+        // 手動跟隨重定向：每一跳先以非同步 DNS 驗證目標，再發下一請求。
+        let mut current_url =
+            reqwest::Url::parse(url).map_err(|_| anyhow::anyhow!("{label} 下載網址格式無效"))?;
+        let mut hops = 0u32;
+        let send_result: Result<reqwest::Response, reqwest::Error> = loop {
+            match client.get(current_url.clone()).send().await {
+                Ok(resp) if resp.status().is_redirection() => {
+                    if hops >= MAX_REDIRECTS {
+                        return Err(anyhow::anyhow!(
+                            "{label} 重定向過多（GeoIP 下載，上限 {MAX_REDIRECTS} 跳）"
+                        ));
+                    }
+                    let Some(location) = resp
+                        .headers()
+                        .get(reqwest::header::LOCATION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string)
+                    else {
+                        break Ok(resp);
+                    };
+                    let next = current_url
+                        .join(&location)
+                        .map_err(|_| anyhow::anyhow!("{label} 重定向目標網址無效"))?;
+                    // N-05：只跟隨 https，拒絕 https→http 降級。
+                    if next.scheme() != "https" {
+                        return Err(anyhow::anyhow!("{label} 重定向到非 https 網址，拒絕下載"));
+                    }
+                    // N-03/N-04：每一跳重做主機白名單 + 非同步 DNS 檢查。
+                    if !redirect_target_is_safe(&next).await {
+                        return Err(anyhow::anyhow!(
+                            "{label} 重定向目標不在允許清單內或 DNS 解析到非公開位址"
+                        ));
+                    }
+                    hops += 1;
+                    current_url = next;
+                }
+                other => break other,
+            }
+        };
+        match send_result {
             Ok(resp) if resp.status().is_success() => {
-                return resp
-                    .bytes()
-                    .await
-                    .map(|bytes| bytes.to_vec())
-                    .map_err(|_| anyhow::anyhow!("{label} 讀取回應失敗"));
+                // 逐塊讀取並累計，超過上限即放棄（防無限大回應吃光記憶體）。
+                let mut buf = Vec::new();
+                let mut total: u64 = 0;
+                let mut resp = resp;
+                loop {
+                    match resp.chunk().await {
+                        Ok(Some(chunk)) => {
+                            total += chunk.len() as u64;
+                            if total > MAX_DOWNLOAD_BYTES {
+                                return Err(anyhow::anyhow!("{label} 下載超過 64 MiB 上限"));
+                            }
+                            buf.extend_from_slice(&chunk);
+                        }
+                        Ok(None) => break,
+                        Err(_) => {
+                            return Err(anyhow::anyhow!("{label} 讀取回應失敗"));
+                        }
+                    }
+                }
+                return Ok(buf);
             }
             Ok(resp) => {
                 let status = resp.status();
@@ -308,8 +400,12 @@ async fn http_get_bytes(url: &str, label: &str) -> anyhow::Result<Vec<u8>> {
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("{label} 下載失敗")))
 }
 
-/// 企業 DNS／廣告攔截器常以 `0.0.0.0` 或 `::` 回應被封鎖的下載網域。
-/// 先辨識這個情況，讓管理後台得到可處理的錯誤，而非等到連線失敗或 proxy 逾時。
+/// 下載前檢查 DNS 解析結果：任一解析到的位址若為非公開位址
+/// （0.0.0.0／::、loopback、private、link-local，含 IPv4-mapped IPv6），
+/// 即拒絕下載。舊版只擋「全部皆為 unspecified」的情況，DNS 混雜回應
+/// （一個公開 IP + 一個內網 IP）仍可能連到內網（SSRF）。
+/// 企業 DNS／廣告攔截器常以 0.0.0.0 或 :: 回應被封鎖的下載網域，
+/// 此檢查也會擋下該情況並給出可處理的錯誤。
 async fn reject_dns_sinkhole(url: &str, label: &str) -> anyhow::Result<()> {
     let parsed =
         reqwest::Url::parse(url).map_err(|_| anyhow::anyhow!("{label} 下載網址格式無效"))?;
@@ -318,23 +414,117 @@ async fn reject_dns_sinkhole(url: &str, label: &str) -> anyhow::Result<()> {
         .ok_or_else(|| anyhow::anyhow!("{label} 下載網址缺少主機名稱"))?
         .to_owned();
     let port = parsed.port_or_known_default().unwrap_or(443);
-    let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
-        .await
+    // R4-02：與重定向跳的 DNS 檢查一致加 5 秒逾時；逾時視為解析失敗，
+    // 避免背景 GeoIP 更新任務被作業系統 resolver 拖住數十秒。
+    let lookup = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::net::lookup_host((host.as_str(), port)),
+    )
+    .await;
+    let Ok(addresses_iter) = lookup else {
+        anyhow::bail!("{label} DNS 解析逾時（{host}）");
+    };
+    let addresses: Vec<SocketAddr> = addresses_iter
         .map_err(|_| anyhow::anyhow!("{label} DNS 解析失敗（{host}）"))?
         .collect();
-    if dns_resolves_only_to_unspecified(&addresses) {
+    if addresses.is_empty() {
+        anyhow::bail!("{label} DNS 無解析結果（{host}）");
+    }
+    if let Some(bad) = addresses.iter().find(|a| ip_is_non_public(a.ip())) {
         anyhow::bail!(
-            "{label} DNS 將 {host} 解析為 0.0.0.0／::；請在 DNS 或廣告攔截器 allowlist 此網域，或改用備援來源"
+            "{label} DNS 將 {host} 解析到非公開位址 {}；請在 DNS 或廣告攔截器 allowlist 此網域，或改用備援來源",
+            bad.ip()
         );
     }
     Ok(())
 }
 
-fn dns_resolves_only_to_unspecified(addresses: &[SocketAddr]) -> bool {
-    !addresses.is_empty()
-        && addresses
-            .iter()
-            .all(|address| address.ip().is_unspecified())
+/// 重定向目標是否安全（R3-05：非同步 DNS 檢查，供手動重定向跟隨使用）。
+/// 條件：主機在白名單內、DNS 解析有結果且任一結果皆為公開 IP；DNS 查詢
+/// 以 tokio lookup_host 執行並加 5 秒逾時，不阻塞 Tokio worker。
+/// 限制：DNS 解析與 reqwest 實際連線是兩次獨立查詢，期間 DNS 變更仍有
+/// TOCTOU；徹底消除需在傳輸層攔截，列為後續。
+/// review2-B R-02 實測（2026-12-13）：DB-IP 當月檔回 200、0 跳轉、同 host；
+/// MaxMind 無有效 key 時回 401、未見跳轉（有效 key 的跳轉鏈未驗證，
+/// 若上游改跳 CDN host，下載會 fail-closed 失敗並寫日誌，見 CONSOLIDATED）。
+async fn redirect_target_is_safe(url: &reqwest::Url) -> bool {
+    if !redirect_target_url_allowed(url) {
+        return false;
+    }
+    let host = match url.host_str() {
+        Some(host) => host.to_string(),
+        None => return false,
+    };
+    let port = url.port_or_known_default().unwrap_or(443);
+    let lookup = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::net::lookup_host((host.as_str(), port)),
+    )
+    .await;
+    let Ok(Ok(addrs)) = lookup else {
+        return false;
+    };
+    let mut any = false;
+    for addr in addrs {
+        any = true;
+        if ip_is_non_public(addr.ip()) {
+            return false;
+        }
+    }
+    any
+}
+
+/// 重定向目標 URL 的純檢查（不做 DNS）：https 且主機在白名單內。
+/// 可單元測試；DNS 部分由 redirect_target_is_safe 另行驗證。
+fn redirect_target_url_allowed(url: &reqwest::Url) -> bool {
+    if url.scheme() != "https" {
+        return false;
+    }
+    match url.host_str() {
+        Some(host) => ALLOWED_DOWNLOAD_HOSTS.contains(&host),
+        None => false,
+    }
+}
+
+/// 是否為非公開 IP（含 IPv4-mapped IPv6 轉回 IPv4 後的判斷）。
+fn ip_is_non_public(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_unspecified()
+                || v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                // R3-06：0.0.0.0/8「本網」位址（0.1.2.3 等）亦為非公開；
+                // 舊版 is_unspecified() 只擋 0.0.0.0 本身。
+                || v4.octets()[0] == 0
+                // review2-B N-06：CGNAT 100.64.0.0/10（實務上常是內網閘道）；
+                // Ipv4Addr::is_shared / is_benchmarking 在 stable Rust 仍不穩定，
+                // 故以位元組手動判斷（與舊版 198.18 手動檢查同款）。
+                || (v4.octets()[0] == 100 && (64..=127).contains(&v4.octets()[1]))
+                // 198.18.0.0/15 benchmarking
+                || (v4.octets()[0] == 198 && (v4.octets()[1] & 0xfe) == 0x12)
+                // 文件用 TEST-NET（192.0.2/24、198.51.100/24、203.0.113/24）
+                // 與 192.0.0.0/24：非公開可路由位址，一律視為非公開。
+                || (v4.octets()[0] == 192 && v4.octets()[1] == 0)
+                || (v4.octets()[0] == 198 && v4.octets()[1] == 51 && v4.octets()[2] == 100)
+                || (v4.octets()[0] == 203 && v4.octets()[1] == 0 && v4.octets()[2] == 113)
+                // 240.0.0.0/4 reserved
+                || v4.octets()[0] >= 240
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return ip_is_non_public(IpAddr::V4(v4));
+            }
+            v6.is_unspecified()
+                || v6.is_loopback()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+                || v6.is_multicast()
+        }
+    }
 }
 
 /// 先寫暫存檔、驗證為可讀 mmdb，再 rename，避免下載到一半或壞檔覆蓋既有資料庫。
@@ -351,19 +541,62 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::dns_resolves_only_to_unspecified;
-    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+    use super::ip_is_non_public;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     #[test]
-    fn detects_dns_sinkhole_only_when_all_answers_are_unspecified() {
-        assert!(dns_resolves_only_to_unspecified(&[
-            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 443)),
-            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 443)),
-        ]));
-        assert!(!dns_resolves_only_to_unspecified(&[SocketAddr::from((
-            Ipv4Addr::new(203, 0, 113, 10),
-            443,
-        ))]));
-        assert!(!dns_resolves_only_to_unspecified(&[]));
+    fn non_public_ip_detection() {
+        // 公開 IP 通過（review2-B N-06：舊版把文件用段 203.0.113.10 當公開
+        // 案例，語義誤導；改用真實公開 IP 8.8.8.8）
+        assert!(!ip_is_non_public(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
+        // 文件用 TEST-NET、CGNAT、benchmarking 皆擋下
+        assert!(ip_is_non_public(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10))));
+        assert!(ip_is_non_public(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))));
+        assert!(ip_is_non_public(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1))));
+        assert!(ip_is_non_public(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))));
+        assert!(ip_is_non_public(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1))));
+        // unspecified / loopback / private / link-local 擋下
+        assert!(ip_is_non_public(IpAddr::V4(Ipv4Addr::UNSPECIFIED)));
+        assert!(ip_is_non_public(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert!(ip_is_non_public(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))));
+        assert!(ip_is_non_public(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
+        assert!(ip_is_non_public(IpAddr::V4(Ipv4Addr::new(169, 254, 1, 1))));
+        assert!(ip_is_non_public(IpAddr::V6(Ipv6Addr::UNSPECIFIED)));
+        assert!(ip_is_non_public(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        // IPv4-mapped IPv6（::ffff:10.0.0.1）也要擋
+        assert!(ip_is_non_public(IpAddr::V6(Ipv6Addr::from([
+            0, 0, 0, 0, 0, 0xffff, 0x0a00, 0x0001
+        ]))));
+        // R3-06：0.0.0.0/8「本網」位址（不只 0.0.0.0 本身）皆為非公開
+        assert!(ip_is_non_public(IpAddr::V4(Ipv4Addr::new(0, 1, 2, 3))));
+        assert!(ip_is_non_public(IpAddr::V4(Ipv4Addr::new(
+            0, 255, 255, 255
+        ))));
+    }
+
+    /// N-12（部分）：GeoIP 重定向政策的純 URL 檢查——https 白名單主機
+    /// 通過，http 降級與白名單外主機拒絕。DNS 部分（redirect_target_is_safe
+    /// 的解析分支）需真實 DNS，不在單元測試覆蓋。
+    #[test]
+    fn redirect_policy_url_check() {
+        use super::redirect_target_url_allowed;
+        let ok = reqwest::Url::parse(
+            "https://download.maxmind.com/geoip/databases/GeoLite2-Country/download?suffix=tar.gz",
+        )
+        .unwrap();
+        assert!(redirect_target_url_allowed(&ok));
+        let ok_dbip = reqwest::Url::parse(
+            "https://download.db-ip.com/free/dbip-country-lite-2026-01.mmdb.gz",
+        )
+        .unwrap();
+        assert!(redirect_target_url_allowed(&ok_dbip));
+        // http 降級拒絕
+        let http = reqwest::Url::parse("http://download.maxmind.com/geoip/databases/x").unwrap();
+        assert!(!redirect_target_url_allowed(&http));
+        // 白名單外主機拒絕（含子網域仿冒）
+        let evil = reqwest::Url::parse("https://download.maxmind.com.evil.com/x").unwrap();
+        assert!(!redirect_target_url_allowed(&evil));
+        let other = reqwest::Url::parse("https://example.com/x").unwrap();
+        assert!(!redirect_target_url_allowed(&other));
     }
 }

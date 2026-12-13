@@ -110,6 +110,10 @@ pub async fn set_oidc_config(
     Json(body): Json<OidcConfigSetReq>,
 ) -> Result<Json<Value>, ApiError> {
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "oidc:update").await?;
+    // A-H10：OIDC 設定僅限真正管理員（可換 IdP 接管非管理員帳號）。
+    if !user.0.is_admin {
+        return Err(ApiError::forbidden("Admin permission required"));
+    }
     set_setting(&state.pool, K_ENABLED, &body.oidc_enabled.to_string()).await?;
     set_setting(&state.pool, K_ISSUER, body.oidc_issuer.trim()).await?;
     set_setting(&state.pool, K_CLIENT_ID, body.oidc_client_id.trim()).await?;
@@ -137,6 +141,9 @@ pub async fn test_oidc(
     user: ConsoleUser,
 ) -> Result<Json<Value>, ApiError> {
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "oidc:update").await?;
+    if !user.0.is_admin {
+        return Err(ApiError::forbidden("Admin permission required"));
+    }
     let cfg = OidcFull::load(&state.pool).await;
     if cfg.issuer.trim().is_empty() {
         return Err(ApiError::bad_request("OIDC issuer 尚未設定"));

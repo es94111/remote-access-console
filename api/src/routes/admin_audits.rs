@@ -307,5 +307,14 @@ pub async fn set_note(
     if res.rows_affected() == 0 {
         return Err(ApiError::not_found("日誌不存在"));
     }
+    // E-13：備註本身也是審計證據——改動備註要留下紀錄（不含備註內容，避免
+    // 敏感資訊進日誌），否則可悄悄改寫審計軌跡。
+    super::log_console(
+        &state.pool,
+        session.sub,
+        "audit_note_update",
+        &format!("更新審計日誌 {id} 的備註"),
+    )
+    .await;
     Ok(Json(json!({ "id": id, "note": body.note })))
 }

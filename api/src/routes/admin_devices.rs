@@ -274,15 +274,16 @@ pub async fn assign_device_group(
         .require_perm(&state.pool, "devices:update_group")
         .await?;
     session.require_device_in_scope(&state.pool, &guid).await?;
+    // E-09：目標群組須在管理範圍內（舊版只驗設備範圍，範圍外管理員
+    // 可把任意設備移進自己管不到的群組，藉此脫離管轄或混入他人群組）。
     let group_id: Option<i64> = if body.group_guid.is_empty() {
         None
     } else {
-        let g: (i64,) = sqlx::query_as("SELECT id FROM device_groups WHERE guid = ?")
-            .bind(&body.group_guid)
-            .fetch_optional(&state.pool)
-            .await?
-            .ok_or_else(|| ApiError::not_found("設備群組不存在"))?;
-        Some(g.0)
+        Some(
+            session
+                .require_device_group_in_scope(&state.pool, &body.group_guid)
+                .await?,
+        )
     };
     let res = sqlx::query("UPDATE devices SET device_group_id = ? WHERE guid = ?")
         .bind(group_id)
@@ -317,7 +318,8 @@ pub async fn device_history(
     axum::extract::Query(query): axum::extract::Query<HistoryQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let _ = session.require_perm(&state.pool, "devices:list").await?;
-    // guid → device_id；不存在則回空
+    // E-11：不存在與範圍外統一回 404（舊版不存在回 200 空陣列、範圍外回
+    // 403，狀態碼差異會洩漏設備是否存在）。
     let device_id: Option<i64> =
         sqlx::query_as::<_, (i64,)>("SELECT id FROM devices WHERE guid = ?")
             .bind(&guid)
@@ -325,7 +327,7 @@ pub async fn device_history(
             .await?
             .map(|(id,)| id);
     let Some(device_id) = device_id else {
-        return Ok(Json(json!({ "logs": [] })));
+        return Err(ApiError::not_found("設備不存在"));
     };
 
     // 安全：非管理員只能看自己範圍內的設備歷史（與 list_devices 相同的範圍條件）。
@@ -369,7 +371,7 @@ pub async fn device_history(
             q = q.bind(*b);
         }
         if q.fetch_optional(&state.pool).await?.is_none() {
-            return Err(ApiError::forbidden("Insufficient permission"));
+            return Err(ApiError::not_found("設備不存在"));
         }
     }
     let limit = query.limit.unwrap_or(100).clamp(1, HISTORY_MAX_LIMIT);

@@ -40,6 +40,7 @@ async fn test_app_with(configure: impl FnOnce(&mut Config)) -> axum::Router {
         geoip_db_path: "/tmp/test-geolite.mmdb".into(),
         maxmind_license_key: "".into(),
         geoip_source: "auto".into(),
+        secret_encryption_key: None,
         saml_redirect_uri: "/api/saml/acs".into(),
         core_token: None,
         build_token: None,
@@ -1883,6 +1884,53 @@ async fn other_switches_and_deployment_preset() {
     assert_eq!(ab_peers["peers"][0]["tags"][0], "managed");
 }
 
+/// R4-N1：`clear_password=true` 與新密碼並存送出時回 400，且四個非密碼
+/// 欄位（通訊錄名稱／標籤／別名／備註）皆不變、已設密碼亦未被清除——
+/// 400 檢查必須在任何寫入之前，不得留下部分寫入。
+#[tokio::test]
+async fn deployment_preset_conflicting_password_and_clear_is_rejected_without_writing() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+    let (s1, preset) = post_json(
+        &app,
+        "/api/admin/settings/deployment-preset",
+        Some(&admin),
+        json!({
+            "address_book_name":"Before",
+            "tag":"before-tag",
+            "alias":"Before PC",
+            "password":"before-secret",
+            "note":"before-note"
+        }),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK, "{preset}");
+
+    let (s2, err) = post_json(
+        &app,
+        "/api/admin/settings/deployment-preset",
+        Some(&admin),
+        json!({
+            "address_book_name":"After",
+            "tag":"after-tag",
+            "alias":"After PC",
+            "password":"new-secret",
+            "clear_password":true,
+            "note":"after-note"
+        }),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::BAD_REQUEST, "{err}");
+
+    let (s3, current) = get_json(&app, "/api/admin/settings/deployment-preset", Some(&admin)).await;
+    assert_eq!(s3, StatusCode::OK, "{current}");
+    assert_eq!(current["address_book_name"], "Before");
+    assert_eq!(current["tag"], "before-tag");
+    assert_eq!(current["alias"], "Before PC");
+    assert_eq!(current["note"], "before-note");
+    assert_eq!(current["has_password"], true, "已設密碼不得因 400 被清除");
+}
+
 /// 用戶端 `--assign`：以 API token（Bearer）指派 user/strategy/device_group/note/device_username。
 #[tokio::test]
 async fn devices_cli_assign_with_api_token() {
@@ -2135,6 +2183,168 @@ async fn address_book_password_roundtrip() {
     // 管理員自己的通訊錄不會出現在 shared（owner_user_id 相同），改查 all
     let (_, all) = get_json(&app, "/api/admin/ab/all", Some(&admin)).await;
     assert_eq!(all[0]["guid"], guid);
+}
+
+/// R3-N3：R2-N4（唯讀不回設備連線密碼）的 handler 層級測試。純函式
+/// `strip_peer_credentials_from_blob` 已有單元測試，但三個端點的接線
+///（peers／client_peers／list_peers／list_trash）需在真實路由上驗證：
+/// level 1 呼叫三端點皆不回 `password`/`hash`（含回收站），level 2 仍保留；
+/// `list_trash` 對 level 1 回 403。需 MySQL（TEST_DATABASE_URL），本地無
+/// DB 時由 CI 執行。
+#[tokio::test]
+async fn address_book_readonly_level_hides_peer_passwords() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+    // 管理員個人通訊錄：一個帶密碼的聯絡人刪進回收站，一個留在通訊錄內。
+    let (s0, _) = post_json(&app, "/api/ab/get", Some(&admin), json!({})).await;
+    assert_eq!(s0, StatusCode::OK);
+    let (_, profiles) = get_json(&app, "/api/admin/ab/all", Some(&admin)).await;
+    let guid = profiles[0]["guid"].as_str().unwrap().to_string();
+    let (s1, added) = post_json(
+        &app,
+        &format!("/api/ab/peer/add/{guid}"),
+        Some(&admin),
+        json!({"peer_id":"secret-peer","alias":"Secret","password":"peer-secret","hash":"peer-hash"}),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK, "{added}");
+    let (s2, deleted) = delete_json_body(
+        &app,
+        &format!("/api/ab/peer/{guid}"),
+        Some(&admin),
+        json!({"peer_id":"secret-peer"}),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK, "{deleted}");
+    let (s3, kept) = post_json(
+        &app,
+        &format!("/api/ab/peer/add/{guid}"),
+        Some(&admin),
+        json!({"peer_id":"kept-peer","alias":"Kept","password":"kept-secret","hash":"kept-hash"}),
+    )
+    .await;
+    assert_eq!(s3, StatusCode::OK, "{kept}");
+
+    // 兩個一般使用者：reader（read，level 1）、writer（write，level 2）。
+    create_user(&app, &admin, "ab-reader", "password123").await;
+    create_user(&app, &admin, "ab-writer", "password123").await;
+    for (name, perm) in [("ab-reader", "read"), ("ab-writer", "write")] {
+        let (s, shared) = post_json(
+            &app,
+            &format!("/api/admin/ab/{guid}/share"),
+            Some(&admin),
+            json!({"share_type":"user","target":name,"perm":perm}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{shared}");
+    }
+    let login_as = async |name: &str| -> String {
+        let (_, v) = post_json(
+            &app,
+            "/api/admin/login",
+            None,
+            json!({"username":name,"password":"password123"}),
+        )
+        .await;
+        v["access_token"].as_str().unwrap().to_string()
+    };
+    let reader = login_as("ab-reader").await;
+    let writer = login_as("ab-writer").await;
+
+    // level 1：三端點皆不回 password／hash（含回收站）。
+    let (s, profiles) = get_json(&app, "/api/ab/peers", Some(&reader)).await;
+    assert_eq!(s, StatusCode::OK, "{profiles}");
+    let profile = profiles["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["ab_guid"] == guid)
+        .expect("唯讀使用者應看到共享通訊錄");
+    assert!(
+        profile["data"]["peers"][0].get("password").is_none(),
+        "舊版端點不得回 password"
+    );
+    assert!(
+        profile["data"]["peers"][0].get("hash").is_none(),
+        "舊版端點不得回 hash"
+    );
+    assert!(
+        profile["data"]["trash"][0].get("password").is_none(),
+        "舊版端點回收站不得回 password"
+    );
+    assert!(
+        profile["data"]["trash"][0].get("hash").is_none(),
+        "舊版端點回收站不得回 hash"
+    );
+
+    let (s, client_peers) = post_json(
+        &app,
+        &format!("/api/ab/peers?ab={guid}"),
+        Some(&reader),
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{client_peers}");
+    assert!(
+        client_peers["data"][0].get("password").is_none(),
+        "client 端點不得回 password"
+    );
+    assert!(
+        client_peers["data"][0].get("hash").is_none(),
+        "client 端點不得回 hash"
+    );
+
+    let (s, peers) = get_json(&app, &format!("/api/ab/peers/{guid}"), Some(&reader)).await;
+    assert_eq!(s, StatusCode::OK, "{peers}");
+    assert!(
+        peers["peers"][0].get("password").is_none(),
+        "list_peers 不得回 password"
+    );
+    assert!(
+        peers["peers"][0].get("hash").is_none(),
+        "list_peers 不得回 hash"
+    );
+
+    let (s, trash) = get_json(&app, &format!("/api/ab/{guid}/trash"), Some(&reader)).await;
+    assert_eq!(
+        s,
+        StatusCode::FORBIDDEN,
+        "list_trash 對 level 1 應回 403：{trash}"
+    );
+
+    // level 2：三端點仍保留 password／hash（用戶端連線需要）。
+    let (_, profiles) = get_json(&app, "/api/ab/peers", Some(&writer)).await;
+    let profile = profiles["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["ab_guid"] == guid)
+        .unwrap();
+    assert_eq!(profile["data"]["peers"][0]["password"], "kept-secret");
+    assert_eq!(profile["data"]["peers"][0]["hash"], "kept-hash");
+    assert_eq!(profile["data"]["trash"][0]["password"], "peer-secret");
+    // R4-N3：與 level 1／管理員段對稱，level 2 回收站亦斷言 hash。
+    assert_eq!(profile["data"]["trash"][0]["hash"], "peer-hash");
+
+    let (_, client_peers) = post_json(
+        &app,
+        &format!("/api/ab/peers?ab={guid}"),
+        Some(&writer),
+        json!({}),
+    )
+    .await;
+    assert_eq!(client_peers["data"][0]["password"], "kept-secret");
+    assert_eq!(client_peers["data"][0]["hash"], "kept-hash");
+
+    let (_, peers) = get_json(&app, &format!("/api/ab/peers/{guid}"), Some(&writer)).await;
+    assert_eq!(peers["peers"][0]["password"], "kept-secret");
+    assert_eq!(peers["peers"][0]["hash"], "kept-hash");
+
+    // 管理員（level 3）看回收站仍保留密碼。
+    let (s, trash) = get_json(&app, &format!("/api/ab/{guid}/trash"), Some(&admin)).await;
+    assert_eq!(s, StatusCode::OK, "{trash}");
+    assert_eq!(trash["peers"][0]["password"], "peer-secret");
+    assert_eq!(trash["peers"][0]["hash"], "peer-hash");
 }
 
 /// 設備群組存取權限：可新增/移除規則，且授權使用者可看到該群組設備。

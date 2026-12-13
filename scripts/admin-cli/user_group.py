@@ -12,6 +12,7 @@
 
 import argparse
 import sys
+from urllib.parse import quote
 
 from lib import CliError, add_common_args, find_guid, out_json, request, require_token
 
@@ -38,7 +39,7 @@ def cmd_delete(args):
     require_token(args)
     data = api(args, "/api/admin/groups/users")
     gid = find_guid(data if isinstance(data, list) else [], "使用者群組", args.name)
-    out_json(api(args, f"/api/admin/groups/users/{gid}", "DELETE"), args)
+    out_json(api(args, f"/api/admin/groups/users/{quote(gid, safe="")}", "DELETE"), args)
 
 
 def cmd_access_list(args):

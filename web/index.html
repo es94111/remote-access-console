@@ -6,13 +6,7 @@
     <meta name="color-scheme" content="light dark" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <title>RustDesk Server 管理後台</title>
-    <script>
-      // 在 CSS/JS bundle 載入前套用主題，避免深色使用者看到白底閃爍
-      try {
-        var t = localStorage.getItem('rustdesk-admin-theme');
-        if (t === 'light' || t === 'dark') document.documentElement.setAttribute('data-theme', t);
-      } catch (e) {}
-    </script>
+    <script src="/theme.js"></script>
   </head>
   <body>
     <div id="root"></div>

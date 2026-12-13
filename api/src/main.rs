@@ -1,3 +1,4 @@
+use axum::http::{header, Method};
 use rustdesk_api::config::Config;
 use rustdesk_api::db;
 use rustdesk_api::geoip;
@@ -7,7 +8,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowHeaders, AllowMethods, AllowOrigin, Any, CorsLayer};
 use tower_http::trace::TraceLayer;
 
 const HEALTHCHECK_URL: &str = "http://127.0.0.1:21114/api/health";
@@ -55,6 +56,21 @@ async fn run_server() -> anyhow::Result<()> {
     let cfg = Config::from_env()?;
     let pool = db::init_pool(&cfg).await?;
     let state = AppState::new(pool.clone(), cfg.clone());
+    // review2-A N4：啟動時一次性把 DB 內既有明文 TOTP／設定密鑰重加密。
+    // 須在 AppState::new（設定加密金鑰）之後、開始服務之前執行。
+    // 遷移失敗的列保持原值（其明文讀取已改為 fail-closed 回空），
+    // 管理員須依 release note 重新設定、使用者須重新綁定 TOTP。
+    {
+        let (migrated, failed) = rustdesk_api::secret::migrate_legacy_secrets(&pool).await;
+        if migrated > 0 {
+            tracing::info!("已將 {migrated} 筆舊版明文密鑰重加密儲存");
+        }
+        if failed > 0 {
+            tracing::warn!(
+                "{failed} 筆舊版明文密鑰重加密失敗：該密鑰將視為無效，請管理員重新設定、使用者重新綁定 TOTP"
+            );
+        }
+    }
     tokio::spawn(rustdesk_api::routes::admin_relay::probe_loop(state.clone()));
     tokio::spawn(rustdesk_api::routes::recordings::maintenance_loop(
         state.clone(),
@@ -133,20 +149,45 @@ async fn run_server() -> anyhow::Result<()> {
         });
     }
 
+    // CORS：方法與標頭只放行最小白名單。CORS_ORIGIN 解析失敗時啟動失敗
+    // （fail-closed），絕不靜默退回 "*"（舊寫法會把錯誤設定變成最寬鬆設定）。
     let cors = if cfg.cors_origin == "*" {
         CorsLayer::new()
             .allow_origin(Any)
-            .allow_methods(Any)
-            .allow_headers(Any)
+            .allow_methods(AllowMethods::list([
+                Method::GET,
+                Method::POST,
+                Method::PUT,
+                Method::PATCH,
+                Method::DELETE,
+            ]))
+            .allow_headers(AllowHeaders::list([
+                header::CONTENT_TYPE,
+                header::AUTHORIZATION,
+            ]))
     } else {
-        let origin = tower_http::cors::AllowOrigin::list(vec![cfg
+        let origin = cfg
             .cors_origin
             .parse::<axum::http::HeaderValue>()
-            .unwrap_or(axum::http::HeaderValue::from_static("*"))]);
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "CORS_ORIGIN 解析失敗（值：{:?}）：請設為單一合法 origin 或 \"*\"",
+                    cfg.cors_origin
+                )
+            })?;
         CorsLayer::new()
-            .allow_origin(origin)
-            .allow_methods(Any)
-            .allow_headers(Any)
+            .allow_origin(AllowOrigin::list(vec![origin]))
+            .allow_methods(AllowMethods::list([
+                Method::GET,
+                Method::POST,
+                Method::PUT,
+                Method::PATCH,
+                Method::DELETE,
+            ]))
+            .allow_headers(AllowHeaders::list([
+                header::CONTENT_TYPE,
+                header::AUTHORIZATION,
+            ]))
     };
 
     // 組裝路由：管理端點 + 用戶端端點

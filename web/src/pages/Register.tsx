@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import Icon from '../components/Icon';
 import { Alert } from '../components/Feedback';
@@ -6,7 +6,14 @@ import { Field, SubmitButton } from '../components/Form';
 
 export default function Register() {
   const [params] = useSearchParams();
-  const token = params.get('token') || '';
+  // 邀請碼只保留在 state：進頁即用 history.replaceState 把 `?token=` 從網址
+  // 清掉，避免殘留於瀏覽器歷史紀錄、書籤與伺服器 access log（見 C-07）。
+  const [token] = useState(() => params.get('token') || '');
+  useEffect(() => {
+    if (window.location.search.includes('token=')) {
+      window.history.replaceState(null, '', window.location.pathname);
+    }
+  }, []);
   const [name, setName] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');

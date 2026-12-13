@@ -161,10 +161,23 @@ pub async fn set_ldap_config(
     Json(body): Json<LdapConfigSetReq>,
 ) -> Result<Json<Value>, ApiError> {
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "ldap:update").await?;
+    // A-H10：LDAP 設定僅限真正管理員（可換 IdP 指到攻擊者伺服器接管帳號）。
+    if !user.0.is_admin {
+        return Err(ApiError::forbidden("Admin permission required"));
+    }
     let current = LdapFull::load(&state.pool).await;
     let starttls = body.ldap_starttls.unwrap_or(current.starttls);
     if starttls && !body.ldap_url.trim().starts_with("ldap://") {
         return Err(ApiError::bad_request("LDAP StartTLS 需使用 ldap:// 位址"));
+    }
+    // A-M6：拒絕明文 LDAP——僅接受 ldaps://，或 ldap:// + 強制 StartTLS。
+    // 否則 service bind 密碼與使用者密碼皆以明文傳輸。
+    let url = body.ldap_url.trim();
+    if !url.is_empty() && !url.starts_with("ldaps://") && !(url.starts_with("ldap://") && starttls)
+    {
+        return Err(ApiError::bad_request(
+            "LDAP 須使用 ldaps:// 或 ldap:// + StartTLS，不接受明文連線",
+        ));
     }
     if let Some(scope) = body.ldap_search_scope.as_deref() {
         if !matches!(scope, "one" | "sub") {
@@ -212,6 +225,9 @@ pub async fn test_ldap(
     user: ConsoleUser,
 ) -> Result<Json<Value>, ApiError> {
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "ldap:update").await?;
+    if !user.0.is_admin {
+        return Err(ApiError::forbidden("Admin permission required"));
+    }
     let cfg = LdapFull::load(&state.pool).await;
     if cfg.url.trim().is_empty() {
         return Err(ApiError::bad_request("LDAP URL 尚未設定"));
@@ -276,6 +292,11 @@ pub(crate) async fn authenticate(
     };
     if existing.is_some() {
         return Ok(existing);
+    }
+    // A-M5：JIT 預設關閉——LDAP 驗證成功也不自動建帳號，需管理員先建帳號
+    // （或開啟 sso_jit_enabled）。回 None 使登入以「使用者名稱或密碼錯誤」拒絕。
+    if !crate::routes::client::sso_jit_enabled(&state.pool).await {
+        return Ok(None);
     }
     let display: String = if display.is_empty() {
         name.to_owned()

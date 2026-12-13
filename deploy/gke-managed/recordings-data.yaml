@@ -1,0 +1,14 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: recordings-data
+  namespace: rustdesk
+spec:
+  # review3-D R3-N2：錄影目錄 /data/recordings。API 以 readOnlyRootFilesystem
+  # 執行，未掛 volume 時 set_settings 啟用錄影會因 create_dir_all 失敗而
+  # 直接報錯，錄影功能無法啟用；故錄影必須有自己的 PVC。
+  accessModes: [ReadWriteOnce]
+  storageClassName: standard-rwo
+  resources:
+    requests:
+      storage: 10Gi

@@ -1,0 +1,29 @@
+name: Dependabot manual review
+
+# Dependabot PR 只跑 CI，由人類審查後手動合併。本檔案刻意不做自動核准與
+# 自動合併：過去的 `gh pr review --approve` + `gh pr merge --auto` 會讓
+# 被污染的依賴在無人查看的情況下進 main，再經 docker-publish 自動發佈
+# （見 D-H1/D-H4）。如需恢復自動合併，必須先加 `gh pr checks --watch`
+# 且要求 CI 全數通過，並經人工核准；且分支保護應要求 PR 通過 CI 與至少
+# 1 人審查。
+on: pull_request_target
+
+permissions:
+  pull-requests: read
+  contents: read
+
+jobs:
+  dependabot:
+    runs-on: ubuntu-latest
+    if: github.actor == 'dependabot[bot]'
+    steps:
+      - name: Fetch metadata
+        id: metadata
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+        with:
+          compat-lookup: true
+
+      - name: Note manual merge required
+        run: |
+          echo "Dependabot ${{ steps.metadata.outputs.update-type }} update detected."
+          echo "CI runs on this PR; a human must review and merge it. Auto-approve and auto-merge are intentionally disabled."

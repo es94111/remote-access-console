@@ -1,18 +1,28 @@
+# 對外存取必須經 TLS 反向代理：api / web 只綁 127.0.0.1，不直接對外暴露。
+# hbbs / hbbr 的明文 WebSocket 埠（21118/21119）不對外映射，Web 用戶端
+# 經 TLS 反代的 /ws/id、/ws/relay（WSS）進入（見 web/nginx.conf）。
 services:
   # 官方 hbbs（ID / rendezvous 伺服器）：負責用戶端 ID 註冊與打洞，不碰帳號/通訊錄
   hbbs:
-    image: rustdesk/rustdesk-server:latest
+    image: rustdesk/rustdesk-server:1.1.16
     container_name: rustdesk-hbbs
     # 未指定 -r 時，用戶端會沿用實際連到的 ID Server 主機作為 Relay，
     # 避免把 127.0.0.1／容器內網名稱發給遠端用戶端。
-    command: hbbs
+    # `-k _`：沿用掛載目錄 ./data/hbbs 的金鑰對（id_ed25519 / id_ed25519.pub），
+    # `_` 不是金鑰本身，而是「從掛載目錄載入金鑰」的特殊值（RustDesk 官方
+    # 文件；本專案受管部署 deploy/gke-managed/core.yaml 的 hbbs 亦用 `-k _`）。
+    command: hbbs -k _
+    environment:
+      # 僅接受加密連線（與 deploy/gke/workloads.yaml 的 rustdesk-core 一致）。
+      ENCRYPTED_ONLY: "1"
     volumes:
       - ./data/hbbs:/root
     ports:
       - "21115:21115"       # NAT 類型偵測
       - "21116:21116"       # 心跳 / 用戶端註冊 (TCP)
       - "21116:21116/udp"   # 打洞 (UDP)
-      - "21118:21118"       # WebSocket（Web 用戶端）
+      # 21118（WebSocket）刻意不對外映射：明文 WS 不應上網，Web 用戶端
+      # 經 TLS 反代的 /ws/id（WSS）進入。
     networks:
       - rustdesk
     depends_on:
@@ -27,17 +37,28 @@ services:
 
   # 官方 hbbr（中繼伺服器）：純中繼流量，不落地任何使用者資料
   hbbr:
-    image: rustdesk/rustdesk-server:latest
+    # 映像固定 1.1.16（與 Zeabur / GKE 一致，review2-D D-H4）：不用 :latest。
+    image: rustdesk/rustdesk-server:1.1.16
     container_name: rustdesk-hbbr
-    command: hbbr
+    # `-k _`：與 hbbs 共用掛載目錄的同一組金鑰對，未持金鑰的用戶端不得
+    # 使用本中繼（否則任何人都能把這台 hbbr 當公開中繼用）。
+    command: hbbr -k _
+    environment:
+      ENCRYPTED_ONLY: "1"
     volumes:
       # hbbr 必須和 hbbs 共用同一組 Ed25519 金鑰。
       - ./data/hbbs:/root
     ports:
       - "21117:21117"       # 中繼 (TCP)
-      - "21119:21119"       # WebSocket 中繼（Web 用戶端）
+      # 21119（WebSocket 中繼）刻意不對外映射：明文 WS 不應上網，Web 用戶端
+      # 經 TLS 反代的 /ws/relay（WSS）進入。
     networks:
       - rustdesk
+    # N-5：hbbr 與 hbbs 共用 ./data/hbbs 的金鑰對，首次啟動先等 hbbs
+    # 產生／載入金鑰，避免兩容器同時對同一目錄競寫 id_ed25519。
+    depends_on:
+      hbbs:
+        condition: service_started
     restart: unless-stopped
     logging:
       driver: json-file
@@ -46,8 +67,10 @@ services:
         max-file: "3"
 
   # 自製 Rust API 伺服器：登入、通訊錄、設備管理、後台 API
+  # 映像預設固定 v0.21.0（review2-D D-H4）：不用 :latest；API_IMAGE /
+  # WEB_IMAGE 環境變數可覆寫為 digest 或其他版本。
   api:
-    image: ${API_IMAGE:-es94111/rustdesk-api:latest}
+    image: ${API_IMAGE:-es94111/rustdesk-api:v0.21.0}
     container_name: rustdesk-api
     environment:
       DATABASE_URL: mysql://${MYSQL_USER:-rustdesk}:${MYSQL_PASSWORD:-rustdeskpass}@mysql:3306/${MYSQL_DATABASE:-rustdesk}
@@ -55,7 +78,7 @@ services:
       ADMIN_USER: ${ADMIN_USER:-admin}
       ADMIN_PASS: ${ADMIN_PASS:?請在 .env 設定 ADMIN_PASS}
       LISTEN_ADDR: 0.0.0.0:21114
-      CORS_ORIGIN: ${CORS_ORIGIN:-*}
+      CORS_ORIGIN: ${CORS_ORIGIN:-}
       RUST_LOG: ${RUST_LOG:-info}
       SMTP_PROVIDER: ${SMTP_PROVIDER:-smtp}
       SMTP_HOST: ${SMTP_HOST:-}
@@ -94,8 +117,15 @@ services:
       LDAP_STARTTLS: ${LDAP_STARTTLS:-false}
       LDAP_SEARCH_SCOPE: ${LDAP_SEARCH_SCOPE:-sub}
     ports:
-      - "21114:21114"
+      # 只綁 loopback：對外存取必須經 TLS 反向代理，不直接暴露明文 API。
+      - "127.0.0.1:21114:21114"
     volumes:
+      # 升級注意（review2-D N-3）：API 自 v0.21.0 以 uid 65532（nonroot）
+      # 執行；舊部署的 ./data/geoip、./data/recordings 是 root 建立的
+      # root-owned 目錄，升級前須先執行
+      #   sudo chown -R 65532:65532 ./data/geoip ./data/recordings
+      # 否則 GeoIP 更新與錄影寫入會因權限失敗（新裝亦同：Docker 建立
+      # 不存在的 bind-mount 目錄時預設為 root 擁有）。
       # GeoIP mmdb 庫（地理位置 relay 自動選擇用）；啟動時自動下載/更新
       - ./data/geoip:/data/geoip
       # 工作階段錄影檔案（與 MySQL session_recordings 表一起備份）
@@ -121,10 +151,11 @@ services:
 
   # TypeScript 管理後台（nginx 靜態伺服 + /api 反代到 api 服務）
   web:
-    image: ${WEB_IMAGE:-es94111/rustdesk-web:latest}
+    image: ${WEB_IMAGE:-es94111/rustdesk-web:v0.21.0}
     container_name: rustdesk-web
     ports:
-      - "8080:80"
+      # 只綁 loopback：對外存取必須經 TLS 反向代理，不直接暴露明文 HTTP。
+      - "127.0.0.1:8080:80"
     networks:
       - rustdesk
     depends_on:
@@ -159,7 +190,12 @@ services:
     networks:
       - rustdesk
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-p${MYSQL_ROOT_PASSWORD}"]
+      # 密碼不進 argv：以 MYSQL_PWD 從容器環境變數讀取，`docker inspect`
+      # 與容器內 ps 看不到密碼值。Compose 以 `$$` 轉義，寫入容器設定的
+      # 是字面 `$MYSQL_ROOT_PASSWORD` 而非密碼本身。取捨：密碼仍在行程
+      # 環境變數中（/proc/<pid>/environ 對容器內 root 可見），與所有 env
+      # 密鑰同級；徹底解法是 Docker Secrets *_FILE，列為後續工作。
+      test: ["CMD-SHELL", "MYSQL_PWD=$${MYSQL_ROOT_PASSWORD} mysqladmin ping -h localhost -u root"]
       interval: 5s
       timeout: 5s
       retries: 20

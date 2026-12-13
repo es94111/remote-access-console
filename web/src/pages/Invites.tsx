@@ -56,30 +56,19 @@ export default function Invites() {
     if (!confirm(`確定撤銷「${inv.name}」的邀請？既有連結將立即失效。`)) return;
     setActionError('');
     try {
-      await api.revokeInvite(inv.token);
+      await api.revokeInvite(inv.id);
       await load();
     } catch (err) {
       setActionError(err instanceof Error ? err.message : '撤銷邀請失敗');
     }
   }
 
-  async function copyLink(token: string) {
-    const url = `${window.location.origin}/register?token=${token}`;
-    try {
-      await navigator.clipboard.writeText(url);
-      setOk('邀請連結已複製到剪貼簿');
-    } catch {
-      setLastLink(url);
-      setOk('瀏覽器不允許自動複製，連結已顯示於下方供手動複製');
-    }
-  }
-
   async function send(invite: Invite) {
     setActionError('');
     setOk('');
-    setSending(invite.token);
+    setSending(String(invite.id));
     try {
-      await api.sendInvite(invite.token);
+      await api.sendInvite(invite.id);
       setOk(`邀請已寄到 ${invite.email}`);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : '寄送邀請失敗');
@@ -176,7 +165,7 @@ export default function Invites() {
                 </thead>
                 <tbody>
                   {invites.map((inv) => (
-                    <tr key={inv.token}>
+                    <tr key={inv.id}>
                       <td>{inv.name}</td>
                       <td>{inv.email || '—'}</td>
                       <td>
@@ -198,11 +187,8 @@ export default function Invites() {
                         ) : (
                           <span className="btn-group">
                             {inv.email && <button type="button" className="btn btn--sm" disabled={!!sending} onClick={() => send(inv)}>
-                              <Icon name="mail" size={14} />{sending === inv.token ? '寄送中…' : inv.mail_state === 'unsent' ? '寄出邀請' : '重新寄送'}
+                              <Icon name="mail" size={14} />{sending === String(inv.id) ? '寄送中…' : inv.mail_state === 'unsent' ? '寄出邀請' : '重新寄送'}
                             </button>}
-                            <button type="button" className="btn btn--sm" onClick={() => copyLink(inv.token)}>
-                              <Icon name="link" size={14} />複製連結
-                            </button>
                             <button type="button" className="btn btn--sm btn--danger" onClick={() => revoke(inv)}>
                               <Icon name="trash" size={14} />撤銷
                             </button>

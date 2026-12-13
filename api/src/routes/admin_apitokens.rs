@@ -124,27 +124,44 @@ pub async fn create_token(
         Some(s) => Some(parse_expiry(s)?),
     };
     let guid = uuid::Uuid::new_v4().to_string();
-    // 產生隨機明文 token（48 bytes base64url）
-    let token = {
-        let mut bytes = [0u8; 48];
+    // A-H2 / review2-A N1：token 改為 `rdt_<id>_<secret>` 格式，secret 只存 SHA-256
+    // （可索引單列查詢）。舊設計每次驗證要對全表做最多 100 次 Argon2（未登入 CPU
+    // DoS，且第 101 個以後的 token 永遠比對不到）。先插列取 id，再以 id 產生 token
+    // 並存其 SHA-256。
+    // N1 回歸修正：絕對不要從已格式化的 token 字串反切 secret——base64url 字母表
+    // 含 `_`，`rsplit('_')` 會在 secret 含 `_` 時（約 49%）取錯片段，導致新 token
+    // 永遠驗不過。改為保留未格式化的 secret 字串直接算雜湊；INSERT + UPDATE 在
+    // 同一交易內，UPDATE 失敗不留無效 token 列。
+    let mut tx = state.pool.begin().await?;
+    sqlx::query(
+        "INSERT INTO api_tokens (guid, name, token_hash, created_by, permissions, expires_at)
+         VALUES (?, ?, '', ?, ?, ?)",
+    )
+    .bind(&guid)
+    .bind(body.name.trim())
+    .bind(user.0.sub)
+    .bind(&perms)
+    .bind(expires)
+    .execute(&mut *tx)
+    .await?;
+    let token_id: i64 = sqlx::query_scalar("SELECT LAST_INSERT_ID()")
+        .fetch_one(&mut *tx)
+        .await?;
+    let secret = {
+        let mut bytes = [0u8; 32];
         use rand::Rng;
         rand::rng().fill_bytes(&mut bytes);
         use base64::Engine;
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
     };
-    let hash = crate::tfa::hash_code(&token).map_err(|e| ApiError::internal(e.to_string()))?;
-    sqlx::query(
-        "INSERT INTO api_tokens (guid, name, token_hash, created_by, permissions, expires_at)
-         VALUES (?, ?, ?, ?, ?, ?)",
-    )
-    .bind(&guid)
-    .bind(body.name.trim())
-    .bind(&hash)
-    .bind(user.0.sub)
-    .bind(&perms)
-    .bind(expires)
-    .execute(&state.pool)
-    .await?;
+    let token = format!("rdt_{token_id}_{secret}");
+    let sha256 = token_secret_sha256(&secret);
+    sqlx::query("UPDATE api_tokens SET token_sha256 = ? WHERE id = ?")
+        .bind(&sha256)
+        .bind(token_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
     super::log_console(
         &state.pool,
         user.0.sub,
@@ -249,6 +266,22 @@ pub async fn delete_token(
     Ok(Json(json!({})))
 }
 
+/// 以未格式化的 secret 字串算 SHA-256（hex）。建立與驗證必須共用此函式，
+/// 且建立時傳入的是 secret 本身、不是從 `rdt_<id>_<secret>` 反切的片段
+/// （見 N1：base64url 含 `_`，反切會取錯）。
+pub fn token_secret_sha256(secret: &str) -> String {
+    use sha2::Digest;
+    data_encoding::HEXLOWER.encode(&sha2::Sha256::digest(secret.as_bytes()))
+}
+
+/// 從 `rdt_<id>_<secret>` 取出 (id, secret)：`split_once('_')` 取第一個 `_`
+/// 之後「全部」當 secret，與建立時保留的完整 secret 一致。
+fn parse_new_token(token: &str) -> Option<(i64, String)> {
+    let rest = token.strip_prefix("rdt_")?;
+    let (id_str, secret) = rest.split_once('_')?;
+    Some((id_str.parse().ok()?, secret.to_string()))
+}
+
 /// 解析成功的 API token 身分。`perms` 為逗號分隔的權限鍵（空 = 僅稽核查詢）。
 #[derive(Clone)]
 pub struct ApiTokenSession {
@@ -266,19 +299,37 @@ pub async fn resolve_api_token(pool: &sqlx::MySqlPool, token: &str) -> Option<Ap
     if token.is_empty() {
         return None;
     }
-    let rows: Vec<(i64, String)> =
-        sqlx::query_as("SELECT id, token_hash FROM api_tokens ORDER BY id DESC LIMIT 100")
-            .fetch_all(pool)
-            .await
-            .ok()?;
-    let mut token_id = None;
-    for (id, hash) in rows {
-        if crate::tfa::verify_code(token, &hash) {
-            token_id = Some(id);
-            break;
+    let token_id = if token.starts_with("rdt_") {
+        // 新格式 `rdt_<id>_<secret>`：以 id + SHA-256 單列查詢，只做一次雜湊比對。
+        let (id, secret) = parse_new_token(token)?;
+        let sha256 = token_secret_sha256(&secret);
+        let row: Option<(i64,)> =
+            sqlx::query_as("SELECT id FROM api_tokens WHERE id = ? AND token_sha256 = ?")
+                .bind(id)
+                .bind(&sha256)
+                .fetch_optional(pool)
+                .await
+                .ok()?;
+        row?.0
+    } else {
+        // 舊格式（Argon2 hash、無 id）：僅對尚未遷移的舊 token 列做比對。
+        // 舊 token 數量有限（建議管理員刪除後重建為新格式）；新 token 與隨機
+        // 字串一律不走此路徑，故未登入者無法再觸發全表 Argon2 掃描。
+        let rows: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT id, token_hash FROM api_tokens WHERE token_sha256 IS NULL OR token_sha256 = ''",
+        )
+        .fetch_all(pool)
+        .await
+        .ok()?;
+        let mut found = None;
+        for (id, hash) in rows {
+            if crate::tfa::verify_code(token, &hash) {
+                found = Some(id);
+                break;
+            }
         }
-    }
-    let token_id = token_id?;
+        found?
+    };
     let row: Option<(i64, i8, Option<DatabaseDateTime>, String, i64, bool)> = sqlx::query_as(
         "SELECT t.id, u.status, t.expires_at, t.permissions, u.id, u.is_admin
              FROM api_tokens t
@@ -298,8 +349,9 @@ pub async fn resolve_api_token(pool: &sqlx::MySqlPool, token: &str) -> Option<Ap
             return None; // 已過期
         }
     }
+    // A-M7：舊版空權限 token 不再繼承建立者全部權限；明確降為僅可唯讀查詢稽核日誌。
     let permissions = if perms.trim().is_empty() {
-        Vec::new()
+        vec!["logs:view".to_string()]
     } else {
         perms.split(',').map(|s| s.trim().to_string()).collect()
     };
@@ -352,7 +404,37 @@ pub async fn query_by_token(
 
 #[cfg(test)]
 mod tests {
-    use super::parse_expiry;
+    use super::{parse_expiry, parse_new_token, token_secret_sha256};
+
+    /// review2-A N1：secret 含 `_` 時，建立端保留的完整 secret 與驗證端
+    /// `split_once` 取出的 secret 必須算出同一雜湊（舊版 `rsplit('_')` 會取錯，
+    /// 約 49% 新 token 永遠無法使用）。
+    #[test]
+    fn new_token_secret_with_underscores_roundtrips() {
+        // 43 字元 base64url，含多個 `_`（最壞情況）。
+        for secret in [
+            "ab_cd_ef_gh_ij_kl_mn_op_qr_st_uv_wx_yz_01234",
+            "___________________________________________",
+            "no_underscores_here_but_still_valid_1234567",
+        ] {
+            let token = format!("rdt_42_{secret}");
+            let (id, parsed_secret) = parse_new_token(&token).expect("應解析出 id 與 secret");
+            assert_eq!(id, 42);
+            assert_eq!(parsed_secret, secret);
+            // 建立時以完整 secret 算的雜湊，必須等於驗證時以解析出的 secret 算的雜湊。
+            assert_eq!(
+                token_secret_sha256(secret),
+                token_secret_sha256(&parsed_secret)
+            );
+            // 舊版錯誤寫法對照：rsplit 取最後一段，含 `_` 時雜湊必然不同。
+            let wrong = token.rsplit('_').next().unwrap_or_default();
+            if secret.contains('_') {
+                assert_ne!(token_secret_sha256(wrong), token_secret_sha256(secret));
+            }
+        }
+        assert!(parse_new_token("rdt_").is_none());
+        assert!(parse_new_token("rdt_abc_secret").is_none());
+    }
 
     #[test]
     fn parses_existing_expiry_formats_as_utc() {

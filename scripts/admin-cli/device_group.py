@@ -12,6 +12,7 @@
 
 import argparse
 import sys
+from urllib.parse import quote
 
 from lib import CliError, add_common_args, find_guid, out_json, request, require_token
 
@@ -57,14 +58,14 @@ def cmd_update(args):
     # 後端 PUT 以 CreateGroupReq 收，需完整欄位
     base = _body(args)
     body = {**base, **body}
-    out_json(api(args, f"/api/admin/groups/devices/{gid}", "PUT", body), args)
+    out_json(api(args, f"/api/admin/groups/devices/{quote(gid, safe="")}", "PUT", body), args)
 
 
 def cmd_delete(args):
     require_token(args)
     data = api(args, "/api/admin/groups/devices")
     gid = find_guid(data if isinstance(data, list) else [], "設備群組", args.guid)
-    out_json(api(args, f"/api/admin/groups/devices/{gid}", "DELETE"), args)
+    out_json(api(args, f"/api/admin/groups/devices/{quote(gid, safe="")}", "DELETE"), args)
 
 
 def cmd_access_list(args):

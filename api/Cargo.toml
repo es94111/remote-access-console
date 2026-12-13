@@ -54,6 +54,7 @@ tar = "0.4"
 zip = { version = "9", default-features = false }
 oxixml-c14n = "0.1.2"
 oxixml-dom = "0.1.2"
+aes-gcm = "0.10"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

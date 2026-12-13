@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
-import { api, clearSession } from '../api';
+import { api, logoutAndRedirect } from '../api';
 import { Alert } from '../components/Feedback';
 import { Field } from '../components/Form';
 import { Card, PageHeader } from '../components/Page';
@@ -60,7 +60,7 @@ export default function AccountSecurity() {
         <div className="stack">
           <p>請保存下列備用碼，每組只能使用一次。更新設定後請重新登入。</p>
           <ul>{codes.map((value) => <li key={value}><code>{value}</code></li>)}</ul>
-          <button className="btn btn--primary" type="button" onClick={clearSession}>我已保存，重新登入</button>
+          <button className="btn btn--primary" type="button" onClick={() => void logoutAndRedirect()}>我已保存，重新登入</button>
         </div>
       ) : pending ? (
         <form className="stack" onSubmit={confirm}>
@@ -85,7 +85,7 @@ export default function AccountSecurity() {
             <button className="btn btn--primary" type="submit" disabled={busy}>{account.enabled ? '更新雙因素驗證' : '啟用雙因素驗證'}</button>
             {account.enabled && <button className="btn" type="button" disabled={busy || !proof.trim()} onClick={() => run(async () => {
               await api.disableMyTfa(proof);
-              clearSession();
+              await logoutAndRedirect();
             })}>停用並重新登入</button>}
           </div>
         </form>

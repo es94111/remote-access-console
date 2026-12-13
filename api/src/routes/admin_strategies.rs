@@ -213,23 +213,25 @@ pub async fn assign_strategy(
         .await?
         .ok_or_else(|| ApiError::not_found("策略不存在"))?;
     let sid = strategy_id.0;
+    // E-03：指派目標須在管理範圍內；device 分支舊版連設備存在都不查。
     match body.target_type.as_str() {
         "user" => {
-            let uid: (i64,) = sqlx::query_as("SELECT id FROM users WHERE guid = ?")
-                .bind(&body.target_guid)
-                .fetch_optional(&state.pool)
-                .await?
-                .ok_or_else(|| ApiError::not_found("使用者不存在"))?;
+            let uid = session
+                .require_user_in_scope(&state.pool, &body.target_guid)
+                .await?;
             sqlx::query(
                 "INSERT INTO user_strategies (user_id, strategy_id) VALUES (?, ?)
                  ON DUPLICATE KEY UPDATE strategy_id = VALUES(strategy_id)",
             )
-            .bind(uid.0)
+            .bind(uid)
             .bind(sid)
             .execute(&state.pool)
             .await?;
         }
         "device" => {
+            let _ = session
+                .require_device_in_scope(&state.pool, &body.target_guid)
+                .await?;
             sqlx::query(
                 "INSERT INTO device_strategies (device_guid, strategy_id) VALUES (?, ?)
                  ON DUPLICATE KEY UPDATE strategy_id = VALUES(strategy_id)",
@@ -240,16 +242,14 @@ pub async fn assign_strategy(
             .await?;
         }
         "device_group" => {
-            let gid: (i64,) = sqlx::query_as("SELECT id FROM device_groups WHERE guid = ?")
-                .bind(&body.target_guid)
-                .fetch_optional(&state.pool)
-                .await?
-                .ok_or_else(|| ApiError::not_found("設備群組不存在"))?;
+            let gid = session
+                .require_device_group_in_scope(&state.pool, &body.target_guid)
+                .await?;
             sqlx::query(
                 "INSERT INTO device_group_strategies (device_group_id, strategy_id) VALUES (?, ?)
                  ON DUPLICATE KEY UPDATE strategy_id = VALUES(strategy_id)",
             )
-            .bind(gid.0)
+            .bind(gid)
             .bind(sid)
             .execute(&state.pool)
             .await?;
@@ -283,34 +283,48 @@ pub async fn unassign_strategy(
     let _ = session
         .require_perm(&state.pool, "strategies:update")
         .await?;
+    // E-03：舊版 unassign 完全忽略路徑上的策略 guid，DELETE 時也未加
+    // strategy_id 條件——呼叫者可移除目標上「任何」策略的指派。
+    // 現改為：先查路徑 guid 對應的策略（不存在回 404），再對目標做
+    // 範圍檢查，DELETE 加 AND strategy_id = ?。
+    let strategy_id: (i64,) = sqlx::query_as("SELECT id FROM strategies WHERE guid = ?")
+        .bind(&guid)
+        .fetch_optional(&state.pool)
+        .await?
+        .ok_or_else(|| ApiError::not_found("策略不存在"))?;
+    let sid = strategy_id.0;
     match body.target_type.as_str() {
         "user" => {
-            let uid: (i64,) = sqlx::query_as("SELECT id FROM users WHERE guid = ?")
-                .bind(&body.target_guid)
-                .fetch_optional(&state.pool)
-                .await?
-                .ok_or_else(|| ApiError::not_found("使用者不存在"))?;
-            sqlx::query("DELETE FROM user_strategies WHERE user_id = ?")
-                .bind(uid.0)
+            let uid = session
+                .require_user_in_scope(&state.pool, &body.target_guid)
+                .await?;
+            sqlx::query("DELETE FROM user_strategies WHERE user_id = ? AND strategy_id = ?")
+                .bind(uid)
+                .bind(sid)
                 .execute(&state.pool)
                 .await?;
         }
         "device" => {
-            sqlx::query("DELETE FROM device_strategies WHERE device_guid = ?")
+            let _ = session
+                .require_device_in_scope(&state.pool, &body.target_guid)
+                .await?;
+            sqlx::query("DELETE FROM device_strategies WHERE device_guid = ? AND strategy_id = ?")
                 .bind(&body.target_guid)
+                .bind(sid)
                 .execute(&state.pool)
                 .await?;
         }
         "device_group" => {
-            let gid: (i64,) = sqlx::query_as("SELECT id FROM device_groups WHERE guid = ?")
-                .bind(&body.target_guid)
-                .fetch_optional(&state.pool)
-                .await?
-                .ok_or_else(|| ApiError::not_found("設備群組不存在"))?;
-            sqlx::query("DELETE FROM device_group_strategies WHERE device_group_id = ?")
-                .bind(gid.0)
-                .execute(&state.pool)
+            let gid = session
+                .require_device_group_in_scope(&state.pool, &body.target_guid)
                 .await?;
+            sqlx::query(
+                "DELETE FROM device_group_strategies WHERE device_group_id = ? AND strategy_id = ?",
+            )
+            .bind(gid)
+            .bind(sid)
+            .execute(&state.pool)
+            .await?;
         }
         _ => {
             return Err(ApiError::bad_request(

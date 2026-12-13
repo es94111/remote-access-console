@@ -90,6 +90,20 @@ async fn get_setting_or_env(pool: &sqlx::MySqlPool, key: &str, env_key: &str) ->
         .unwrap_or_else(|| std::env::var(env_key).unwrap_or_default())
 }
 
+/// 檢查字串是否含 CRLF 或控制字元（B-09：SMTP 標頭注入）。
+/// to/subject/from 皆為郵件標頭值，含 \r/\n 可注入額外標頭
+/// （如 Bcc 偷寄、改寫 From）。lettre 雖會對部分標頭做檢查，
+/// 但在入口處統一拒絕才是最可靠的防線。
+pub fn reject_header_injection(value: &str) -> anyhow::Result<()> {
+    if value
+        .chars()
+        .any(|c| c == '\r' || c == '\n' || c.is_control())
+    {
+        anyhow::bail!("值含 CRLF 或控制字元，拒絕寄信");
+    }
+    Ok(())
+}
+
 /// 寄一封純文字郵件。回 Ok(Some(email_id))（Zeabur 提供者回傳 email_id，SMTP 回 None）。
 pub async fn send_email(
     cfg: &SmtpConfig,
@@ -97,6 +111,10 @@ pub async fn send_email(
     subject: &str,
     body: &str,
 ) -> anyhow::Result<Option<String>> {
+    // B-09：標頭注入檢查（to/subject 與設定中的 from）。
+    reject_header_injection(to)?;
+    reject_header_injection(subject)?;
+    reject_header_injection(&cfg.from)?;
     match cfg.provider.as_str() {
         "zeabur" => send_zeabur(cfg, to, subject, body).await.map(Some),
         _ => send_smtp(cfg, to, subject, body).await.map(|_| None),

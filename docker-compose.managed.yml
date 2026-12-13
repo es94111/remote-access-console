@@ -5,6 +5,10 @@ services:
     pull_policy: build
     build:
       context: ./upstream
+    # review2-D N-1：映像 WORKDIR 已改為 /home/rustdesk，但金鑰掛載是
+    # ./data/hbbs:/root，且 `hbbs -k _` 從工作目錄載入／產生 id_ed25519。
+    # 不覆寫 workingDir 的話金鑰會產生在未掛載的 /home/rustdesk，重啟即失。
+    working_dir: /root
     # Managed WebSocket (Web Client) is only reachable through the WSS
     # reverse proxy on this host; never publish the plain WS ports.
     ports: !override

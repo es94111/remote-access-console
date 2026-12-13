@@ -14,7 +14,16 @@ use crate::error::ApiError;
 
 #[derive(Serialize)]
 pub struct InviteOut {
+    /// 邀請的穩定識別碼（整數 id）：撤銷／寄送改以 id 定位，不再以 token
+    /// 走 URL（review2-A N11、review2-C N-08：token 不進 access log）。
+    pub id: i64,
+    /// 邀請 token：列表一律只回前 8 字元（review2-A N11）。完整 token 只在
+    /// 建立當下回傳一次，建立者須自行轉交受邀者；列表不再回傳明文。
     pub token: String,
+    /// token 前 8 字元（顯示用）。
+    pub token_prefix: String,
+    /// 保留相容欄位：一律 false（列表不再回完整 token）。
+    pub token_full: bool,
     pub name: String,
     pub email: String,
     pub is_admin: bool,
@@ -34,7 +43,7 @@ pub struct CreateInviteReq {
     pub group_guid: String,
     #[serde(default)]
     pub is_admin: bool,
-    /// 有效天數（預設 7 天）
+    /// 有效天數（預設 1 天，C-07：邀請連結不應長期有效）
     #[serde(default)]
     pub days: Option<i64>,
 }
@@ -71,7 +80,7 @@ pub async fn create_invite(
     };
 
     let token = uuid::Uuid::new_v4().to_string();
-    let days = body.days.unwrap_or(7).clamp(1, 90);
+    let days = body.days.unwrap_or(1).clamp(1, 90);
     let expires_at = DatabaseDateTime::now_utc() + Duration::days(days);
 
     // 安全：只有真正的管理員才能建立管理員邀請。否則具 users:invite 權限的
@@ -113,22 +122,46 @@ pub async fn list_invites(
     session: Session,
 ) -> Result<Json<Vec<InviteOut>>, ApiError> {
     let _ = session.require_perm(&state.pool, "users:invite").await?;
-    let rows = sqlx::query_as::<_, (String, String, String, bool, DatabaseDateTime, bool, String)>(
-        "SELECT token, name, email, is_admin, expires_at, used, mail_state FROM invites ORDER BY id DESC",
+    // A-H5 / review2-A N11：非管理員只能看到自己建立的邀請；列表一律只回
+    // token 前綴（完整 token 僅建立回應回一次）。
+    let rows = sqlx::query_as::<
+        _,
+        (
+            i64,
+            String,
+            String,
+            String,
+            bool,
+            DatabaseDateTime,
+            bool,
+            String,
+            i64,
+        ),
+    >(
+        "SELECT id, token, name, email, is_admin, expires_at, used, mail_state, created_by_user_id
+         FROM invites WHERE (? OR created_by_user_id = ?) ORDER BY id DESC",
     )
+    .bind(session.is_admin)
+    .bind(session.sub)
     .fetch_all(&state.pool)
     .await?;
     Ok(Json(
         rows.into_iter()
             .map(
-                |(token, name, email, is_admin, expires_at, used, mail_state)| InviteOut {
-                    token,
-                    name,
-                    email,
-                    is_admin,
-                    expires_at: expires_at.to_string(),
-                    used,
-                    mail_state,
+                |(id, token, name, email, is_admin, expires_at, used, mail_state, _created_by)| {
+                    let token_prefix: String = token.chars().take(8).collect();
+                    InviteOut {
+                        id,
+                        token: token_prefix.clone(),
+                        token_prefix,
+                        token_full: false,
+                        name,
+                        email,
+                        is_admin,
+                        expires_at: expires_at.to_string(),
+                        used,
+                        mail_state,
+                    }
                 },
             )
             .collect(),
@@ -138,15 +171,17 @@ pub async fn list_invites(
 pub async fn send_invite(
     State(state): State<AppState>,
     session: Session,
-    Path(token): Path<String>,
+    Path(id): Path<i64>,
 ) -> Result<Json<Value>, ApiError> {
     session
         .require_explicit_perm(&state.pool, "users:invite")
         .await?;
-    let (name, recipient): (String, String) = sqlx::query_as(
-        "SELECT name, email FROM invites WHERE token = ? AND NOT used AND expires_at > UTC_TIMESTAMP()
+    // review2-A N11 / review2-C N-08：以邀請 id 定位，完整 token 由伺服器
+    // 從 DB 取出組連結，不再把 token 放 URL 路徑（不進 access log）。
+    let (name, recipient, token): (String, String, String) = sqlx::query_as(
+        "SELECT name, email, token FROM invites WHERE id = ? AND NOT used AND expires_at > UTC_TIMESTAMP()
          AND (? OR created_by_user_id = ?)",
-    ).bind(&token).bind(session.is_admin).bind(session.sub).fetch_optional(&state.pool).await?
+    ).bind(id).bind(session.is_admin).bind(session.sub).fetch_optional(&state.pool).await?
         .ok_or_else(|| ApiError::not_found("找不到可寄送的邀請"))?;
     recipient
         .parse::<lettre::Address>()
@@ -195,17 +230,24 @@ pub async fn send_invite(
     Ok(Json(json!({ "mail_state": status })))
 }
 
-/// 撤銷邀請（刪除）。
+/// 撤銷邀請（刪除）。以邀請 id 定位（review2-A N11）：不再接受 token
+/// 前綴 LIKE 比對（前綴僅 8 個十六進位字元，碰撞時一次 DELETE 可刪多枚邀請）。
 pub async fn revoke_invite(
     State(state): State<AppState>,
     session: Session,
-    Path(token): Path<String>,
+    Path(id): Path<i64>,
 ) -> Result<Json<Value>, ApiError> {
     let _ = session.require_perm(&state.pool, "users:invite").await?;
-    let res = sqlx::query("DELETE FROM invites WHERE token = ? AND used = FALSE")
-        .bind(&token)
-        .execute(&state.pool)
-        .await?;
+    // A-H5：非管理員只能撤銷自己建立的邀請（比照 send_invite 的擁有者檢查）。
+    let res = sqlx::query(
+        "DELETE FROM invites WHERE id = ? AND used = FALSE
+         AND (? OR created_by_user_id = ?)",
+    )
+    .bind(id)
+    .bind(session.is_admin)
+    .bind(session.sub)
+    .execute(&state.pool)
+    .await?;
     if res.rows_affected() == 0 {
         return Err(ApiError::not_found("邀請不存在或已使用"));
     }
@@ -213,7 +255,7 @@ pub async fn revoke_invite(
         &state.pool,
         session.sub,
         "invite_revoke",
-        &format!("撤銷使用者邀請 {token}"),
+        &format!("撤銷使用者邀請 id={id}"),
     )
     .await;
     Ok(Json(json!({})))

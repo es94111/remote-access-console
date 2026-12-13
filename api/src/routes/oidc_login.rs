@@ -270,9 +270,23 @@ pub async fn callback(
         .await?;
         return Ok(native_complete());
     }
+    // A-M4 / review2-A N6：瀏覽器流程要求 IdP 的 auth_time 存在且在最近
+    // 5 分鐘內，缺失或過期時直接拒絕登入（請使用者重新驗證），不再只收緊
+    // reauth_until 卻照常登入。原生（RustDesk 用戶端，poll_hash 有值）流程
+    // 不在此限：用戶端無法在回呼當下重新導向 IdP，仍沿用舊行為（不給
+    // reauth_until），其 step-up 須經管理主控台的密碼/TOTP 流程。
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let auth_time_fresh = claims
+        .auth_time
+        .is_some_and(|time| time <= now + 60 && time >= now - 300);
+    if flow.poll_hash.is_none() && !auth_time_fresh {
+        return Err(ApiError::unauthorized(
+            "OIDC 驗證時間（auth_time）缺失或已超過 5 分鐘，請重新登入並在 IdP 重新驗證",
+        ));
+    }
     let reauth_until = claims
         .auth_time
-        .filter(|time| *time <= time::OffsetDateTime::now_utc().unix_timestamp() + 60)
+        .filter(|time| *time <= now + 60 && *time >= now - 300)
         .map(|time| time + 300);
     browser_complete(&state, &user, reauth_until).await
 }
@@ -420,6 +434,13 @@ async fn resolve_user(pool: &sqlx::MySqlPool, claims: &Claims) -> Result<User, A
     } else {
         None
     };
+    // A-M5：JIT 預設關閉——無既有綁定且無法以 email 連結既有帳號時，
+    // 不自動建立新帳號（需管理員先建帳號），避免 IdP 斷言無限制開帳號。
+    if candidate.is_none() && !crate::routes::client::sso_jit_enabled(pool).await {
+        return Err(ApiError::forbidden(
+            "帳號不存在且未開啟 OIDC 自動建帳號（JIT），請管理員先建立帳號",
+        ));
+    }
     let mut tx = pool.begin().await?;
     let existing = if let Some(id) = candidate {
         // Serialize competing links to the same local user and recheck its current binding.
@@ -578,7 +599,7 @@ pub async fn complete_mfa(
     let code = body.code.trim();
     let valid = match kind.as_str() {
         "totp" if user.tfa_enabled => {
-            crate::tfa::verify_otp(&user.tfa_secret, code)
+            crate::tfa::verify_otp(&crate::secret::totp_plaintext(&user.tfa_secret), code)
                 || super::client::verify_backup_code(&state, user.id, code).await
         }
         "email" if !user.tfa_enabled && user.email_verified && user.email_2fa_enabled => {
@@ -674,7 +695,7 @@ async fn login_payload(
         user.id,
         user.is_admin,
         user.token_version,
-        7 * 24 * 3600,
+        crate::auth::JWT_TTL_SECS,
         reauth_until,
     )?;
     let permissions = super::load_perms(&state.pool, user.id, user.is_admin).await;

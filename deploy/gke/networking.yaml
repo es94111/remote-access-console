@@ -1,5 +1,7 @@
 # 三個 L4 Service 共用同一個 regional static IP。每組 forwarding rule 的
 # protocol + port 均不重疊，讓 hbbs 與 hbbr 對外看起來如同位於同一台主機。
+# 21118/21119（明文 WebSocket）刻意不對外暴露（review2-D D-M2）：Web
+# 用戶端經 Caddy 的 /ws/id、/ws/relay（WSS）進入，見 admin-edge.yaml.example。
 apiVersion: v1
 kind: Service
 metadata:
@@ -23,10 +25,6 @@ spec:
       protocol: TCP
       port: 21116
       targetPort: 21116
-    - name: websocket-id
-      protocol: TCP
-      port: 21118
-      targetPort: 21118
 ---
 apiVersion: v1
 kind: Service
@@ -67,8 +65,4 @@ spec:
       protocol: TCP
       port: 21117
       targetPort: 21117
-    - name: websocket-relay
-      protocol: TCP
-      port: 21119
-      targetPort: 21119
 
