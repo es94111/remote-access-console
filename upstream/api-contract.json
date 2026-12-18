@@ -247,7 +247,7 @@
     {
       "auth": "none",
       "method": "POST",
-      "notes": "回 {}；一般模式不下發 strategy/disconnect（受管模式走 /api/managed/heartbeat）。",
+      "notes": "BE-API-20（2026-12-18；pin client 1.5.5 c8fcee54fa301850cbe22190e0c2dc38ba4f67bf；公開 master 1.5.5 e52d5a3c74c51fd0bd2862835576f529fb366940；scanner 兩版均 35 paths／manifest 35，無新增／消失）。鎖定版與 master 形狀一致，src/hbbs_http/sync.rs:60-66,247-294。POST body {id,uuid,ver,conns?,modified_at}；JSON 回應可含 sysinfo、disconnect:[i32]、strategy:{config_options:{String:String},extra:{String:String}}、modified_at:i64。本端一般模式僅回 {}，不下發 strategy/disconnect（受管模式走 /api/managed/heartbeat）；維持 partial。",
       "path": "/api/heartbeat",
       "status": "partial",
       "upstream": [
@@ -257,7 +257,7 @@
     {
       "auth": "none",
       "method": "POST",
-      "notes": "成功回純文字 SYSINFO_UPDATED；preset-* 欄位目前忽略（指派請用 --assign/部署預設）。",
+      "notes": "BE-API-20（2026-12-18；pin client 1.5.5 c8fcee54fa301850cbe22190e0c2dc38ba4f67bf；公開 master 1.5.5 e52d5a3c74c51fd0bd2862835576f529fb366940；scanner 兩版均 35 paths／manifest 35，無新增／消失）。鎖定版與 master 形狀一致，src/hbbs_http/sync.rs:141-191,204-240。POST body 為 get_sysinfo() 欄位加 version/id/uuid 與可選 preset-*；回純文字 SYSINFO_UPDATED（亦處理 ID_NOT_FOUND）。本端只取 id/uuid、os、platform、name，忽略 preset-*；指派改用 --assign／部署預設。維持 partial。",
       "path": "/api/sysinfo",
       "status": "partial",
       "upstream": [
@@ -277,7 +277,7 @@
     {
       "auth": "device-signature",
       "method": "POST",
-      "notes": "Ed25519 簽章驗證，回 {accepted,server_time}；僅受管設備（有登記公鑰）可通過，一般模式設備回 accepted=false。",
+      "notes": "BE-API-20（2026-12-18；pin client 1.5.5 c8fcee54fa301850cbe22190e0c2dc38ba4f67bf；公開 master 1.5.5 e52d5a3c74c51fd0bd2862835576f529fb366940；scanner 兩版均 35 paths／manifest 35，無新增／消失）。鎖定版證據 src/hbbs_http/sync.rs:417,431-445,452-477,483-504；master 證據 src/hbbs_http/sync.rs:417-420,434-448,455-481,486-507。POST body {id,switch_code_verifier,timestamp,signature}；Ed25519 簽章訊息為 switch-grant\\0{id}\\0{verifier}\\0{timestamp}；JSON 回應 {accepted:boolean,server_time:i64}，accepted=false 且有 server_time 時用戶端重試一次。master 僅把 API base URL 取得方式由 ui_interface::get_api_server 改為 common::get_api_server，path/payload/reply 不變。本端僅受管設備（有登記公鑰）可通過，一般模式設備回 accepted=false；維持 partial。",
       "path": "/api/switch-grant",
       "status": "partial",
       "upstream": [
@@ -384,7 +384,7 @@
     {
       "auth": "bearer",
       "method": "POST",
-      "notes": "上游 1.5.5 無呼叫點；保留 stub 回 {}。",
+      "notes": "BE-API-20（2026-12-18；pin client 1.5.5 c8fcee54fa301850cbe22190e0c2dc38ba4f67bf；公開 master 1.5.5 e52d5a3c74c51fd0bd2862835576f529fb366940；scanner 兩版均 35 paths／manifest 35，無新增／消失）。兩版 src/ 與 flutter/lib 掃描及字面搜尋均無 /api/plugin-sign 呼叫點，因此沒有上游檔案行號或 request/response shape。本端僅保留 bearer-auth JSON stub，POST JSON 回 {}；建議維持 extension/upstream=[]。",
       "path": "/api/plugin-sign",
       "status": "extension",
       "upstream": []

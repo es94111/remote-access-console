@@ -26,6 +26,29 @@ fn manifest() -> Value {
     serde_json::from_str(MANIFEST).expect("api-contract.json 必須是合法 JSON")
 }
 
+fn manifest_endpoint<'a>(manifest: &'a Value, path: &str) -> &'a Value {
+    manifest["endpoints"]
+        .as_array()
+        .expect("endpoints 陣列")
+        .iter()
+        .find(|endpoint| endpoint["method"] == "POST" && endpoint["path"] == path)
+        .unwrap_or_else(|| panic!("manifest 缺少 POST {path}"))
+}
+
+fn assert_audit_notes(manifest: &Value, path: &str, status: &str, required: &[&str]) {
+    let endpoint = manifest_endpoint(manifest, path);
+    assert_eq!(endpoint["status"], status, "POST {path} status");
+    let notes = endpoint["notes"]
+        .as_str()
+        .unwrap_or_else(|| panic!("POST {path} notes 必須是字串"));
+    for fragment in required {
+        assert!(
+            notes.contains(fragment),
+            "POST {path} notes 缺少 {fragment:?}：{notes}"
+        );
+    }
+}
+
 fn test_router() -> axum::Router {
     let cfg = Config {
         listen_addr: "0.0.0.0:21114".into(),
@@ -135,6 +158,76 @@ fn manifest_endpoints_are_unique_and_valid() {
             );
         }
     }
+}
+
+#[test]
+fn be_api_20_upstream_protocol_audit_notes_and_status_are_locked() {
+    let api_manifest = manifest();
+    let audit = "BE-API-20（2026-12-18；pin client 1.5.5 c8fcee54fa301850cbe22190e0c2dc38ba4f67bf；公開 master 1.5.5 e52d5a3c74c51fd0bd2862835576f529fb366940；scanner 兩版均 35 paths／manifest 35，無新增／消失）";
+
+    assert_audit_notes(
+        &api_manifest,
+        "/api/plugin-sign",
+        "extension",
+        &[
+            audit,
+            "無 /api/plugin-sign 呼叫點",
+            "沒有上游檔案行號或 request/response shape",
+            "POST JSON 回 {}",
+            "維持 extension/upstream=[]",
+        ],
+    );
+    assert_eq!(
+        manifest_endpoint(&api_manifest, "/api/plugin-sign")["upstream"],
+        json!([])
+    );
+
+    assert_audit_notes(
+        &api_manifest,
+        "/api/sysinfo",
+        "partial",
+        &[
+            audit,
+            "src/hbbs_http/sync.rs:141-191,204-240",
+            "POST body 為 get_sysinfo() 欄位加 version/id/uuid 與可選 preset-*",
+            "SYSINFO_UPDATED",
+            "ID_NOT_FOUND",
+            "本端只取 id/uuid、os、platform、name，忽略 preset-*",
+            "--assign／部署預設",
+        ],
+    );
+    assert_audit_notes(
+        &api_manifest,
+        "/api/heartbeat",
+        "partial",
+        &[
+            audit,
+            "src/hbbs_http/sync.rs:60-66,247-294",
+            "{id,uuid,ver,conns?,modified_at}",
+            "disconnect:[i32]",
+            "strategy:{config_options:{String:String},extra:{String:String}}",
+            "modified_at:i64",
+            "本端一般模式僅回 {}",
+            "不下發 strategy/disconnect",
+        ],
+    );
+    assert_audit_notes(
+        &api_manifest,
+        "/api/switch-grant",
+        "partial",
+        &[
+            audit,
+            "src/hbbs_http/sync.rs:417,431-445,452-477,483-504",
+            "src/hbbs_http/sync.rs:417-420,434-448,455-481,486-507",
+            "{id,switch_code_verifier,timestamp,signature}",
+            "switch-grant\\0{id}\\0{verifier}\\0{timestamp}",
+            "{accepted:boolean,server_time:i64}",
+            "accepted=false 且有 server_time 時用戶端重試一次",
+            "ui_interface::get_api_server 改為 common::get_api_server",
+            "path/payload/reply 不變",
+            "一般模式設備回 accepted=false",
+        ],
+    );
 }
 
 #[tokio::test]
