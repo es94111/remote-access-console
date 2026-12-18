@@ -21,6 +21,7 @@ const WS_SECRET: &str = "wire-test-managed-ws-secret-0123456789";
 // Documentation-range address standing in for the browser's public IP, as
 // reported by the WSS reverse proxy in X-Real-IP.
 const WEB_IP: &str = "198.51.100.23";
+const WS_READ_TIMEOUT: Duration = Duration::from_secs(8);
 
 async fn connect(host: &str) -> ResultType<FramedStream> {
     let socket = TcpStream::connect(host).await?;
@@ -202,37 +203,37 @@ async fn ws_send(stream: &mut WsStream, msg: &RendezvousMessage) -> ResultType<(
     Ok(())
 }
 
+async fn ws_read_next(stream: &mut WsStream) -> ResultType<RendezvousMessage> {
+    loop {
+        let message = stream
+            .next()
+            .await
+            .ok_or_else(|| hbb_common::anyhow::anyhow!("websocket closed"))??;
+        match message {
+            tungstenite::Message::Binary(bytes) => {
+                return Ok(RendezvousMessage::parse_from_bytes(&bytes)?);
+            }
+            tungstenite::Message::Ping(payload) => {
+                stream.send(tungstenite::Message::Pong(payload)).await?;
+            }
+            tungstenite::Message::Pong(_) => {}
+            other => hbb_common::bail!("unexpected websocket frame: {other:?}"),
+        }
+    }
+}
+
 async fn ws_try_read(
     stream: &mut WsStream,
     timeout: Duration,
 ) -> ResultType<Option<RendezvousMessage>> {
-    let message = tokio::time::timeout(timeout, async {
-        loop {
-            let message = stream
-                .next()
-                .await
-                .ok_or_else(|| hbb_common::anyhow::anyhow!("websocket closed"))??;
-            match message {
-                tungstenite::Message::Binary(bytes) => {
-                    return Ok(RendezvousMessage::parse_from_bytes(&bytes)?);
-                }
-                tungstenite::Message::Ping(payload) => {
-                    stream.send(tungstenite::Message::Pong(payload)).await?;
-                }
-                tungstenite::Message::Pong(_) => {}
-                other => hbb_common::bail!("unexpected websocket frame: {other:?}"),
-            }
-        }
-    })
-    .await;
-    match message {
+    match tokio::time::timeout(timeout, ws_read_next(stream)).await {
         Ok(message) => message.map(Some),
         Err(_) => Ok(None),
     }
 }
 
 async fn ws_read(stream: &mut WsStream) -> ResultType<RendezvousMessage> {
-    ws_try_read(stream, Duration::from_secs(8))
+    ws_try_read(stream, WS_READ_TIMEOUT)
         .await?
         .ok_or_else(|| hbb_common::anyhow::anyhow!("websocket read timed out"))
 }
@@ -419,16 +420,24 @@ async fn check_websocket(
                 "web controller A did not receive the relay response: {error:#}"
             )
         })?,
-        response = ws_read(&mut web_b) => {
+        response = ws_read_next(&mut web_b) => {
             let response = response?;
             hbb_common::bail!(
                 "web controller B received an unexpected message while controller A awaited its relay response: {response:?}"
             );
         }
     };
-    assert_eq!(relay_response.relay_response().uuid, relay_id);
+    let relay_response = match relay_response.union {
+        Some(Union::RelayResponse(relay_response)) => relay_response,
+        other => {
+            hbb_common::bail!(
+                "web controller A received an unexpected rendezvous message: {other:?}"
+            );
+        }
+    };
+    assert_eq!(relay_response.uuid, relay_id);
     // Observe B for one normal response window after A receives the reply.
-    let unexpected = ws_try_read(&mut web_b, Duration::from_secs(8)).await?;
+    let unexpected = ws_try_read(&mut web_b, WS_READ_TIMEOUT).await?;
     assert!(
         unexpected.is_none(),
         "web controller B received an unexpected rendezvous message: {unexpected:?}"
