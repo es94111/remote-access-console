@@ -619,8 +619,16 @@ pub async fn core_authorize(
             .bind(&body.target)
             .bind(&body.target)
             .fetch_optional(&mut *tx)
-            .await?
-            .ok_or_else(|| ApiError::forbidden("受控設備尚未部署"))?;
+            .await?;
+    let Some(device) = device else {
+        tracing::warn!(
+            target = %body.target,
+            source_ip = %body.source_ip,
+            via_websocket = body.via_websocket,
+            "managed connection authorization denied: target not deployed"
+        );
+        return Err(ApiError::forbidden("受控設備尚未部署"));
+    };
     let operator = match lookup_operator(&state, &mut tx, &body.token, body.source_ip).await {
         Ok(operator) => operator,
         Err(error) if error.status == StatusCode::UNAUTHORIZED => {
