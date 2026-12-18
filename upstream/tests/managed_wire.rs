@@ -400,11 +400,10 @@ async fn check_websocket(
         }
     };
     assert_eq!(relay_response.relay_response().uuid, relay_id);
+    let unexpected = tokio::time::timeout(Duration::from_millis(250), web_b.next()).await;
     assert!(
-        tokio::time::timeout(Duration::from_millis(250), web_b.next())
-            .await
-            .is_err(),
-        "web controller B must not receive controller A's relay response"
+        unexpected.is_err(),
+        "web controller B received an unexpected event: {unexpected:?}"
     );
     assert!(matches!(
         read(&mut target).await?.union,
