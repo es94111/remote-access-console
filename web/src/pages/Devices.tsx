@@ -5,6 +5,7 @@ import { Alert, AsyncSection, EmptyState } from '../components/Feedback';
 import { SelectField } from '../components/Form';
 import { Card, PageHeader, StatusBadge } from '../components/Page';
 import Modal from '../components/Modal';
+import { useDeploymentMode } from '../context/DeploymentModeContext';
 import { formatDateTime, useTimezone } from '../timezone';
 
 const KIND_LABEL: Record<string, string> = {
@@ -25,6 +26,7 @@ function isDeviceOnline(lastOnline: string | null, now: number): boolean {
 }
 
 export default function Devices() {
+  const mode = useDeploymentMode();
   const [devices, setDevices] = useState<Device[]>([]);
   const [deviceGroups, setDeviceGroups] = useState<DeviceGroup[]>([]);
   const [error, setError] = useState('');
@@ -206,7 +208,7 @@ export default function Devices() {
                       <StatusBadge tone={d.status === 0 ? 'danger' : 'success'}>
                         {d.status === 0 ? '已停用' : '啟用中'}
                       </StatusBadge>
-                      {d.managed && <div className="text-muted text-sm">
+                      {mode === 'managed' && d.managed && <div className="text-muted text-sm">
                         {d.managed_strategy_applied ? '策略已確認' : '等待受控端確認策略'}
                       </div>}
                     </td>
