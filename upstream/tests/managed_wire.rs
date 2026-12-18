@@ -202,14 +202,39 @@ async fn ws_send(stream: &mut WsStream, msg: &RendezvousMessage) -> ResultType<(
     Ok(())
 }
 
+async fn ws_try_read(
+    stream: &mut WsStream,
+    timeout: Duration,
+) -> ResultType<Option<RendezvousMessage>> {
+    let message = tokio::time::timeout(timeout, async {
+        loop {
+            let message = stream
+                .next()
+                .await
+                .ok_or_else(|| hbb_common::anyhow::anyhow!("websocket closed"))??;
+            match message {
+                tungstenite::Message::Binary(bytes) => {
+                    return Ok(RendezvousMessage::parse_from_bytes(&bytes)?);
+                }
+                tungstenite::Message::Ping(payload) => {
+                    stream.send(tungstenite::Message::Pong(payload)).await?;
+                }
+                tungstenite::Message::Pong(_) => {}
+                other => hbb_common::bail!("unexpected websocket frame: {other:?}"),
+            }
+        }
+    })
+    .await;
+    match message {
+        Ok(message) => message.map(Some),
+        Err(_) => Ok(None),
+    }
+}
+
 async fn ws_read(stream: &mut WsStream) -> ResultType<RendezvousMessage> {
-    let msg = tokio::time::timeout(Duration::from_secs(8), stream.next())
+    ws_try_read(stream, Duration::from_secs(8))
         .await?
-        .ok_or_else(|| hbb_common::anyhow::anyhow!("websocket closed"))??;
-    let tungstenite::Message::Binary(bytes) = msg else {
-        hbb_common::bail!("expected binary websocket frame");
-    };
-    Ok(RendezvousMessage::parse_from_bytes(&bytes)?)
+        .ok_or_else(|| hbb_common::anyhow::anyhow!("websocket read timed out"))
 }
 
 fn punch_request(token: &str, license: &str) -> RendezvousMessage {
@@ -236,15 +261,18 @@ async fn authorized_ws_punch(
         denial = ws_read(stream) => {
             let denial = denial?;
             hbb_common::bail!(
-                "authorized websocket {controller} punch was denied: {:?}",
-                denial.punch_hole_response()
+                "authorized websocket {controller} received an unexpected message: {denial:?}"
             );
         }
     };
-    let Some(Union::PunchHole(punch)) = reply.union else {
-        hbb_common::bail!("expected the authorized websocket {controller} punch response");
-    };
-    Ok(punch)
+    match reply.union {
+        Some(Union::PunchHole(punch)) => Ok(punch),
+        other => {
+            hbb_common::bail!(
+                "expected the authorized websocket {controller} punch response, got {other:?}"
+            );
+        }
+    }
 }
 
 async fn check_websocket(
@@ -394,16 +422,16 @@ async fn check_websocket(
         response = ws_read(&mut web_b) => {
             let response = response?;
             hbb_common::bail!(
-                "web controller B received controller A's relay response: {:?}",
-                response.relay_response().uuid
+                "web controller B received an unexpected message while controller A awaited its relay response: {response:?}"
             );
         }
     };
     assert_eq!(relay_response.relay_response().uuid, relay_id);
-    let unexpected = tokio::time::timeout(Duration::from_millis(250), web_b.next()).await;
+    // Observe B for one normal response window after A receives the reply.
+    let unexpected = ws_try_read(&mut web_b, Duration::from_secs(8)).await?;
     assert!(
-        unexpected.is_err(),
-        "web controller B received an unexpected event: {unexpected:?}"
+        unexpected.is_none(),
+        "web controller B received an unexpected rendezvous message: {unexpected:?}"
     );
     assert!(matches!(
         read(&mut target).await?.union,
