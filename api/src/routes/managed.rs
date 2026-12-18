@@ -384,19 +384,43 @@ fn ensure_configured(state: &AppState) -> Result<&str, ApiError> {
         .ok_or_else(|| ApiError::forbidden("受控連線核心尚未設定"))
 }
 
-fn require_core(
-    state: &AppState,
-    headers: &HeaderMap,
-    action: &'static str,
-) -> Result<(), ApiError> {
-    let required = ensure_configured(state)?;
+#[derive(Clone, Copy)]
+enum CoreAction {
+    Register,
+    Authorize,
+    RelayLink,
+    RelayAdmission,
+}
+
+impl CoreAction {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Register => "register",
+            Self::Authorize => "authorize",
+            Self::RelayLink => "relay_link",
+            Self::RelayAdmission => "relay_admission",
+        }
+    }
+}
+
+fn require_core(state: &AppState, headers: &HeaderMap, action: CoreAction) -> Result<(), ApiError> {
+    let required = match ensure_configured(state) {
+        Ok(required) => required,
+        Err(error) => {
+            tracing::error!(
+                core_action = action.as_str(),
+                "managed core token is not configured"
+            );
+            return Err(error);
+        }
+    };
     let supplied = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
         .ok_or_else(|| {
             tracing::warn!(
-                core_action = action,
+                core_action = action.as_str(),
                 reason = "missing_or_malformed_bearer",
                 "managed core authentication denied"
             );
@@ -408,13 +432,13 @@ fn require_core(
             .ct_eq(Sha256::digest(supplied).as_slice()),
     ) {
         tracing::warn!(
-            core_action = action,
+            core_action = action.as_str(),
             reason = "invalid_bearer",
             "managed core authentication denied"
         );
         return Err(ApiError::unauthorized("連線核心驗證失敗"));
     }
-    tracing::info!(core_action = action, "managed core token accepted");
+    tracing::info!(core_action = action.as_str(), "managed core token accepted");
     Ok(())
 }
 
@@ -432,7 +456,7 @@ pub async fn core_register(
     headers: HeaderMap,
     Json(body): Json<RegisterEnvelope>,
 ) -> Result<Json<Value>, ApiError> {
-    require_core(&state, &headers, "register")?;
+    require_core(&state, &headers, CoreAction::Register)?;
     let pending = find_device(&state, &body.id).await?;
     let public_key = STANDARD.decode(&body.public_key).unwrap_or_default();
     if let Some(device) = pending {
@@ -514,6 +538,7 @@ async fn lookup_operator(
         tracing::warn!(
             operator_id = operator.id,
             source_ip = %ip,
+            reason = "ip_whitelist_mismatch",
             "managed operator IP whitelist denied"
         );
         return Err(unauthorized());
@@ -579,7 +604,7 @@ pub async fn core_authorize(
     headers: HeaderMap,
     Json(body): Json<Authorize>,
 ) -> Result<Json<Value>, ApiError> {
-    require_core(&state, &headers, "authorize")?;
+    require_core(&state, &headers, CoreAction::Authorize)?;
     let relay_host = if let Some(requested) = &body.relay_host {
         super::admin_relay::is_live(&state, requested)
             .await
@@ -691,7 +716,7 @@ pub async fn relay_link(
     headers: HeaderMap,
     Json(body): Json<RelayLink>,
 ) -> Result<StatusCode, ApiError> {
-    require_core(&state, &headers, "relay_link")?;
+    require_core(&state, &headers, CoreAction::RelayLink)?;
     let (device, proof): (Device, RelayLinkPayload) =
         verify_device(&state, body.proof, "relay-link").await?;
     if device.status == 0
@@ -719,7 +744,7 @@ pub async fn relay_admission(
     headers: HeaderMap,
     Json(body): Json<RelayAdmission>,
 ) -> Result<Json<Value>, ApiError> {
-    require_core(&state, &headers, "relay_admission")?;
+    require_core(&state, &headers, CoreAction::RelayAdmission)?;
     let affected = sqlx::query("UPDATE managed_sessions SET relay_claims = relay_claims + 1
         WHERE relay_uuid = ? AND relay_host = ? AND relay_claims < 2 AND state = 'pending'
         AND disconnect_at IS NULL
