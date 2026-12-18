@@ -42,7 +42,7 @@
 
 `RUSTDESK_CORE_TOKEN` 是 API、受管 hbbs 與 hbbr 共用的內部憑證。請放在部署環境的 Secret 或 `.env`，不要提交到版本庫或寫進日誌。輪替時產生新的隨機值，同步更新三個服務的設定，再於維護時段一起重建 `api`、`hbbs`、`hbbr`；新舊值不一致期間，核心呼叫會被 API 拒絕。
 
-`/api/internal/core/*` 僅供受管核心呼叫。維持 API 的 loopback 綁定，反向代理也不要轉送這些路徑。`/api/internal/core/authorize` 的 `source_ip` 依連線型態而定：原生連線使用受管核心看到的操作者 TCP 對端 IP；WebSocket 連線則使用 TLS 反向代理覆寫的 `X-Real-IP` 瀏覽器 IP。核心只有在驗證 WebSocket 代理密鑰、HTTPS 標記與單一 IP 格式後才採用該值，並透過已驗證的 core token 傳給 API；API 以此 IP 套用使用者的 IP 白名單。API 不會獨立驗證這個欄位的來源，而是信任持有 core token 的受管核心如實回報。若核心遭入侵或 token 外洩，攻擊者可能偽造 `source_ip` 繞過操作者 IP 白名單，因此 core token 必須妥善保管，且 core 端點不可公開暴露。不要讓核心從未受信任的代理標頭或瀏覽器欄位取值。缺少或錯誤 core token 的拒絕、操作者驗證失敗與授權結果會寫入結構化服務日誌；操作者事件包含目標設備與來源 IP、連線方式，只有能識別操作者時才包含其 ID。資料庫等非授權錯誤會記為服務錯誤，不會混成權限拒絕。日誌不包含 token。
+`/api/internal/core/*` 僅供受管核心呼叫。維持 API 的 loopback 綁定，反向代理也不要轉送這些路徑。核心 token 驗證成功或失敗都會以結構化服務日誌記錄操作名稱和拒絕原因，不記錄 token。`/api/internal/core/authorize` 的 `source_ip` 依連線型態而定：原生連線使用受管核心看到的操作者 TCP 對端 IP；WebSocket 連線則使用 TLS 反向代理覆寫的 `X-Real-IP` 瀏覽器 IP。核心只有在驗證 WebSocket 代理密鑰、HTTPS 標記與單一 IP 格式後才採用該值，並透過已驗證的 core token 傳給 API；API 以此 IP 套用使用者的 IP 白名單。API 不會獨立驗證這個欄位的來源，而是信任持有 core token 的受管核心如實回報。若核心遭入侵或 token 外洩，攻擊者可能偽造 `source_ip` 繞過操作者 IP 白名單，因此 core token 必須妥善保管，且 core 端點不可公開暴露。不要讓核心從未受信任的代理標頭或瀏覽器欄位取值。白名單拒絕會記錄明確的來源 IP 異常警告；操作者驗證失敗與授權結果也會寫入日誌，包含目標設備與來源 IP、連線方式，只有能識別操作者時才包含其 ID。資料庫等非授權錯誤會記為服務錯誤，不會混成權限拒絕。日誌不包含 token。
 
 可用獨立的 Docker 測試重跑部署、P2P 許可驗簽、中繼資料轉送、中斷指令，以及 WebSocket 授權／偽造標頭拒絕／停用設備拒絕／中繼配對。測試使用兩個內部網路的位址觸發 hbbs 的非區網打洞分支，再於同一測試容器內驗證兩端可用 TCP 雙向傳輸。Windows 和 macOS 桌面端還需執行兩台實機的遠端連線驗收。
 
