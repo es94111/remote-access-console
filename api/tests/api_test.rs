@@ -6,10 +6,19 @@ use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
+use std::future::Future;
+use std::io::Read;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use tower::ServiceExt;
 
 use rustdesk_api::config::Config;
 use rustdesk_api::db;
+use rustdesk_api::geoip::{GeoIpRefresher, GeoIpResolver, GeoIpSource};
+use rustdesk_api::routes::admin_client_config::{
+    NetworkWindowsInstallerProvider, OfficialWindowsInstaller, WindowsInstallerProvider,
+};
 use rustdesk_api::routes::{build_router, AppState};
 
 /// 建立測試 app。每次呼叫前清空所有資料表，確保冪等（需串行執行，見測試檔案底部）。
@@ -17,15 +26,34 @@ async fn test_app() -> axum::Router {
     test_app_with(|_| {}).await
 }
 
+/// 建立只在此 app 狀態停用限流的測試 router，恢復 process 環境，避免影響其他案例。
+struct RateLimitEnvRestore(Option<std::ffi::OsString>);
+
+impl Drop for RateLimitEnvRestore {
+    fn drop(&mut self) {
+        if let Some(value) = self.0.take() {
+            std::env::set_var("RUSTDESK_RATE_LIMIT_ENABLED", value);
+        } else {
+            std::env::remove_var("RUSTDESK_RATE_LIMIT_ENABLED");
+        }
+    }
+}
+
+async fn test_app_without_rate_limit() -> axum::Router {
+    let _restore = RateLimitEnvRestore(std::env::var_os("RUSTDESK_RATE_LIMIT_ENABLED"));
+    std::env::set_var("RUSTDESK_RATE_LIMIT_ENABLED", "false");
+    test_app().await
+}
+
 fn with_client_ip(app: &axum::Router, address: &str) -> axum::Router {
     let address: std::net::SocketAddr = address.parse().unwrap();
     app.clone().layer(axum::Extension(ConnectInfo(address)))
 }
 
-async fn test_app_with(configure: impl FnOnce(&mut Config)) -> axum::Router {
+fn test_config() -> Config {
     let url =
         std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL 未設定，請指向測試 MySQL 庫");
-    let mut cfg = Config {
+    Config {
         listen_addr: "0.0.0.0:21114".into(),
         database_url: url.clone(),
         jwt_secret: "test-secret".into(),
@@ -48,13 +76,80 @@ async fn test_app_with(configure: impl FnOnce(&mut Config)) -> axum::Router {
         build_retention_days: 30,
         build_quota_bytes: 10 * 1024 * 1024 * 1024,
         recording_dir: "/tmp/test-recordings".into(),
-    };
+    }
+}
+
+async fn test_app_with(configure: impl FnOnce(&mut Config)) -> axum::Router {
+    test_app_with_geoip_refresher(configure, None).await
+}
+
+async fn test_app_with_geoip_refresher(
+    configure: impl FnOnce(&mut Config),
+    geoip_refresher: Option<Arc<dyn GeoIpRefresher>>,
+) -> axum::Router {
+    test_app_with_services(configure, geoip_refresher, None).await
+}
+
+async fn test_app_with_services(
+    configure: impl FnOnce(&mut Config),
+    geoip_refresher: Option<Arc<dyn GeoIpRefresher>>,
+    windows_installer_provider: Option<Arc<dyn WindowsInstallerProvider>>,
+) -> axum::Router {
+    let mut cfg = test_config();
     configure(&mut cfg);
     let pool = db::init_pool(&cfg).await.expect("初始化測試資料庫失敗");
     reset_tables(&pool).await;
     db::seed_admin(&pool, &cfg).await.expect("種子管理員失敗");
-    let state = AppState::new(pool, cfg);
+    let geoip_refresher =
+        geoip_refresher.unwrap_or_else(|| Arc::new(rustdesk_api::geoip::NetworkGeoIpRefresher));
+    let windows_installer_provider =
+        windows_installer_provider.unwrap_or_else(|| Arc::new(NetworkWindowsInstallerProvider));
+    let state = AppState::with_services(pool, cfg, geoip_refresher, windows_installer_provider);
     build_router(state)
+}
+
+struct SuccessfulGeoIpRefresher {
+    calls: Arc<AtomicUsize>,
+}
+
+impl GeoIpRefresher for SuccessfulGeoIpRefresher {
+    fn refresh<'a>(
+        &'a self,
+        _resolver: &'a GeoIpResolver,
+        _db_path: &'a std::path::Path,
+        _license_key: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<GeoIpSource>> + Send + 'a>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(GeoIpSource::Dbip) })
+    }
+}
+
+struct SuccessfulWindowsInstallerProvider {
+    calls: Arc<AtomicUsize>,
+}
+
+impl WindowsInstallerProvider for SuccessfulWindowsInstallerProvider {
+    fn download<'a>(
+        &'a self,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<OfficialWindowsInstaller, rustdesk_api::error::ApiError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {
+            Ok(OfficialWindowsInstaller {
+                version: "test",
+                filename: "rustdesk-test-x86_64.msi",
+                source_url:
+                    "https://github.com/rustdesk/rustdesk/releases/download/test/rustdesk-test-x86_64.msi",
+                sha256: "d9302d3fd1208a05334de37c1d0f4ef3bf2cf3d9ee87408d76220eef4c6151ab",
+                bytes: b"test official msi bytes".to_vec(),
+            })
+        })
+    }
 }
 
 /// 清空資料表，避免測試間互相污染。
@@ -83,6 +178,7 @@ async fn reset_tables(pool: &sqlx::MySqlPool) {
         "tfa_backup_codes",
         "audit_logs",
         "peers",
+        "device_sightings",
         "devices",
         "address_books",
         "users",
@@ -123,6 +219,36 @@ async fn post_json(
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     (status, v)
+}
+
+async fn post_response(
+    app: &axum::Router,
+    path: &str,
+    token: Option<&str>,
+    body: Value,
+) -> axum::response::Response {
+    let mut req = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("content-type", "application/json");
+    if let Some(token) = token {
+        req = req.header("authorization", format!("Bearer {token}"));
+    }
+    app.clone()
+        .oneshot(req.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap()
+}
+
+fn assert_test_installer_zip(bytes: &[u8]) {
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    let mut installer = Vec::new();
+    archive
+        .by_name("rustdesk-test-x86_64.msi")
+        .unwrap()
+        .read_to_end(&mut installer)
+        .unwrap();
+    assert_eq!(installer, b"test official msi bytes");
 }
 
 /// 打一個 GET 請求，回傳 (status, json)。
@@ -250,6 +376,13 @@ async fn create_user(app: &axum::Router, token: &str, name: &str, password: &str
     )
     .await;
     v["guid"].as_str().expect("建立使用者應回 guid").to_string()
+}
+
+async fn test_pool() -> sqlx::MySqlPool {
+    sqlx::mysql::MySqlPoolOptions::new()
+        .connect(&test_config().database_url)
+        .await
+        .expect("連線測試資料庫失敗")
 }
 
 #[tokio::test]
@@ -477,8 +610,24 @@ async fn dashboard_recent_audits_include_created_at() {
     let admin = get_admin_token(&app).await;
     // 建立使用者會寫入一筆 console 審計日誌
     create_user(&app, &admin, "dash-user", "password123").await;
+    let pool = sqlx::mysql::MySqlPoolOptions::new()
+        .connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO audit_logs (kind, action, trust_level)
+         VALUES ('conn', 'quarantined_dashboard_test', 'quarantined')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let total_audits: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM audit_logs")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
     let (status, v) = get_json(&app, "/api/admin/dashboard/stats", Some(&admin)).await;
     assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["audit_logs"], total_audits.0 - 1);
     let recent = v["recent_audits"]
         .as_array()
         .expect("recent_audits 應為陣列");
@@ -489,6 +638,9 @@ async fn dashboard_recent_audits_include_created_at() {
             .all(|a| a["created_at"].is_string() && !a["created_at"].as_str().unwrap().is_empty()),
         "每筆近期活動都應有 created_at：{v}"
     );
+    assert!(!recent
+        .iter()
+        .any(|row| row["action"] == "quarantined_dashboard_test"));
 }
 
 #[tokio::test]
@@ -995,6 +1147,392 @@ async fn role_permission_enforced() {
     // gina 不能看使用者（無 users:list）
     let (s2, v2) = get_json(&app, "/api/users", Some(&gina_token)).await;
     assert_eq!(s2, StatusCode::FORBIDDEN, "{v2}");
+}
+
+/// BE-SEC-17：唯讀設定角色不可產製設定；獨立產製權限可讀預設設定，但不能覆寫伺服器目標。
+#[tokio::test]
+async fn client_bundle_permission_and_override_boundary() {
+    let windows_installer_calls = Arc::new(AtomicUsize::new(0));
+    let app = test_app_with_services(
+        |_| {},
+        None,
+        Some(Arc::new(SuccessfulWindowsInstallerProvider {
+            calls: windows_installer_calls.clone(),
+        })),
+    )
+    .await;
+    let admin = get_admin_token(&app).await;
+    let (_, relay) = post_json(
+        &app,
+        "/api/admin/settings/relay",
+        Some(&admin),
+        json!({"servers":[{"host":"relay.example.com","port":21117,"region":"TW"}]}),
+    )
+    .await;
+    assert_eq!(relay["servers"][0]["host"], "relay.example.com");
+
+    async fn delegated_token(
+        app: &axum::Router,
+        admin: &str,
+        username: &str,
+        perms: &str,
+    ) -> String {
+        let (_, role) = post_json(
+            app,
+            "/api/admin/roles",
+            Some(admin),
+            json!({"name":format!("role-{username}"),"perms":perms}),
+        )
+        .await;
+        let user_guid = create_user(app, admin, username, "password123").await;
+        let (status, assigned) = post_json(
+            app,
+            &format!("/api/users/{user_guid}/role"),
+            Some(admin),
+            json!({"role_guid":role["guid"]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{assigned}");
+        let (_, login) = post_json(
+            app,
+            "/api/admin/login",
+            None,
+            json!({"username":username,"password":"password123"}),
+        )
+        .await;
+        login["access_token"].as_str().unwrap().to_string()
+    }
+
+    let viewer = delegated_token(&app, &admin, "bundle-viewer", "settings:view").await;
+    for path in ["/api/admin/settings/client-config", "/api/client-config"] {
+        let (status, body) = get_json(&app, path, Some(&viewer)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {body}");
+    }
+    for (path, body) in [
+        ("/api/admin/settings/client-bundle", json!({})),
+        ("/api/admin/settings/client-installer/windows", json!({})),
+    ] {
+        let (status, _) = post_json(&app, path, Some(&viewer), body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+    }
+
+    let generator =
+        delegated_token(&app, &admin, "bundle-generator", "client-bundle:generate").await;
+    let (status, config) =
+        get_json(&app, "/api/admin/settings/client-config", Some(&generator)).await;
+    assert_eq!(status, StatusCode::OK, "{config}");
+    let (status, _) = post_json(
+        &app,
+        "/api/admin/settings/client-bundle",
+        Some(&generator),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let installer_response = post_response(
+        &app,
+        "/api/admin/settings/client-installer/windows",
+        Some(&generator),
+        json!({}),
+    )
+    .await;
+    assert_eq!(installer_response.status(), StatusCode::OK);
+    assert_eq!(
+        installer_response.headers()[axum::http::header::CONTENT_TYPE],
+        "application/zip"
+    );
+    let installer_bytes = installer_response
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
+    assert_test_installer_zip(&installer_bytes);
+    assert_eq!(windows_installer_calls.load(Ordering::SeqCst), 1);
+    for field in ["id_server", "relay_server", "api_server", "hbbs_key"] {
+        let mut override_body = serde_json::Map::new();
+        override_body.insert(
+            field.to_owned(),
+            json!(if field == "hbbs_key" {
+                "attacker-key"
+            } else {
+                "attacker.example:21116"
+            }),
+        );
+        for path in [
+            "/api/admin/settings/client-bundle",
+            "/api/admin/settings/client-installer/windows",
+        ] {
+            let (status, body) = post_json(
+                &app,
+                path,
+                Some(&generator),
+                Value::Object(override_body.clone()),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "{field} override {path}: {body}"
+            );
+        }
+    }
+
+    let key = "AUDIT-SECRET-HBBS-KEY";
+    let (status, _) = post_json(
+        &app,
+        "/api/admin/settings/client-bundle",
+        Some(&admin),
+        json!({"id_server":"id.override.example:21116","relay_server":"relay.override.example:21117","api_server":"https://api.override.example:21114","hbbs_key":key}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let installer_response = post_response(
+        &app,
+        "/api/admin/settings/client-installer/windows",
+        Some(&admin),
+        json!({}),
+    )
+    .await;
+    assert_eq!(installer_response.status(), StatusCode::OK);
+    let installer_bytes = installer_response
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
+    assert_test_installer_zip(&installer_bytes);
+    assert_eq!(windows_installer_calls.load(Ordering::SeqCst), 2);
+    let (_, logs) = get_json(&app, "/api/audits/console?limit=100", Some(&admin)).await;
+    let bundle_log = logs["logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|log| {
+            log["action"] == "settings_client_bundle"
+                && log["detail"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("id.override.example")
+        })
+        .expect("管理員覆寫產製應記錄目標摘要");
+    let detail = bundle_log["detail"].as_str().unwrap();
+    assert!(detail.contains("relay.override.example"));
+    assert!(detail.contains("api.override.example"));
+    assert!(detail.contains("\"hbbs_key\":true"));
+    assert!(!detail.contains(key), "audit 不可記錄 hbbs key 明文");
+    assert!(logs["logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|log| log["action"] == "settings_client_windows_installer"));
+}
+
+/// BE-SEC-16：持有設定寫入及 IdP 更新權限的委派管理員，仍不能改動安全邊界設定。
+#[tokio::test]
+async fn delegated_security_settings_writes_are_admin_only() {
+    // 委派請求必須在 GeoIP/SMTP/IdP 外連前被拒。管理員 GeoIP 正向路徑使用
+    // fake refresher 驗證完整 HTTP handler 與 audit，避免連到正式下載站。
+    let geoip_refresh_calls = Arc::new(AtomicUsize::new(0));
+    let app = test_app_with_geoip_refresher(
+        |cfg| cfg.geoip_source = "invalid-test-source".into(),
+        Some(Arc::new(SuccessfulGeoIpRefresher {
+            calls: geoip_refresh_calls.clone(),
+        })),
+    )
+    .await;
+    let admin = get_admin_token(&app).await;
+    let (_, role) = post_json(
+        &app,
+        "/api/admin/roles",
+        Some(&admin),
+        json!({"name":"security-settings-delegate","perms":"settings:update,settings:relay_geo,oidc:update,ldap:update,saml:update"}),
+    )
+    .await;
+    let guid = create_user(&app, &admin, "security-delegate", "password123").await;
+    let (status, assigned) = post_json(
+        &app,
+        &format!("/api/users/{guid}/role"),
+        Some(&admin),
+        json!({"role_guid":role["guid"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{assigned}");
+    let (_, login) = post_json(
+        &app,
+        "/api/admin/login",
+        None,
+        json!({"username":"security-delegate","password":"password123"}),
+    )
+    .await;
+    let delegate = login["access_token"].as_str().unwrap();
+
+    // 每個管理員路徑都指定精確結果；測試／探測端點在空設定下應回 400，
+    // 寫入端點則應成功。
+    let matrix = [
+        (
+            "branding",
+            "/api/admin/settings/branding",
+            json!({"app_name":"forbidden"}),
+            Some(StatusCode::OK),
+        ),
+        (
+            "relay",
+            "/api/admin/settings/relay",
+            json!({"servers":[{"host":"forbidden.example.com","port":21117}]}),
+            Some(StatusCode::OK),
+        ),
+        (
+            "GeoIP refresh",
+            "/api/admin/settings/relay/refresh-geoip",
+            json!({}),
+            Some(StatusCode::OK),
+        ),
+        (
+            "hbbs key",
+            "/api/admin/settings/hbbs-key",
+            json!({"hbbs_key":"forbidden-key"}),
+            Some(StatusCode::OK),
+        ),
+        (
+            "other switches",
+            "/api/admin/settings/other",
+            json!({"only_admin_can_view_logs":false,"disable_accessible_devices":false,"allow_share_ab_cross_group":true}),
+            Some(StatusCode::OK),
+        ),
+        (
+            "TFA enforced",
+            "/api/admin/settings/tfa-enforced",
+            json!({"tfa_enforced":false}),
+            Some(StatusCode::OK),
+        ),
+        (
+            "login policy",
+            "/api/admin/settings/login-policy",
+            json!({"password_min_length":12,"password_require_special":false,"login_max_attempts":5}),
+            Some(StatusCode::OK),
+        ),
+        (
+            "SMTP settings",
+            "/api/admin/settings/smtp",
+            json!({"provider":"smtp","smtp_host":"","smtp_port":587,"smtp_user":"","smtp_pass":"","smtp_from":""}),
+            Some(StatusCode::OK),
+        ),
+        (
+            "SMTP test",
+            "/api/admin/settings/smtp/test",
+            json!({"to":""}),
+            Some(StatusCode::BAD_REQUEST),
+        ),
+        (
+            "audit retention",
+            "/api/admin/settings/audit-retention",
+            json!({"days":90}),
+            Some(StatusCode::OK),
+        ),
+        (
+            "deployment preset",
+            "/api/admin/settings/deployment-preset",
+            json!({"address_book_name":"","tag":"","alias":"","note":""}),
+            Some(StatusCode::OK),
+        ),
+        (
+            "settings import",
+            "/api/admin/settings/import",
+            json!({"version":"1","settings":[],"admin_roles":[],"strategies":[],"control_roles":[],"alarm_rules":[]}),
+            Some(StatusCode::OK),
+        ),
+        (
+            "OIDC settings",
+            "/api/admin/settings/oidc",
+            json!({"oidc_enabled":false,"oidc_issuer":"","oidc_client_id":"","oidc_client_secret":"","oidc_scopes":"openid profile email","oidc_display_name":""}),
+            Some(StatusCode::OK),
+        ),
+        (
+            "OIDC test",
+            "/api/admin/settings/oidc/test",
+            json!({}),
+            Some(StatusCode::BAD_REQUEST),
+        ),
+        (
+            "LDAP settings",
+            "/api/admin/settings/ldap",
+            json!({"ldap_enabled":false,"ldap_url":"","ldap_bind_dn":"","ldap_user_base":"","ldap_user_filter":"","ldap_display_name_attr":"cn","ldap_starttls":false,"ldap_search_scope":"sub","ldap_bind_password":""}),
+            Some(StatusCode::OK),
+        ),
+        (
+            "LDAP test",
+            "/api/admin/settings/ldap/test",
+            json!({}),
+            Some(StatusCode::BAD_REQUEST),
+        ),
+        (
+            "SAML settings",
+            "/api/admin/settings/saml",
+            json!({"saml_enabled":false,"saml_entity_id":"","saml_idp_metadata_url":"","saml_idp_sso_url":"","saml_idp_entity_id":"https://idp.example.test","saml_acs_url":"","saml_cert":"","saml_display_name":""}),
+            Some(StatusCode::OK),
+        ),
+        (
+            "SAML test",
+            "/api/admin/settings/saml/test",
+            json!({}),
+            Some(StatusCode::BAD_REQUEST),
+        ),
+        (
+            "SAML binding create",
+            "/api/admin/settings/saml/bindings",
+            json!({"user_guid":guid,"name_id":"admin-matrix@example.test","idp_entity_id":"https://idp.example.test"}),
+            Some(StatusCode::OK),
+        ),
+    ];
+    for (label, path, body, _) in &matrix {
+        let (status, response) = post_json(&app, path, Some(delegate), body.clone()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{label} {path}: {response}");
+    }
+    let (status, response) = delete_json(
+        &app,
+        "/api/admin/settings/saml/bindings/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        Some(delegate),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "SAML binding delete: {response}"
+    );
+
+    let mut created_binding_hash = None;
+    for (label, path, body, expected_admin_status) in &matrix {
+        let (status, response) = post_json(&app, path, Some(&admin), body.clone()).await;
+        assert_eq!(
+            status,
+            expected_admin_status.expect("每個矩陣項目都應明列管理員預期狀態碼"),
+            "administrator result for {label} {path}: {response}"
+        );
+        if *label == "SAML binding create" {
+            assert_eq!(status, StatusCode::OK, "{label}: {response}");
+            created_binding_hash = response["identity_hash"].as_str().map(str::to_owned);
+        }
+    }
+    assert_eq!(
+        geoip_refresh_calls.load(Ordering::SeqCst),
+        1,
+        "管理員 GeoIP refresh 應呼叫注入的更新服務一次"
+    );
+    let (_, console_audits) = get_json(&app, "/api/audits/console?limit=100", Some(&admin)).await;
+    assert!(console_audits["logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|log| log["action"] == "settings_relay_geo"));
+    let identity_hash = created_binding_hash.expect("管理員應成功建立 SAML 綁定");
+    let (status, response) = delete_json(
+        &app,
+        &format!("/api/admin/settings/saml/bindings/{identity_hash}"),
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "管理員解除 SAML 綁定：{response}");
 }
 
 /// Admin Role 三型態：global 全看；individual 只看自己的設備；
@@ -1531,13 +2069,15 @@ async fn unauthenticated_audit_upload_is_visible_and_deduplicated() {
     .await;
     let event = json!({
         "id":"audit-device","uuid":"u","action":"new","conn_id":7,
+        "ip":"192.0.2.99",
         "nonce":"0ca5a5c2-14e8-46eb-8f20-1c26810ce701"
     });
 
-    let (s1, first) = post_json(&app, "/api/audit/conn", None, event.clone()).await;
+    let reporter_app = with_client_ip(&app, "198.51.100.25:4321");
+    let (s1, first) = post_json(&reporter_app, "/api/audit/conn", None, event.clone()).await;
     assert_eq!(s1, StatusCode::OK);
     assert!(first.is_null());
-    let (s2, second) = post_json(&app, "/api/audit/conn", None, event).await;
+    let (s2, second) = post_json(&reporter_app, "/api/audit/conn", None, event).await;
     assert_eq!(s2, StatusCode::OK);
     assert!(second.is_null());
 
@@ -1546,6 +2086,66 @@ async fn unauthenticated_audit_upload_is_visible_and_deduplicated() {
     assert_eq!(logs["logs"].as_array().unwrap().len(), 1);
     assert_eq!(logs["logs"][0]["action"], "new");
     assert!(logs["logs"][0]["device_id"].is_number());
+    assert_eq!(logs["logs"][0]["trust_level"], "unverified");
+    assert_eq!(logs["logs"][0]["reporter_ip"], "198.51.100.25");
+    assert_eq!(logs["logs"][0]["source_ip"], "192.0.2.99");
+
+    let (s4, filtered) = get_json(
+        &app,
+        "/api/audits/conn?trust_level=unverified",
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(s4, StatusCode::OK, "{filtered}");
+    assert_eq!(filtered["logs"].as_array().unwrap().len(), 1);
+    assert_eq!(filtered["logs"][0]["trust_level"], "unverified");
+    let (s5, invalid) = get_json(&app, "/api/audits/conn?trust_level=invalid", Some(&admin)).await;
+    assert_eq!(s5, StatusCode::BAD_REQUEST, "{invalid}");
+}
+
+/// 舊有 audit_logs 列在升級時保留，並取得未驗證預設值；新增欄位後清單查詢仍可用。
+#[tokio::test]
+async fn audit_trust_columns_migrate_legacy_rows() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+    let pool = sqlx::mysql::MySqlPoolOptions::new()
+        .connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+
+    sqlx::query("ALTER TABLE audit_logs DROP COLUMN reporter_ip, DROP COLUMN trust_level")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO audit_logs (kind, action, detail) VALUES ('conn', 'legacy_migration_test', 'old row')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let migrated_pool = db::init_pool(&test_config()).await.unwrap();
+    let (trust_level, reporter_ip): (String, Option<String>) = sqlx::query_as(
+        "SELECT trust_level, reporter_ip FROM audit_logs WHERE action = 'legacy_migration_test'",
+    )
+    .fetch_one(&migrated_pool)
+    .await
+    .unwrap();
+    assert_eq!(trust_level, "unverified");
+    assert!(reporter_ip.is_none());
+
+    let (status, logs) = get_json(
+        &app,
+        "/api/audits/conn?trust_level=unverified",
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{logs}");
+    assert!(logs["logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["action"] == "legacy_migration_test"));
 }
 
 /// only-admin 開關會覆蓋一般管理角色原有的日誌權限。
@@ -1814,6 +2414,8 @@ async fn audit_csv_and_api_token_query() {
     let csv = response.into_body().collect().await.unwrap().to_bytes();
     let csv = String::from_utf8(csv.to_vec()).unwrap();
     assert!(csv.contains("settings_update"));
+    assert!(csv.starts_with("id,created_at,user_id,user_name,device_id,device_name,kind,action,detail,note,controller_name,source_device,target_device,source_ip,reporter_ip,trust_level,"));
+    assert!(csv.contains("unverified"));
 
     let (s2, created) = post_json(
         &app,
@@ -2127,6 +2729,23 @@ async fn devices_deploy_result_codes() {
     .await;
     assert_eq!(s0, StatusCode::OK);
 
+    let (sighting_status, sighting_body) = post_json(
+        &app,
+        "/api/heartbeat",
+        None,
+        json!({"id":"1003","uuid":"u3","name":"seen-before-deploy"}),
+    )
+    .await;
+    assert_eq!(sighting_status, StatusCode::OK, "{sighting_body}");
+    let pool = test_pool().await;
+    let sighting_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM device_sightings WHERE guid='1003'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(sighting_count, 1);
+    pool.close().await;
+
     // 缺 pk → INVALID_INPUT
     let (s2, v2) = post_json(
         &app,
@@ -2148,6 +2767,17 @@ async fn devices_deploy_result_codes() {
     .await;
     assert_eq!(s3, StatusCode::OK, "{v3}");
     assert_eq!(v3["result"], "OK");
+    let pool = test_pool().await;
+    let sighting_after_deploy: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM device_sightings WHERE guid='1003'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        sighting_after_deploy, 0,
+        "成功 deploy 轉正後要移除 sighting"
+    );
+    pool.close().await;
 
     // 重複 id → ID_TAKEN
     let (s4, v4) = post_json(
@@ -2181,7 +2811,7 @@ async fn console_audit_logs_record_admin_actions() {
         .as_array()
         .unwrap()
         .iter()
-        .any(|l| l["action"] == "user_create"));
+        .any(|l| l["action"] == "user_create" && l["trust_level"] == "authenticated"));
     // 管理員登入本身也會寫入 user_login
     assert!(logs["logs"]
         .as_array()
@@ -4053,7 +4683,15 @@ async fn disabled_device_heartbeat_does_not_revive() {
     let app = test_app().await;
     let admin = get_admin_token(&app).await;
 
-    // 首次 heartbeat 建立設備
+    // 預先建立已核准設備；未認證 heartbeat 不再直接建立設備列。
+    let pool = sqlx::mysql::MySqlPoolOptions::new()
+        .connect(&test_config().database_url)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO devices (guid,name) VALUES ('dev-off','PC1')")
+        .execute(&pool)
+        .await
+        .unwrap();
     let (s0, _) = post_json(
         &app,
         "/api/heartbeat",
@@ -4127,6 +4765,615 @@ async fn disabled_device_heartbeat_does_not_revive() {
         revived["last_online"], last_online_1,
         "啟用後 heartbeat 應更新 last_online"
     );
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn uuid_binding_enforce_controls_unverified_metadata_writes() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+    let pool = sqlx::mysql::MySqlPoolOptions::new()
+        .connect(&test_config().database_url)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO devices (guid,name,device_uuid,uuid_bound_at) VALUES ('uuid-policy','trusted','uuid-real',NOW())")
+        .execute(&pool).await.unwrap();
+
+    let (strict_status, _) = post_json(
+        &app,
+        "/api/heartbeat",
+        None,
+        json!({"id":"uuid-policy","uuid":"uuid-forged","name":"forged-strict"}),
+    )
+    .await;
+    assert_eq!(strict_status, StatusCode::OK);
+    let strict_name: String =
+        sqlx::query_scalar("SELECT name FROM devices WHERE guid='uuid-policy'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(strict_name, "trusted");
+
+    let (switch_status, switch_response) = post_json(
+        &app,
+        "/api/admin/settings/other",
+        Some(&admin),
+        json!({
+            "only_admin_can_view_logs":false,
+            "disable_accessible_devices":false,
+            "allow_share_ab_cross_group":true,
+            "require_deploy":false,
+            "uuid_binding_enforce":false
+        }),
+    )
+    .await;
+    assert_eq!(switch_status, StatusCode::OK, "{switch_response}");
+    let (log_only_status, _) = post_json(
+        &app,
+        "/api/heartbeat",
+        None,
+        json!({"id":"uuid-policy","uuid":"uuid-forged","name":"forged-log-only"}),
+    )
+    .await;
+    assert_eq!(log_only_status, StatusCode::OK);
+    let (name, uuid): (String, Option<String>) =
+        sqlx::query_as("SELECT name,device_uuid FROM devices WHERE guid='uuid-policy'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(name, "forged-log-only");
+    assert_eq!(
+        uuid.as_deref(),
+        Some("uuid-real"),
+        "log-only 不可重綁信任 UUID"
+    );
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn login_owner_takeover_and_uuid_mismatch_are_quarantined_with_reporter_ip() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+    create_user(&app, &admin, "owner-a", "password123").await;
+    create_user(&app, &admin, "owner-b", "password123").await;
+    let pool = test_pool().await;
+
+    let owner_app = with_client_ip(&app, "198.51.100.10:1234");
+    let (s1, v1) = post_json(
+        &owner_app,
+        "/api/login",
+        None,
+        json!({"username":"owner-a","password":"password123","id":"owned-device","uuid":"uuid-a","type":"account","deviceInfo":{"name":"trusted-name","os":"linux","type":"client"}}),
+    ).await;
+    assert_eq!(s1, StatusCode::OK, "{v1}");
+    let owner_id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE name='owner-a'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let first_uuid: Option<String> =
+        sqlx::query_scalar("SELECT device_uuid FROM devices WHERE guid='owned-device'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        first_uuid.as_deref(),
+        Some("uuid-a"),
+        "首次登入應綁定非空 UUID"
+    );
+    let (legacy_status, legacy_login) = post_json(&owner_app, "/api/login", None,
+        json!({"username":"owner-a","password":"password123","id":"owned-device","uuid":"","type":"account","deviceInfo":{"name":"legacy-name","os":"legacy-os","type":"client"}})).await;
+    assert_eq!(
+        legacy_status,
+        StatusCode::OK,
+        "空 UUID 舊 client 登入應相容：{legacy_login}"
+    );
+    let legacy_uuid: Option<String> =
+        sqlx::query_scalar("SELECT device_uuid FROM devices WHERE guid='owned-device'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        legacy_uuid.as_deref(),
+        Some("uuid-a"),
+        "空 UUID 舊登入不可清除既有綁定"
+    );
+    sqlx::query("UPDATE devices SET name='trusted-name',os='linux' WHERE guid='owned-device'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE devices SET last_online='2001-02-03 04:05:06', last_ip='203.0.113.8' WHERE guid='owned-device'")
+        .execute(&pool).await.unwrap();
+
+    let attacker_app = with_client_ip(&app, "198.51.100.20:4321");
+    let (s2, v2) = post_json(
+        &attacker_app,
+        "/api/login",
+        None,
+        json!({"username":"owner-b","password":"password123","id":"owned-device","uuid":"uuid-a","type":"account","deviceInfo":{"name":"attacker-name","os":"windows","type":"client"}}),
+    ).await;
+    assert_eq!(
+        s2,
+        StatusCode::OK,
+        "帳號登入仍成功，但設備註冊必須遭拒：{v2}"
+    );
+    let (owner, name, os, last_ip, last_online): (i64, String, String, String, Option<String>) =
+        sqlx::query_as("SELECT owner_user_id,name,os,last_ip,DATE_FORMAT(last_online,'%Y-%m-%d %H:%i:%s') FROM devices WHERE guid='owned-device'")
+            .fetch_one(&pool).await.unwrap();
+    assert_eq!(owner, owner_id);
+    assert_eq!(
+        (
+            name.as_str(),
+            os.as_str(),
+            last_ip.as_str(),
+            last_online.as_deref()
+        ),
+        (
+            "trusted-name",
+            "linux",
+            "203.0.113.8",
+            Some("2001-02-03 04:05:06")
+        )
+    );
+    let audit: (String, String, Option<String>, String) = sqlx::query_as(
+        "SELECT action,trust_level,reporter_ip,detail FROM audit_logs WHERE action='device_owner_takeover_blocked' ORDER BY id DESC LIMIT 1")
+        .fetch_one(&pool).await.unwrap();
+    assert_eq!(audit.0, "device_owner_takeover_blocked");
+    assert_eq!(audit.1, "quarantined");
+    assert_eq!(audit.2.as_deref(), Some("198.51.100.20"));
+    assert!(audit.3.contains("owned-device"));
+
+    let (s3, v3) = post_json(
+        &owner_app,
+        "/api/login",
+        None,
+        json!({"username":"owner-a","password":"password123","id":"owned-device","uuid":"uuid-forged","type":"account","deviceInfo":{"name":"forged-name","os":"windows","type":"client"}}),
+    ).await;
+    assert_eq!(s3, StatusCode::OK, "{v3}");
+    let (name_after, uuid_after): (String, String) =
+        sqlx::query_as("SELECT name,device_uuid FROM devices WHERE guid='owned-device'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(name_after, "trusted-name");
+    assert_eq!(uuid_after, "uuid-a");
+    let mismatch_ip: Option<String> = sqlx::query_scalar(
+        "SELECT reporter_ip FROM audit_logs WHERE action='device_uuid_mismatch' ORDER BY id DESC LIMIT 1")
+        .fetch_one(&pool).await.unwrap();
+    assert_eq!(mismatch_ip.as_deref(), Some("198.51.100.10"));
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn unknown_sightings_aggregate_validate_input_and_promote_on_login() {
+    let app = test_app_without_rate_limit().await;
+    let admin = get_admin_token(&app).await;
+    create_user(&app, &admin, "sighting-user", "password123").await;
+    let pool = test_pool().await;
+    let devices_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM devices")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    for _ in 0..1_000 {
+        let (status, body) = post_json(&app, "/api/heartbeat", None,
+            json!({"id":"sighting-1000","uuid":"uuid-seen","name":"seen-host","os":"linux","platform":"x86_64"})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let devices_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM devices")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        devices_after, devices_before,
+        "未認證 sighting 不得建立設備列"
+    );
+    let sighting: (u64, i64) = sqlx::query_as(
+        "SELECT MAX(count), COUNT(*) FROM device_sightings WHERE guid='sighting-1000'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(sighting, (1_000, 1), "同一來源的 1,000 次上報應聚合成一列");
+
+    sqlx::query(
+        "INSERT INTO device_sightings (guid,reporter_ip,first_seen,last_seen)
+         VALUES ('expired-not-approvable','203.0.113.55',
+                 DATE_SUB(NOW(), INTERVAL 31 DAY), DATE_SUB(NOW(), INTERVAL 31 DAY))",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // 管理端只回傳最近 500 筆；先驗證 sighting 可見，再建立大量配額
+    // fixture，避免它被後續較新的測試資料擠出回應上限。
+    let (admin_list_status, admin_list) =
+        get_json(&app, "/api/admin/device-sightings", Some(&admin)).await;
+    assert_eq!(admin_list_status, StatusCode::OK, "{admin_list}");
+    assert!(admin_list["sightings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["guid"] == "sighting-1000"));
+    assert!(!admin_list["sightings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["guid"] == "expired-not-approvable"));
+    let stale_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM device_sightings WHERE guid='expired-not-approvable'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stale_count, 1, "清單隱藏過期列時不應同步觸發清理");
+    let (stale_approve_status, _) = post_json(
+        &app,
+        "/api/admin/device-sightings/expired-not-approvable/approve",
+        Some(&admin),
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        stale_approve_status,
+        StatusCode::NOT_FOUND,
+        "過期 sighting 不可透過管理端核准"
+    );
+
+    let capped_source = with_client_ip(&app, "198.51.100.88:1234");
+    for index in 0..990 {
+        let (status, body) = post_json(
+            &capped_source,
+            "/api/heartbeat",
+            None,
+            json!({"id":format!("cap-guid-{index}")}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let mut concurrent_posts = tokio::task::JoinSet::new();
+    for index in 0..50 {
+        let source = capped_source.clone();
+        concurrent_posts.spawn(async move {
+            post_json(
+                &source,
+                "/api/heartbeat",
+                None,
+                json!({"id":format!("cap-concurrent-{index}")}),
+            )
+            .await
+        });
+    }
+    while let Some(result) = concurrent_posts.join_next().await {
+        let (status, body) = result.expect("並行 sighting request 不得 panic");
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let per_ip_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM device_sightings WHERE reporter_ip='198.51.100.88'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(per_ip_count, 1_000, "單一來源最多保留 1,000 個 GUID");
+
+    sqlx::query("INSERT INTO device_sightings (guid,reporter_ip,last_seen) VALUES ('stale-cap-guid','198.51.100.88',DATE_SUB(NOW(), INTERVAL 31 DAY))")
+        .execute(&pool).await.unwrap();
+    let (stale_status, stale_body) = post_json(
+        &capped_source,
+        "/api/heartbeat",
+        None,
+        json!({"id":"stale-cap-guid"}),
+    )
+    .await;
+    assert_eq!(stale_status, StatusCode::OK, "{stale_body}");
+    let (active_count, stale_rows): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM device_sightings WHERE reporter_ip='198.51.100.88' AND last_seen >= DATE_SUB(NOW(), INTERVAL 30 DAY)), (SELECT COUNT(*) FROM device_sightings WHERE guid='stale-cap-guid' AND reporter_ip='198.51.100.88')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        active_count, 1_000,
+        "舊 pair 不得繞過來源 IP 活躍 GUID 上限"
+    );
+    assert_eq!(stale_rows, 0, "滿額時舊 pair 應刪除且不得重新活化");
+
+    sqlx::query("INSERT INTO device_sightings (guid,reporter_ip,last_seen) VALUES ('expired-a','203.0.113.77',DATE_SUB(NOW(), INTERVAL 31 DAY)),('expired-b','203.0.113.77',DATE_SUB(NOW(), INTERVAL 31 DAY)),('expired-c','203.0.113.77',DATE_SUB(NOW(), INTERVAL 31 DAY))")
+        .execute(&pool).await.unwrap();
+    let cleanup_source = with_client_ip(&app, "203.0.113.88:1234");
+    let (cleanup_status, cleanup_body) = post_json(
+        &cleanup_source,
+        "/api/heartbeat",
+        None,
+        json!({"id":"cleanup-trigger"}),
+    )
+    .await;
+    assert_eq!(cleanup_status, StatusCode::OK, "{cleanup_body}");
+    let expired_remaining: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM device_sightings WHERE guid IN ('expired-a','expired-b','expired-c')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        expired_remaining, 0,
+        "每次 sighting 最多清理 1,000 列過期資料"
+    );
+    let (user_login_status, user_login) = post_json(&app, "/api/login", None,
+        json!({"username":"sighting-user","password":"password123","id":"list-reader","uuid":"list-reader-uuid","type":"account"})).await;
+    assert_eq!(user_login_status, StatusCode::OK, "{user_login}");
+    let reader_token = user_login["access_token"].as_str().unwrap();
+    let (reader_list_status, _) =
+        get_json(&app, "/api/admin/device-sightings", Some(reader_token)).await;
+    assert_eq!(
+        reader_list_status,
+        StatusCode::FORBIDDEN,
+        "一般使用者不可讀待核准設備"
+    );
+
+    for invalid in [
+        "bad id".to_string(),
+        "x".repeat(65),
+        "bad\u{0001}id".to_string(),
+    ] {
+        for route in ["/api/heartbeat", "/api/sysinfo"] {
+            let (status, _) =
+                post_json(&app, route, None, json!({"id":invalid,"name":"bad"})).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "route={route}, id={invalid:?}"
+            );
+        }
+    }
+    let (status, _) = post_json(
+        &app,
+        "/api/heartbeat",
+        None,
+        json!({"id":"valid-but-control","name":"bad\u{0007}name"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (login_uuid_status, _) = post_json(&app, "/api/login", None,
+        json!({"username":"does-not-matter","password":"x","id":"valid-login-id","uuid":"bad\u{0001}uuid"})).await;
+    assert_eq!(
+        login_uuid_status,
+        StatusCode::BAD_REQUEST,
+        "login 不得透過 UUID 控制字元繞過驗證"
+    );
+    let invalid_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM device_sightings WHERE guid LIKE 'bad%' OR guid='valid-but-control'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(invalid_rows, 0, "無效資料不得落入 sightings");
+
+    let (login_status, login) = post_json(&app, "/api/login", None,
+        json!({"username":"sighting-user","password":"password123","id":"sighting-1000","uuid":"uuid-seen","type":"account"})).await;
+    assert_eq!(login_status, StatusCode::OK, "{login}");
+    let (registered, remaining): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM devices WHERE guid='sighting-1000'), (SELECT COUNT(*) FROM device_sightings WHERE guid='sighting-1000')")
+        .fetch_one(&pool).await.unwrap();
+    assert_eq!(registered, 1);
+    assert_eq!(remaining, 0, "正式登入註冊後應清除 sighting");
+
+    let (legacy_sighting_status, _) = post_json(
+        &app,
+        "/api/heartbeat",
+        None,
+        json!({"id":"legacy-sighting-promotion"}),
+    )
+    .await;
+    assert_eq!(legacy_sighting_status, StatusCode::OK);
+    let (legacy_promote_status, legacy_promote) = post_json(&app, "/api/login", None,
+        json!({"username":"sighting-user","password":"password123","id":"legacy-sighting-promotion","uuid":"","type":"account"})).await;
+    assert_eq!(legacy_promote_status, StatusCode::OK, "{legacy_promote}");
+    let legacy_sighting_left: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM device_sightings WHERE guid='legacy-sighting-promotion'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        legacy_sighting_left, 0,
+        "即使 UPDATE 的 changed rows 為 0，合法空 UUID 登入亦要清 sighting"
+    );
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn device_sightings_global_cap_rejects_new_guid() {
+    let app = test_app_without_rate_limit().await;
+    let pool = test_pool().await;
+    sqlx::query(
+        "INSERT INTO device_sightings (guid,reporter_ip)
+         SELECT CONCAT('global-cap-',LPAD(n,5,'0')),
+                CONCAT('198.51.100.',FLOOR(n/500)+1)
+         FROM (
+             SELECT a.n + 10*b.n + 100*c.n + 1000*d.n AS n
+             FROM (SELECT 0 n UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9) a
+             CROSS JOIN (SELECT 0 n UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9) b
+             CROSS JOIN (SELECT 0 n UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9) c
+             CROSS JOIN (SELECT 0 n UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9) d
+         ) generated_numbers
+         WHERE n < 10000",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let source = with_client_ip(&app, "203.0.113.99:1234");
+    let (status, body) = post_json(
+        &source,
+        "/api/heartbeat",
+        None,
+        json!({"id":"global-cap-rejected"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "超過全表上限時仍需相容回應：{body}");
+    let (total, new_guid): (i64, i64) =
+        sqlx::query_as("SELECT (SELECT COUNT(*) FROM device_sightings), (SELECT COUNT(*) FROM device_sightings WHERE guid='global-cap-rejected')")
+            .fetch_one(&pool).await.unwrap();
+    assert_eq!(total, 10_000, "全表已滿時不得插入第 10,001 列");
+    assert_eq!(new_guid, 0, "全表已滿時應靜默拒絕新 GUID");
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn bound_uuid_heartbeat_sysinfo_and_legacy_empty_uuid_are_compatible() {
+    let app = test_app().await;
+    let pool = test_pool().await;
+    sqlx::query("INSERT INTO devices (guid,name,os,platform,device_uuid,uuid_bound_at,last_online,last_ip) VALUES ('bound-normal','original','linux','client','uuid-normal',NOW(),'2001-02-03 04:05:06','203.0.113.1')")
+        .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO devices (guid,name,device_uuid,uuid_bound_at) VALUES ('uuid-only','uuid-only-old','uuid-only',NOW())")
+        .execute(&pool).await.unwrap();
+    let source = with_client_ip(&app, "198.51.100.30:1234");
+    for route in ["/api/heartbeat", "/api/sysinfo"] {
+        let (status, _) = post_json(&source, route, None,
+            json!({"id":"bound-normal","uuid":"uuid-forged","name":"forged","os":"forged-os","platform":"forged-platform"})).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let (quarantined_name, quarantined_os, quarantined_platform, quarantined_ip, quarantined_time):
+        (String, String, String, String, Option<String>) = sqlx::query_as(
+            "SELECT name,os,platform,last_ip,DATE_FORMAT(last_online,'%Y-%m-%d %H:%i:%s') FROM devices WHERE guid='bound-normal'")
+            .fetch_one(&pool).await.unwrap();
+    assert_eq!(
+        (
+            quarantined_name.as_str(),
+            quarantined_os.as_str(),
+            quarantined_platform.as_str(),
+            quarantined_ip.as_str(),
+            quarantined_time.as_deref()
+        ),
+        (
+            "original",
+            "linux",
+            "client",
+            "203.0.113.1",
+            Some("2001-02-03 04:05:06")
+        )
+    );
+    let (fallback_status, _) = post_json(
+        &source,
+        "/api/heartbeat",
+        None,
+        json!({"id":"","uuid":"uuid-only","name":"uuid-fallback-name"}),
+    )
+    .await;
+    assert_eq!(fallback_status, StatusCode::OK);
+    let fallback_name: String =
+        sqlx::query_scalar("SELECT name FROM devices WHERE guid='uuid-only'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        fallback_name, "uuid-fallback-name",
+        "id 為空時 heartbeat 應以非空 uuid 當 guid"
+    );
+    let (hb_status, _) = post_json(&source, "/api/heartbeat", None,
+        json!({"id":"bound-normal","uuid":"uuid-normal","name":"heartbeat-name","os":"windows","platform":"x64"})).await;
+    assert_eq!(hb_status, StatusCode::OK);
+    let (si_status, _) = post_json(&source, "/api/sysinfo", None,
+        json!({"id":"bound-normal","uuid":"uuid-normal","name":"sysinfo-name","os":"macos","platform":"arm64"})).await;
+    assert_eq!(si_status, StatusCode::OK);
+    let (name, os, platform, last_ip): (String, String, String, String) =
+        sqlx::query_as("SELECT name,os,platform,last_ip FROM devices WHERE guid='bound-normal'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        (
+            name.as_str(),
+            os.as_str(),
+            platform.as_str(),
+            last_ip.as_str()
+        ),
+        ("sysinfo-name", "macos", "arm64", "203.0.113.1")
+    );
+
+    sqlx::query("UPDATE devices SET name='legacy-kept',last_online='2001-02-03 04:05:06' WHERE guid='bound-normal'")
+        .execute(&pool).await.unwrap();
+    let (legacy_status, _) = post_json(
+        &source,
+        "/api/heartbeat",
+        None,
+        json!({"id":"bound-normal","uuid":"","name":"legacy-overwrite","os":"legacy-os"}),
+    )
+    .await;
+    assert_eq!(legacy_status, StatusCode::OK);
+    let (legacy_name, legacy_os, legacy_last_ip, last_online): (String, String, String, Option<String>) = sqlx::query_as(
+        "SELECT name,os,last_ip,DATE_FORMAT(last_online,'%Y-%m-%d %H:%i:%s') FROM devices WHERE guid='bound-normal'")
+        .fetch_one(&pool).await.unwrap();
+    assert_eq!(
+        (
+            legacy_name.as_str(),
+            legacy_os.as_str(),
+            legacy_last_ip.as_str()
+        ),
+        ("legacy-kept", "macos", "203.0.113.1")
+    );
+    assert_ne!(last_online.as_deref(), Some("2001-02-03 04:05:06"));
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn audit_upload_quarantines_uuid_mismatch_without_note_mutation() {
+    let app = test_app().await;
+    let pool = test_pool().await;
+    sqlx::query("INSERT INTO devices (guid,name,device_uuid,uuid_bound_at) VALUES ('audit-bound','audit-host','audit-uuid',NOW())")
+        .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO audit_logs (guid,kind,action,detail,target_device,session_id,note) VALUES ('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa','conn','new','existing connection','audit-bound','777','keep this note')")
+        .execute(&pool).await.unwrap();
+    let source = with_client_ip(&app, "198.51.100.44:1234");
+
+    let (mismatch_status, mismatch_body) = post_json(&source, "/api/audit/conn", None,
+        json!({"id":"audit-bound","uuid":"forged-uuid","session_id":777,"note":"overwrite attempt"})).await;
+    assert_eq!(mismatch_status, StatusCode::OK, "{mismatch_body}");
+    let note: Option<String> = sqlx::query_scalar("SELECT note FROM audit_logs WHERE session_id='777' AND target_device='audit-bound' ORDER BY id DESC LIMIT 1")
+        .fetch_one(&pool).await.unwrap();
+    assert_eq!(note.as_deref(), Some("keep this note"));
+    let quarantined: (String, Option<String>) = sqlx::query_as(
+        "SELECT trust_level,reporter_ip FROM audit_logs WHERE action='device_uuid_mismatch' ORDER BY id DESC LIMIT 1")
+        .fetch_one(&pool).await.unwrap();
+    assert_eq!(quarantined.0, "quarantined");
+    assert_eq!(quarantined.1.as_deref(), Some("198.51.100.44"));
+
+    let (fallback_status, fallback_body) = post_json(
+        &source,
+        "/api/audit/conn",
+        None,
+        json!({"id":"","uuid":"audit-bound","session_id":780,"action":"close"}),
+    )
+    .await;
+    assert_eq!(fallback_status, StatusCode::OK, "{fallback_body}");
+    let fallback_quarantine: (String, String) = sqlx::query_as(
+        "SELECT trust_level,action FROM audit_logs WHERE target_device='audit-bound' ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        fallback_quarantine,
+        ("quarantined".into(), "device_uuid_mismatch".into())
+    );
+
+    for (uuid, session_id) in [("audit-uuid", 778), ("", 779)] {
+        let (status, body) = post_json(&source, "/api/audit/conn", None,
+            json!({"id":"audit-bound","uuid":uuid,"session_id":session_id,"action":"close","peer":["other-device","Other"]})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let trust: String = sqlx::query_scalar(
+            "SELECT trust_level FROM audit_logs WHERE session_id=? ORDER BY id DESC LIMIT 1",
+        )
+        .bind(session_id.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            trust, "unverified",
+            "matching UUID 與空 UUID 舊路徑不應隔離"
+        );
+    }
+    pool.close().await;
 }
 
 #[tokio::test]
@@ -4155,6 +5402,14 @@ async fn named_shared_book_import_preserves_personal_book_and_peer_metadata() {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
+        let (approval_status, approval) = post_json(
+            &app,
+            &format!("/api/admin/device-sightings/{id}/approve"),
+            Some(&admin),
+            json!({}),
+        )
+        .await;
+        assert_eq!(approval_status, StatusCode::OK, "{approval}");
     }
     let (status, body) = post_json(&app, &format!("/api/ab/peer/add/{guid}"), Some(&admin),
         json!({"id":"import-one","alias":"我的名稱","tags":["特別"],"note":"保留備註","password":"keep"})).await;
@@ -4213,7 +5468,16 @@ async fn audit_connection_search_survives_target_deletion() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let (status, _) = post_json(&app, "/api/audit/conn", None,
+    let (approval_status, approval) = post_json(
+        &app,
+        "/api/admin/device-sightings/retired-pc/approve",
+        Some(&admin),
+        json!({}),
+    )
+    .await;
+    assert_eq!(approval_status, StatusCode::OK, "{approval}");
+    let reporter_app = with_client_ip(&app, "198.51.100.11:1234");
+    let (status, _) = post_json(&reporter_app, "/api/audit/conn", None,
         json!({"id":"retired-pc", "peer":["controller-pc","Controller"], "ip":"192.0.2.11", "primary_auth":3, "two_factor":1})).await;
     assert_eq!(status, StatusCode::OK);
     let (status, _) = delete_json(&app, "/api/devices/retired-pc", Some(&admin)).await;
@@ -4236,7 +5500,7 @@ async fn audit_connection_search_survives_target_deletion() {
     let csv = response.into_body().collect().await.unwrap().to_bytes();
     assert!(std::str::from_utf8(&csv)
         .unwrap()
-        .contains("controller-pc,retired-pc,192.0.2.11,3,1,authorized"));
+        .contains("controller-pc,retired-pc,192.0.2.11,198.51.100.11,unverified,3,1,authorized"));
 }
 
 #[tokio::test]
@@ -4454,6 +5718,34 @@ async fn managed_enrollment_strategy_and_disconnect() {
     let app = test_app_with(|config| config.core_token = Some(CORE.into())).await;
     let admin = get_admin_token(&app).await;
     let user_guid = create_user(&app, &admin, "unrelated", "password123").await;
+    let (sighting_status, _) = post_json(
+        &app,
+        "/api/heartbeat",
+        None,
+        json!({"id":"ticket-sighting-device","name":"pending-managed"}),
+    )
+    .await;
+    assert_eq!(sighting_status, StatusCode::OK);
+    let (ticket_status, ticket_response) = post_json(
+        &app,
+        "/api/admin/device-enrollment",
+        Some(&admin),
+        json!({"device_id":"ticket-sighting-device"}),
+    )
+    .await;
+    assert_eq!(ticket_status, StatusCode::OK, "{ticket_response}");
+    let pool = test_pool().await;
+    let pending_after_ticket: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM device_sightings WHERE guid='ticket-sighting-device'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        pending_after_ticket, 0,
+        "issue_ticket 建立正式設備列後需清 sighting"
+    );
+    pool.close().await;
     let (_, user) = post_json(
         &app,
         "/api/login",
@@ -4498,6 +5790,12 @@ async fn managed_enrollment_strategy_and_disconnect() {
         StatusCode::OK
     );
     let deployment = json!({"id":id,"uuid":"test-machine","pk":public_key});
+    let pool = test_pool().await;
+    sqlx::query("INSERT INTO device_sightings (guid,reporter_ip) VALUES (?, '198.51.100.99')")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
     assert_eq!(
         post_json(
             &app,
@@ -4509,6 +5807,17 @@ async fn managed_enrollment_strategy_and_disconnect() {
         .1["result"],
         "OK"
     );
+    let pending_after_enroll: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM device_sightings WHERE guid = ?")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        pending_after_enroll, 0,
+        "managed enrollment 轉正後需清 sighting"
+    );
+    pool.close().await;
     assert_eq!(
         post_json(&app, "/api/devices/deploy", Some(ticket), deployment)
             .await
@@ -4619,9 +5928,10 @@ async fn managed_enrollment_strategy_and_disconnect() {
 
     let session = permit["session_id"].as_str().unwrap();
     let active = json!({"id":session,"local_id":10,"state":"authorized","source_device":"operator-test","transport":"p2p","primary_auth":1,"two_factor":1});
+    let managed_reporter = with_client_ip(&app, "198.51.100.44:4321");
     assert_eq!(
         post_json(
-            &app,
+            &managed_reporter,
             "/api/managed/event",
             None,
             managed_envelope(&key, id, "event", active)
@@ -4630,6 +5940,20 @@ async fn managed_enrollment_strategy_and_disconnect() {
         .0,
         StatusCode::NO_CONTENT
     );
+
+    let (status, logs) = get_json(
+        &app,
+        "/api/audits/conn?trust_level=managed_signed",
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{logs}");
+    assert!(logs["logs"].as_array().unwrap().iter().any(|row| {
+        row["action"] == "session_active"
+            && row["trust_level"] == "managed_signed"
+            && row["reporter_ip"] == "198.51.100.44"
+            && row["source_ip"] == "192.0.2.1"
+    }));
 
     let unknown = uuid::Uuid::new_v4().to_string();
     let live = json!({"sessions":[{"id":session,"local_id":10},{"id":unknown,"local_id":20}]});
@@ -4656,7 +5980,13 @@ async fn managed_enrollment_strategy_and_disconnect() {
     .await;
     assert!(synced["strategy"].is_null());
     let (_, devices) = get_json(&app, "/api/devices", Some(&admin)).await;
-    assert_eq!(devices["devices"][0]["managed_strategy_applied"], true);
+    let managed_device = devices["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|device| device["guid"] == id)
+        .expect("受管設備應在清單中");
+    assert_eq!(managed_device["managed_strategy_applied"], true);
     let (status, sessions) = get_json(&app, "/api/admin/sessions", Some(&admin)).await;
     assert_eq!(status, StatusCode::OK, "{sessions}");
     assert_eq!(sessions[0]["state"], "active");

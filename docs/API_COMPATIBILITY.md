@@ -71,6 +71,7 @@ switch-grant 的 API base URL 取得方式外，這四項的路徑和協定形�
   只回 `{}`，不下發 `strategy`／`disconnect`，見
   `api/src/routes/client.rs:785-835`；受管模式另走 extension
   `/api/managed/heartbeat`。
+- 本端未認證 heartbeat/sysinfo 僅接受 ≤64 字且符合 `[A-Za-z0-9_.-]` 的設備 ID；未知 ID 依 `(guid, reporter_ip)` 聚合至 `device_sightings`，管理員可由 `/api/admin/device-sightings` 檢視並核准。UUID 已綁定的設備預設只接受相符 UUID 更新 metadata；舊版空 UUID 用戶端只更新 last_online/IP。`uuid_binding_enforce=false` 是 metadata 的 log-only 相容模式，會在 mismatch 告警後按舊行為更新 metadata，但不重綁 UUID；登入 owner 防搶占始終啟用。
 - **`POST /api/switch-grant` — 維持 `partial`，不需改協定。** 鎖定版呼叫、
   請求、回應及簽章組裝分別見
   `src/hbbs_http/sync.rs:417,431-445,452-477,483-504`；master 對應為
@@ -142,6 +143,15 @@ CI 每次執行偵測腳本的 `--self-test`（fixture，不連網），確保�
 不被改壞；對真實上游的掃描在升版時手動執行，避免 CI 依賴外部原始碼。
 
 ## 安全注意事項
+
+- `/api/admin/settings/client-config`、`/api/admin/settings/client-bundle`、
+  `/api/admin/settings/client-installer/windows` 與 `/api/client-config` 需
+  `client-bundle:generate`；舊有僅授予 `settings:view` 的委派角色須由管理員
+  另授此權限。非管理員即使可產製預設部署包，也不能覆寫 ID、Relay、API
+  伺服器或 hbbs 公開金鑰。產製與設定下載會記錄主機摘要，不記錄 key。
+- 品牌與 Relay 設定寫入、GeoIP refresh、hbbs key 設定，以及其他安全敏感的
+  管理設定寫入限真管理員；一般委派 `settings:update`／`settings:relay_geo`
+  權限不會授權這些操作。
 
 - 審計上傳（`/api/audit/conn|file|alarm`）、heartbeat、sysinfo 依上游協定
   無認證，僅以設備 id／nonce／session_id 識別；`session_id` 為 u64 隨機值，

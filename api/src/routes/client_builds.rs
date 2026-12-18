@@ -1073,8 +1073,8 @@ pub async fn upload(
     .await?;
     tx.commit().await?;
     let _ = sqlx::query(
-        "INSERT INTO audit_logs (user_id, kind, action, detail)
-         VALUES (NULL, 'console', 'client_build_upload', ?)",
+        "INSERT INTO audit_logs (user_id, kind, action, detail, trust_level)
+         VALUES (NULL, 'console', 'client_build_upload', ?, 'authenticated')",
     )
     .bind(format!("{id_text} {size} bytes sha256={sha256}"))
     .execute(&state.pool)
@@ -1231,8 +1231,8 @@ pub async fn failure(
         return Err(ApiError::forbidden("建置工作憑證已失效"));
     }
     let _ = sqlx::query(
-        "INSERT INTO audit_logs (user_id, kind, action, detail)
-         VALUES (NULL, 'console', 'client_build_failure', ?)",
+        "INSERT INTO audit_logs (user_id, kind, action, detail, trust_level)
+         VALUES (NULL, 'console', 'client_build_failure', ?, 'authenticated')",
     )
     .bind(format!("{id} {}", detail.as_deref().unwrap_or("")))
     .execute(&state.pool)
@@ -1384,9 +1384,10 @@ pub async fn cleanup(state: &AppState) -> (u64, u64) {
         }
     }
     if removed > 0 {
+        // 可信後端保留期限工作產生的紀錄，不是外部用戶端上報。
         let _ = sqlx::query(
-            "INSERT INTO audit_logs (user_id, kind, action, detail)
-             VALUES (NULL, 'console', 'client_build_retention_cleanup', ?)",
+            "INSERT INTO audit_logs (user_id, kind, action, detail, trust_level)
+             VALUES (NULL, 'console', 'client_build_retention_cleanup', ?, 'authenticated')",
         )
         .bind(format!(
             "保存期限清理：{removed} 個逾期安裝檔，釋放 {freed} bytes"

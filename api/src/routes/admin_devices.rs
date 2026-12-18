@@ -5,6 +5,7 @@ use axum::extract::{Path, Query, State};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sqlx::Row;
 
 use super::{AppState, Session};
 use crate::error::ApiError;
@@ -177,6 +178,90 @@ pub async fn list_devices(
         )
         .collect();
     Ok(Json(DeviceList { devices }))
+}
+
+/// 管理員查看 heartbeat/sysinfo 發現、尚未正式註冊的設備 ID。
+pub async fn list_device_sightings(
+    State(state): State<AppState>,
+    session: Session,
+) -> Result<Json<Value>, ApiError> {
+    let _ = session.require_perm(&state.pool, "devices:list").await?;
+    if !session.is_admin {
+        return Err(ApiError::forbidden("只有管理員可檢視待核准設備"));
+    }
+    let rows = sqlx::query(
+        "SELECT guid, reporter_ip, name, os, platform, first_seen, last_seen, count
+         FROM device_sightings
+         WHERE last_seen >= DATE_SUB(NOW(), INTERVAL ? DAY)
+         ORDER BY last_seen DESC LIMIT 500",
+    )
+    .bind(super::DEVICE_SIGHTING_RETENTION_DAYS)
+    .fetch_all(&state.pool)
+    .await?;
+    let sightings: Vec<Value> = rows
+        .into_iter()
+        .map(|row| {
+            json!({
+                "guid": row.get::<String, _>("guid"),
+                "reporter_ip": row.get::<String, _>("reporter_ip"),
+                "name": row.get::<String, _>("name"),
+                "os": row.get::<String, _>("os"),
+                "platform": row.get::<String, _>("platform"),
+                "first_seen": row.get::<DatabaseDateTime, _>("first_seen").to_string(),
+                "last_seen": row.get::<DatabaseDateTime, _>("last_seen").to_string(),
+                "count": row.get::<u64, _>("count"),
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "sightings": sightings })))
+}
+
+pub async fn approve_device_sighting(
+    State(state): State<AppState>,
+    session: Session,
+    Path(guid): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let _ = session.require_perm(&state.pool, "devices:list").await?;
+    if !session.is_admin {
+        return Err(ApiError::forbidden("只有管理員可核准新設備"));
+    }
+    if guid.is_empty()
+        || guid.len() > 64
+        || !guid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+    {
+        return Err(ApiError::bad_request("設備 ID 格式無效"));
+    }
+    let mut tx = state.pool.begin().await?;
+    let row = sqlx::query(
+        "SELECT name, os, platform FROM device_sightings
+         WHERE guid=? AND last_seen >= DATE_SUB(NOW(), INTERVAL ? DAY)
+         ORDER BY last_seen DESC LIMIT 1 FOR UPDATE",
+    )
+    .bind(&guid)
+    .bind(super::DEVICE_SIGHTING_RETENTION_DAYS)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| ApiError::not_found("找不到待核准設備"))?;
+    let name: String = row.get("name");
+    let os: String = row.get("os");
+    let platform: String = row.get("platform");
+    sqlx::query("INSERT INTO devices (guid,name,os,platform,status) VALUES (?,?,?,?,1) ON DUPLICATE KEY UPDATE guid=guid")
+        .bind(&guid).bind(if name.is_empty() { &guid } else { &name }).bind(os).bind(platform).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM device_sightings WHERE guid=?")
+        .bind(&guid)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    super::log_console(
+        &state.pool,
+        session.sub,
+        "device_sighting_approved",
+        &format!("核准新設備 {guid}"),
+    )
+    .await;
+    Ok(Json(json!({ "guid": guid, "approved": true })))
 }
 
 pub async fn delete_device(

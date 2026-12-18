@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{MySqlConnection, MySqlPool};
 use subtle::ConstantTimeEq;
 
-use super::{AppState, DeviceScopeTarget, Session};
+use super::{AppState, ClientIp, DeviceScopeTarget, Session};
 use crate::error::ApiError;
 
 pub(crate) async fn migrate(pool: &MySqlPool) -> anyhow::Result<()> {
@@ -204,6 +204,10 @@ pub async fn issue_ticket(
         ON DUPLICATE KEY UPDATE token_hash = VALUES(token_hash), allow_guest = VALUES(allow_guest), expires_at = VALUES(expires_at), expected_uuid = VALUES(expected_uuid), expected_key_hash = VALUES(expected_key_hash)")
         .bind(target).bind(hash(token.as_bytes())).bind(body.allow_guest).bind(&expected_uuid).bind(&expected_key_hash).execute(&mut *tx).await?;
     let bound = expected_uuid.is_some() || expected_key_hash.is_some();
+    sqlx::query("DELETE FROM device_sightings WHERE guid = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
     super::log_console(&state.pool, session.sub, "device_enrollment_issue", id).await;
     Ok(Json(
@@ -275,6 +279,10 @@ pub(crate) async fn enroll(
         .bind(target).bind(key.as_bytes().as_slice()).bind(uuid).bind(allow_guest).execute(&mut *tx).await?;
     sqlx::query("DELETE FROM managed_enrollments WHERE device_id = ?")
         .bind(target)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM device_sightings WHERE guid = ?")
+        .bind(id)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
@@ -908,6 +916,7 @@ struct DeviceEvent {
 
 pub async fn event(
     State(state): State<AppState>,
+    ClientIp(reporter_ip): ClientIp,
     Json(envelope): Json<Envelope>,
 ) -> Result<StatusCode, ApiError> {
     let (device, event): (Device, DeviceEvent) = verify_device(&state, envelope, "event").await?;
@@ -950,10 +959,13 @@ pub async fn event(
                     source_device = COALESCE(?, source_device), last_seen = UTC_TIMESTAMP() WHERE id = ?")
         .bind(next).bind(event.local_id).bind(transport).bind(peer).bind(&id).execute(&mut *tx).await?;
     sqlx::query("INSERT INTO audit_logs (user_id, device_id, kind, action, controller_name, source_device, target_device,
-                   device_name_snapshot, target_owner_id, source_ip, primary_auth, two_factor, connection_state, connection_ref, controller_via)
+                   device_name_snapshot, target_owner_id, source_ip, reporter_ip, trust_level,
+                   primary_auth, two_factor, connection_state, connection_ref, controller_via)
         SELECT controller_id, target_id, 'conn', ?, controller_name, source_device, target_device,
-               target_name, target_owner_id, source_ip, ?, ?, ?, id, controller_via FROM managed_sessions WHERE id = ?")
-        .bind(format!("session_{next}")).bind(event.primary_auth.filter(|v| (1..=4).contains(v)))
+               target_name, target_owner_id, source_ip, ?, 'managed_signed', ?, ?, ?, id, controller_via
+        FROM managed_sessions WHERE id = ?")
+        .bind(format!("session_{next}")).bind(reporter_ip)
+        .bind(event.primary_auth.filter(|v| (1..=4).contains(v)))
         .bind(event.two_factor.filter(|v| (1..=2).contains(v))).bind(if next == "active" { "authorized" } else { next })
         .bind(&id).execute(&mut *tx).await?;
     tx.commit().await?;

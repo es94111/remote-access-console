@@ -4,9 +4,11 @@
 //! mmdb 由啟動背景 task（main.rs）下載與更新；本模組負責「讀取」與「下載/更新」，
 //! 庫不存在或讀失敗時一律回 `None`，呼叫端自行 fallback。
 
+use std::future::Future;
 use std::io::Read as _;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 
 use maxminddb::Reader;
@@ -28,6 +30,31 @@ impl GeoIpSource {
             Self::Dbip => "dbip",
             Self::None => "none",
         }
+    }
+}
+
+/// 可替換 GeoIP 更新服務，讓路由測試能驗證授權與成功回應，而不連到正式下載站。
+pub trait GeoIpRefresher: Send + Sync {
+    fn refresh<'a>(
+        &'a self,
+        resolver: &'a GeoIpResolver,
+        db_path: &'a Path,
+        license_key: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<GeoIpSource>> + Send + 'a>>;
+}
+
+/// 正式環境使用的 GeoIP 下載與載入實作。
+#[derive(Default)]
+pub struct NetworkGeoIpRefresher;
+
+impl GeoIpRefresher for NetworkGeoIpRefresher {
+    fn refresh<'a>(
+        &'a self,
+        resolver: &'a GeoIpResolver,
+        db_path: &'a Path,
+        license_key: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<GeoIpSource>> + Send + 'a>> {
+        Box::pin(async move { refresh_geoip(resolver, db_path, license_key).await })
     }
 }
 

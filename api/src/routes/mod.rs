@@ -42,6 +42,8 @@ use crate::auth::{verify_token, Claims};
 use crate::config::Config;
 use crate::error::ApiError;
 
+pub(super) const DEVICE_SIGHTING_RETENTION_DAYS: i64 = 30;
+
 /// 管理員登入（給 Web 後台用）。路徑 /api/admin/login。
 /// 2FA 續接：若使用者已啟用 TOTP，第一次登入回 type:"tfa_required"，
 /// 前端帶 tfaCode 再 POST 一次完成登入。
@@ -186,6 +188,9 @@ pub struct AppState {
     pub pool: MySqlPool,
     pub cfg: Config,
     pub geoip: crate::geoip::GeoIpResolver,
+    pub geoip_refresher: std::sync::Arc<dyn crate::geoip::GeoIpRefresher>,
+    pub windows_installer_provider:
+        std::sync::Arc<dyn admin_client_config::WindowsInstallerProvider>,
     pub(crate) relay_health: admin_relay::RelayHealth,
     pub(crate) core_token: Option<String>,
     pub(crate) build_storage: Option<client_builds::BuildStorage>,
@@ -204,6 +209,37 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(pool: MySqlPool, cfg: Config) -> Self {
+        Self::with_services(
+            pool,
+            cfg,
+            std::sync::Arc::new(crate::geoip::NetworkGeoIpRefresher),
+            std::sync::Arc::new(admin_client_config::NetworkWindowsInstallerProvider),
+        )
+    }
+
+    /// 建立狀態並指定 GeoIP 更新服務；供離線測試替換外部下載實作。
+    pub fn with_geoip_refresher(
+        pool: MySqlPool,
+        cfg: Config,
+        geoip_refresher: std::sync::Arc<dyn crate::geoip::GeoIpRefresher>,
+    ) -> Self {
+        Self::with_services(
+            pool,
+            cfg,
+            geoip_refresher,
+            std::sync::Arc::new(admin_client_config::NetworkWindowsInstallerProvider),
+        )
+    }
+
+    /// 建立狀態並指定外部下載服務；離線整合測試可提供固定回應。
+    pub fn with_services(
+        pool: MySqlPool,
+        cfg: Config,
+        geoip_refresher: std::sync::Arc<dyn crate::geoip::GeoIpRefresher>,
+        windows_installer_provider: std::sync::Arc<
+            dyn admin_client_config::WindowsInstallerProvider,
+        >,
+    ) -> Self {
         // 啟動時設定可逆加密金鑰（TOTP 密鑰、settings 密鑰用；見 secret.rs）。
         crate::secret::init_from_config(&cfg);
         let core_token = cfg
@@ -216,6 +252,8 @@ impl AppState {
             pool,
             cfg,
             geoip: crate::geoip::GeoIpResolver::new(),
+            geoip_refresher,
+            windows_installer_provider,
             relay_health: admin_relay::RelayHealth::default(),
             core_token,
             build_storage,
@@ -378,6 +416,14 @@ pub fn build_router(state: AppState) -> axum::Router {
             post(admin_users::set_ip_whitelist),
         )
         .route("/api/devices", get(admin_devices::list_devices))
+        .route(
+            "/api/admin/device-sightings",
+            get(admin_devices::list_device_sightings),
+        )
+        .route(
+            "/api/admin/device-sightings/{guid}/approve",
+            post(admin_devices::approve_device_sighting),
+        )
         .route("/api/devices/{guid}", delete(admin_devices::delete_device))
         .route(
             "/api/devices/{guid}/disable",
@@ -1342,7 +1388,8 @@ pub async fn require_perm(
 pub async fn log_console(pool: &MySqlPool, user_id: i64, action: &str, detail: &str) {
     let action: String = action.chars().take(64).collect();
     let _ = sqlx::query(
-        "INSERT INTO audit_logs (user_id, kind, action, detail) VALUES (?, 'console', ?, ?)",
+        "INSERT INTO audit_logs (user_id, kind, action, detail, trust_level)
+         VALUES (?, 'console', ?, ?, 'authenticated')",
     )
     .bind(user_id)
     .bind(&action)

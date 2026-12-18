@@ -138,6 +138,7 @@ pub async fn set_branding(
     Json(body): Json<BrandingSetReq>,
 ) -> Result<Json<BrandingAdmin>, ApiError> {
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "settings:update").await?;
+    super::admin_settings::require_admin(&user)?;
     // B-09：品牌名會出現在郵件主旨等標頭相關位置，擋 CRLF／控制字元。
     if body
         .app_name
@@ -147,9 +148,11 @@ pub async fn set_branding(
         return Err(ApiError::bad_request("品牌名稱不可含換行或控制字元"));
     }
     let app_name = body.app_name.trim().chars().take(64).collect::<String>();
-    set_setting(&state.pool, K_APP_NAME, &app_name).await?;
-    // logo 處理：keep_logo=true 保留原值；否則以 logo_data 覆寫（含大小檢查）
-    if !body.keep_logo {
+    // logo 處理：keep_logo=true 保留原值；否則以 logo_data 覆寫（含大小檢查）。
+    // 先完成輸入驗證，再寫任何設定，避免無效圖片造成部分品牌欄位已更新。
+    let requested_logo = if body.keep_logo {
+        None
+    } else {
         let logo = body.logo_data.trim();
         if logo.len() > LOGO_MAX_BYTES {
             return Err(ApiError::bad_request(format!(
@@ -164,27 +167,62 @@ pub async fn set_branding(
                 "logo 必須為 PNG／JPEG／WebP／GIF 圖片 data URI（不接受 SVG）",
             ));
         }
-        set_setting(&state.pool, K_LOGO_DATA, logo).await?;
-    }
+        Some(logo.to_string())
+    };
     let primary_color = body
         .primary_color
         .trim()
         .chars()
         .take(32)
         .collect::<String>();
-    set_setting(&state.pool, K_PRIMARY_COLOR, &primary_color).await?;
     let login_subtitle = body
         .login_subtitle
         .trim()
         .chars()
         .take(200)
         .collect::<String>();
+    let old_app_name = get_setting(&state.pool, K_APP_NAME)
+        .await
+        .unwrap_or_default();
+    let old_primary_color = get_setting(&state.pool, K_PRIMARY_COLOR)
+        .await
+        .unwrap_or_default();
+    let old_login_subtitle = get_setting(&state.pool, K_LOGIN_SUBTITLE)
+        .await
+        .unwrap_or_default();
+    let old_logo = get_setting(&state.pool, K_LOGO_DATA)
+        .await
+        .unwrap_or_default();
+    let new_logo = requested_logo.as_deref().unwrap_or(&old_logo);
+
+    set_setting(&state.pool, K_APP_NAME, &app_name).await?;
+    if let Some(logo) = requested_logo.as_deref() {
+        set_setting(&state.pool, K_LOGO_DATA, logo).await?;
+    }
+    set_setting(&state.pool, K_PRIMARY_COLOR, &primary_color).await?;
     set_setting(&state.pool, K_LOGIN_SUBTITLE, &login_subtitle).await?;
+    // 稽核只記錄一般品牌文字與圖檔是否變更，不保存或輸出圖片內容。
+    let detail = serde_json::json!({
+        "before": {
+            "app_name": old_app_name,
+            "primary_color": old_primary_color,
+            "login_subtitle": old_login_subtitle,
+            "logo_configured": !old_logo.is_empty(),
+        },
+        "after": {
+            "app_name": app_name,
+            "primary_color": primary_color,
+            "login_subtitle": login_subtitle,
+            "logo_configured": !new_logo.is_empty(),
+        },
+        "logo_changed": old_logo != new_logo,
+    })
+    .to_string();
     super::log_console(
         &state.pool,
         user.0.sub,
         "settings_branding",
-        &format!("更新自訂品牌（app_name={app_name}）"),
+        &format!("更新自訂品牌摘要：{detail}"),
     )
     .await;
     Ok(Json(BrandingAdmin {

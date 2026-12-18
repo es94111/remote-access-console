@@ -246,6 +246,14 @@ pub(crate) fn perm_catalog() -> Vec<PermGroup> {
             }],
         },
         PermGroup {
+            key: "client-bundle",
+            label: "用戶端部署封裝",
+            perms: vec![Perm {
+                key: "client-bundle:generate",
+                label: "讀取配置與產生部署封裝／安裝檔",
+            }],
+        },
+        PermGroup {
             key: "api-tokens",
             label: "API Token",
             perms: vec![Perm {

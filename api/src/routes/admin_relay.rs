@@ -214,6 +214,8 @@ pub async fn set_relay_config(
     Json(body): Json<RelayConfigSetReq>,
 ) -> Result<Json<RelayConfigOut>, ApiError> {
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "settings:update").await?;
+    super::admin_settings::require_admin(&user)?;
+    let previous_servers = load_relay_servers(&state.pool).await;
     // 驗證：host 非空、port 在合法範圍
     let mut servers = Vec::with_capacity(body.servers.len());
     for s in body.servers {
@@ -234,11 +236,16 @@ pub async fn set_relay_config(
     let raw = serde_json::to_string(&servers)
         .map_err(|e| ApiError::internal(format!("序列化中繼設定失敗: {e}")))?;
     set_setting(&state.pool, K_RELAY_SERVERS, &raw).await?;
+    let detail = json!({
+        "before": relay_audit_summary(&previous_servers),
+        "after": relay_audit_summary(&servers),
+    })
+    .to_string();
     super::log_console(
         &state.pool,
         user.0.sub,
         "settings_relay",
-        &format!("更新中繼伺服器設定（{} 台）", servers.len()),
+        &format!("更新中繼伺服器設定摘要：{detail}"),
     )
     .await;
     Ok(Json(RelayConfigOut {
@@ -298,6 +305,7 @@ pub async fn refresh_geoip_config(
         "settings:relay_geo",
     )
     .await?;
+    super::admin_settings::require_admin(&user)?;
     let db_path = std::path::Path::new(&state.cfg.geoip_db_path);
     let key = if state.cfg.geoip_source.eq_ignore_ascii_case("dbip")
         || state.cfg.maxmind_license_key.trim().is_empty()
@@ -306,7 +314,11 @@ pub async fn refresh_geoip_config(
     } else {
         Some(state.cfg.maxmind_license_key.as_str())
     };
-    match crate::geoip::refresh_geoip(&state.geoip, db_path, key).await {
+    match state
+        .geoip_refresher
+        .refresh(&state.geoip, db_path, key)
+        .await
+    {
         Ok(src) => {
             super::log_console(
                 &state.pool,
@@ -319,6 +331,17 @@ pub async fn refresh_geoip_config(
         }
         Err(e) => Err(ApiError::internal(format!("GeoIP 庫更新失敗: {e}"))),
     }
+}
+
+/// 審計中記錄會影響流量路由的主機、埠與區域；不記錄自由格式備註。
+fn relay_audit_summary(servers: &[RelayServer]) -> Value {
+    json!({
+        "servers": servers.iter().map(|server| json!({
+            "host": server.host,
+            "port": server.port,
+            "region": server.region,
+        })).collect::<Vec<_>>(),
+    })
 }
 
 #[derive(Clone, Default)]
