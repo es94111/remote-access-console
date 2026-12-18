@@ -23,6 +23,22 @@
    docker compose -f docker-compose.yml -f docker-compose.build.yml -f docker-compose.managed.yml up -d --build
    ```
 
+## API 全域限流
+
+API 會對登入／SSO、設備上報、一般 API 和受管核心套用記憶體 token bucket。回應超限請求時使用 `429`、`Retry-After` 整數秒和 `{"error":"Too many requests"}` 錯誤信封。`GET /api/admin/security/rate-limit` 需要管理員登入，可查看固定類別拒絕數和目前 bucket 數；日誌只記錄限流類別，不包含 IP、設備識別碼、請求 body 或 token。
+
+Compose 可用 `.env` 調整下列參數；每種限流都有每分鐘補充量與突發容量：
+
+| 類別 | 預設每分鐘 | 預設突發 | 分桶方式 |
+|---|---:|---:|---|
+| 登入／SSO | 30 | 10 | 來源 IP |
+| 上報 IP 總量 | 600 | 200 | 來源 IP；15 台設備每 3 秒上報約 300 次／分鐘，預設留有 2 倍餘裕 |
+| 上報設備 | 30 | 10 | IP 上再加 body 的 id/uuid（只在記憶體保存其雜湊） |
+| 一般 API | 1,200 | 300 | 來源 IP |
+| 受管核心 | 600 | 120 | 來源 IP 前置桶；驗證成功後另按設定 core token 身分計量 |
+
+參數名稱為 `RUSTDESK_RATE_<類別>_PER_MINUTE` 與 `RUSTDESK_RATE_<類別>_BURST`，類別可用 `AUTH`、`REPORT_IP`、`REPORT_DEVICE`、`GENERAL`、`CORE`。`RUSTDESK_RATE_LIMIT_ENABLED` 預設 `true`；緊急回滾可設為 `false` 並重啟 API，會停用路由與簽章後設備限流。若容器使用 `ConnectInfo` 來源資訊，只有列在 `RUSTDESK_TRUSTED_PROXY_CIDRS` 的代理才會採用 `X-Forwarded-For`。一般身份桶最多保存 16,384 個來源／設備鍵，每 256 次請求檢查過期項目；滿載後，每個限流類別使用 65,536 個固定溢位分片，各分片只給一份一般身份配額。身份雜湊碰撞時會共用該分片配額，因此高基數下少數不同身份可能互相影響。首次溢位後會持續使用溢位分片，直到所有分片都閒置滿一小時並由垃圾回收清除；這可避免主表出現空位時把先前溢位身份升成新桶、重置限額。主表與溢位分片都有固定記憶體上限，`/api/admin/security/rate-limit` 會回報目前活躍的溢位桶數。此實作只在單一 API 程序間共享，多副本部署需在入口反向代理設定共享限流或後續改用 Redis／資料庫計數器。
+
 5. 在主控台「活動連線」為受控端的設備 ID 核發一次性票證。票證在 10 分鐘內有效。安裝受控端後，在該設備執行安裝目錄內的程式
 
    ```sh

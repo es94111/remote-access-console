@@ -8,6 +8,7 @@ use serde_json::json;
 pub struct ApiError {
     pub status: StatusCode,
     pub message: String,
+    pub retry_after_seconds: Option<u64>,
 }
 
 impl ApiError {
@@ -15,61 +16,85 @@ impl ApiError {
         Self {
             status,
             message: msg.into(),
+            retry_after_seconds: None,
         }
     }
     pub fn bad_request(msg: impl Into<String>) -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,
             message: msg.into(),
+            retry_after_seconds: None,
         }
     }
     pub fn unauthorized(msg: impl Into<String>) -> Self {
         Self {
             status: StatusCode::UNAUTHORIZED,
             message: msg.into(),
+            retry_after_seconds: None,
         }
     }
     pub fn forbidden(msg: impl Into<String>) -> Self {
         Self {
             status: StatusCode::FORBIDDEN,
             message: msg.into(),
+            retry_after_seconds: None,
         }
     }
     pub fn not_found(msg: impl Into<String>) -> Self {
         Self {
             status: StatusCode::NOT_FOUND,
             message: msg.into(),
+            retry_after_seconds: None,
         }
     }
     pub fn payload_too_large(msg: impl Into<String>) -> Self {
         Self {
             status: StatusCode::PAYLOAD_TOO_LARGE,
             message: msg.into(),
+            retry_after_seconds: None,
         }
     }
     pub fn too_many_requests(msg: impl Into<String>) -> Self {
         Self {
             status: StatusCode::TOO_MANY_REQUESTS,
             message: msg.into(),
+            retry_after_seconds: None,
+        }
+    }
+    pub fn too_many_requests_retry(seconds: u64) -> Self {
+        Self {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            message: "Too many requests".into(),
+            retry_after_seconds: Some(seconds.max(1)),
         }
     }
     pub fn bad_gateway(msg: impl Into<String>) -> Self {
         Self {
             status: StatusCode::BAD_GATEWAY,
             message: msg.into(),
+            retry_after_seconds: None,
         }
     }
     pub fn internal(msg: impl Into<String>) -> Self {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: msg.into(),
+            retry_after_seconds: None,
         }
     }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.status, Json(json!({ "error": self.message }))).into_response()
+        let mut response = (self.status, Json(json!({ "error": self.message }))).into_response();
+        if let Some(seconds) = self.retry_after_seconds {
+            if let Ok(value) = axum::http::HeaderValue::from_str(&seconds.to_string()) {
+                response
+                    .headers_mut()
+                    .insert(axum::http::header::RETRY_AFTER, value);
+            }
+        }
+        response
     }
 }
 

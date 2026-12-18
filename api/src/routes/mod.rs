@@ -26,12 +26,13 @@ pub mod compliance;
 mod contract_tests;
 pub mod managed;
 mod oidc_login;
+pub mod ratelimit;
 pub mod recordings;
 mod strategy_catalog;
 
 use axum::extract::{FromRef, FromRequestParts};
-use axum::http::request::Parts;
 use axum::http::StatusCode;
+use axum::http::{request::Parts, Extensions, HeaderMap};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::MySqlPool;
@@ -198,6 +199,7 @@ pub struct AppState {
     /// switch-grant 已用簽章（簽章 -> 過期時間），防時間窗內重放。
     pub(crate) switch_grant_seen:
         std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, i64>>>,
+    pub(crate) rate_limiter: ratelimit::RateLimiter,
 }
 
 impl AppState {
@@ -223,6 +225,7 @@ impl AppState {
             switch_grant_seen: std::sync::Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
+            rate_limiter: ratelimit::RateLimiter::from_env(),
         }
     }
 }
@@ -743,6 +746,7 @@ pub fn build_router(state: AppState) -> axum::Router {
         .route("/api/admin/me/tfa/confirm", post(admin_me::confirm_my_tfa))
         // Health check（公開，探活用）
         .route("/api/health", get(admin_settings::health_check))
+        .route("/api/admin/security/rate-limit", get(ratelimit::stats))
         // 授權合規頁與 AGPL 對應原始碼（未登入可存取，AGPL-3.0 §13）
         .route("/api/compliance", get(compliance::compliance_page))
         .route("/api/compliance/source.zip", get(compliance::source_zip))
@@ -752,6 +756,10 @@ pub fn build_router(state: AppState) -> axum::Router {
         .method_not_allowed_fallback(|| async {
             ApiError::from_status_message(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed")
         })
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            ratelimit::middleware,
+        ))
         .layer(axum::middleware::from_fn(crate::error::error_envelope))
         .with_state(state)
 }
@@ -797,6 +805,7 @@ where
         let claims = verify_token(&state.cfg.jwt_secret, token).map_err(|_| ApiError {
             status: StatusCode::UNAUTHORIZED,
             message: "Invalid token".into(),
+            retry_after_seconds: None,
         })?;
 
         // 強制登出／停用／降權檢查：比對 DB 的 token_version、status 與 is_admin。
@@ -804,6 +813,7 @@ where
             return Err(ApiError {
                 status: StatusCode::UNAUTHORIZED,
                 message: "Invalid token".into(),
+                retry_after_seconds: None,
             });
         }
 
@@ -836,6 +846,7 @@ where
         let claims = verify_token(&app_state.cfg.jwt_secret, token).map_err(|_| ApiError {
             status: StatusCode::UNAUTHORIZED,
             message: "Invalid token".into(),
+            retry_after_seconds: None,
         })?;
         if !claims.is_admin {
             return Err(ApiError::forbidden("Admin permission required"));
@@ -861,41 +872,47 @@ where
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
-        let mut ip = parts
-            .extensions
-            .get::<axum::extract::ConnectInfo<SocketAddr>>()
-            .map(|ci| ci.0.ip().to_canonical())
-            .unwrap_or(Ipv4Addr::UNSPECIFIED.into());
         let app_state = AppState::from_ref(state);
-        let trusted = |address| {
-            app_state
-                .cfg
-                .trusted_proxy_cidrs
-                .iter()
-                .any(|net| net.contains(&address))
-        };
-        if trusted(ip) {
-            let headers: Vec<_> = parts.headers.get_all("x-forwarded-for").iter().collect();
-            let invalid = || ApiError::bad_request("代理提供的來源 IP 格式無效");
-            // Inspect the hops nearest to the API first. A client can supply the prefix.
-            for header in headers.into_iter().rev() {
+        resolve_client_ip(&parts.headers, &parts.extensions, &app_state.cfg).map(Self)
+    }
+}
+
+/// 共用 ClientIp extractor 與限流 middleware 的來源推導，維持相同的 XFF 驗證規則。
+pub(crate) fn resolve_client_ip(
+    headers: &HeaderMap,
+    extensions: &Extensions,
+    cfg: &Config,
+) -> Result<String, ApiError> {
+    let mut ip = extensions
+        .get::<axum::extract::ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip().to_canonical())
+        .unwrap_or(Ipv4Addr::UNSPECIFIED.into());
+    let trusted = |address| {
+        cfg.trusted_proxy_cidrs
+            .iter()
+            .any(|net| net.contains(&address))
+    };
+    if trusted(ip) {
+        let forwarded: Vec<_> = headers.get_all("x-forwarded-for").iter().collect();
+        let invalid = || ApiError::bad_request("代理提供的來源 IP 格式無效");
+        // Inspect hops nearest to the API first; a client may control the prefix.
+        for header in forwarded.into_iter().rev() {
+            if !trusted(ip) {
+                break;
+            }
+            for hop in header.to_str().map_err(|_| invalid())?.rsplit(',') {
                 if !trusted(ip) {
                     break;
                 }
-                for hop in header.to_str().map_err(|_| invalid())?.rsplit(',') {
-                    if !trusted(ip) {
-                        return Ok(Self(ip.to_string()));
-                    }
-                    ip = hop
-                        .trim()
-                        .parse::<IpAddr>()
-                        .map_err(|_| invalid())?
-                        .to_canonical();
-                }
+                ip = hop
+                    .trim()
+                    .parse::<IpAddr>()
+                    .map_err(|_| invalid())?
+                    .to_canonical();
             }
         }
-        Ok(Self(ip.to_string()))
     }
+    Ok(ip.to_string())
 }
 
 /// 主控台使用者：任何已登入使用者（管理員或具角色的非管理員）。
@@ -923,6 +940,7 @@ where
         let claims = verify_token(&app_state.cfg.jwt_secret, token).map_err(|_| ApiError {
             status: StatusCode::UNAUTHORIZED,
             message: "Invalid token".into(),
+            retry_after_seconds: None,
         })?;
 
         // 強制登出／停用／降權檢查（見 verify_jwt_account）。

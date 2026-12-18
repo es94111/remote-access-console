@@ -789,6 +789,7 @@ pub async fn heartbeat(
 ) -> Result<Json<Value>, ApiError> {
     let (device, input): (Device, DeviceHeartbeat) =
         verify_device(&state, envelope, "heartbeat").await?;
+    state.rate_limiter.check_managed_device(device.id)?;
     if input.sessions.len() > 100 {
         return Err(ApiError::bad_request("工作階段數超過上限"));
     }
@@ -910,6 +911,7 @@ pub async fn event(
     Json(envelope): Json<Envelope>,
 ) -> Result<StatusCode, ApiError> {
     let (device, event): (Device, DeviceEvent) = verify_device(&state, envelope, "event").await?;
+    state.rate_limiter.check_managed_device(device.id)?;
     let id = event.id.to_string();
     let mut tx = state.pool.begin().await?;
     let (previous, existing_local_id, requested, fresh): (String, Option<i32>, bool, bool) = sqlx::query_as(
