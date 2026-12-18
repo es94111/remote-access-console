@@ -51,8 +51,16 @@ test('IP whitelist accepts IPv4, IPv6, CIDR and empty reset values, and rejects 
   }
 });
 
-test('number validation reports the port unit and enforces the port range', () => {
-  const port = options.get('direct-access-port');
-  assert.equal(fieldError(port, formValue(port, '65535')), undefined);
-  assert.match(fieldError(port, formValue(port, '65536')), /連接埠/);
+test('new managed-only controls accept typed boolean values', () => {
+  for (const key of ['allow-numeric-one-time-password', 'allow-only-conn-window-open']) {
+    const option = options.get(key);
+    assert.equal(fieldError(option, formValue(option, true)), undefined);
+    assert.ok(fieldError(option, formValue(option, 'yes')));
+  }
+});
+
+test('number validation enforces the auto-disconnect timeout range', () => {
+  const timeout = options.get('auto-disconnect-timeout');
+  assert.equal(fieldError(timeout, formValue(timeout, '65535')), undefined);
+  assert.match(fieldError(timeout, formValue(timeout, '65536')), /分鐘/);
 });

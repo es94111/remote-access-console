@@ -1670,7 +1670,7 @@ async fn strategy_catalog_validates_writes_and_preserves_historical_settings() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
     assert!(error["error"].as_str().unwrap().contains("enable-audio"));
 
-    let settings = r#"{"enable-audio":false,"allow-clipboard":"N","auto-disconnect-timeout":10,"id-whitelist":"office*","access-mode":"custom","approve-mode":"password-click","verification-method":"use-both-passwords","temporary-password-length":"8","enable-lan-discovery":true,"direct-server":false,"direct-access-port":21118,"whitelist":"192.168.1.0/24,2001:db8::1"}"#;
+    let settings = r#"{"enable-audio":false,"allow-clipboard":"N","auto-disconnect-timeout":10,"id-whitelist":"office*","access-mode":"custom","approve-mode":"password-click","verification-method":"use-both-passwords","temporary-password-length":"8","enable-lan-discovery":true,"allow-numeric-one-time-password":true,"allow-only-conn-window-open":false,"whitelist":"192.168.1.0/24,2001:db8::1"}"#;
     let (status, strategy) = post_json(
         &app,
         path,
@@ -1711,7 +1711,8 @@ async fn strategy_catalog_validates_writes_and_preserves_historical_settings() {
     for invalid in [
         r#"{"auto-disconnect-timeout":65536}"#,
         r#"{"temporary-password-length":"7"}"#,
-        r#"{"direct-access-port":65536}"#,
+        r#"{"direct-server":true}"#,
+        r#"{"direct-access-port":21118}"#,
         r#"{"whitelist":"192.168.1.0/99"}"#,
         r#"{"old-unlisted-setting":"edited"}"#,
     ] {

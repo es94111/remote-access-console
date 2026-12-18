@@ -109,13 +109,8 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
         rule: Rule::Enum { choices: &["6", "8", "10"], default: "6" },
     },
     toggle("enable-lan-discovery", &[], "允許區域網路探索", "network", "允許區域網路上的對等端探索此設備。", true),
-    toggle("direct-server", &[], "啟用直接 IP 存取", "network", "允許透過直接 IP 位址連線。", false),
-    OptionSpec {
-        key: "direct-access-port", aliases: &[], label: "直接 IP 存取連接埠", category: "network",
-        description: "直接 IP 存取使用的 TCP 連接埠（1–65535）。",
-        sensitive: false,
-        rule: Rule::Number { min: 1, max: 65535, default: 21118, unit: "port" },
-    },
+    toggle("allow-numeric-one-time-password", &[], "允許數字一次性密碼", "security", "允許使用純數字格式的一次性（臨時）密碼。", false),
+    toggle("allow-only-conn-window-open", &[], "僅在主視窗開啟時允許連線", "security", "啟用後，受控端 RustDesk 主視窗未開啟時會拒絕傳入連線。", false),
     OptionSpec {
         key: "whitelist", aliases: &[], label: "IP 允許清單", category: "network",
         description: "以逗號分隔 IPv4／IPv6 位址或 CIDR 網段。空字串（或單一逗號）表示不限制來源 IP。",
@@ -315,6 +310,10 @@ mod tests {
             .collect();
         assert_eq!(keys.len(), options.len());
         let patch = include_str!("../compliance/patches/client.patch");
+        assert_eq!(
+            patch,
+            include_str!("../../../upstream/patches/client.patch")
+        );
         let (_, list) = patch
             .split_once("const POLICY_OPTIONS: &[&str] = &[\n")
             .unwrap();
@@ -351,14 +350,6 @@ mod tests {
                                 (Some(0), Some(65535))
                             );
                             assert_eq!(option["unit"], "minutes");
-                        }
-                        "direct-access-port" => {
-                            assert_eq!(
-                                (option["min"].as_u64(), option["max"].as_u64()),
-                                (Some(1), Some(65535))
-                            );
-                            assert_eq!(option["unit"], "port");
-                            assert_eq!(option["sensitive"], false);
                         }
                         other => panic!("Unexpected numeric option {other}"),
                     }
@@ -398,6 +389,26 @@ mod tests {
     }
 
     #[test]
+    fn managed_client_patch_has_a_complete_managed_module_hunk() {
+        let patch = include_str!("../compliance/patches/client.patch");
+        let managed = patch.split_once("+++ b/src/managed.rs\n").unwrap().1;
+        let (hunk, _) = managed.split_once("\ndiff --git ").unwrap();
+        let (header, body) = hunk.split_once('\n').unwrap();
+        let declared_lines = header
+            .strip_prefix("@@ -0,0 +1,")
+            .unwrap()
+            .strip_suffix(" @@")
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        let actual_lines = body
+            .lines()
+            .take_while(|line| line.starts_with('+'))
+            .count();
+        assert_eq!(declared_lines, actual_lines);
+    }
+
+    #[test]
     fn writes_validate_types_ranges_and_client_wire_formats() {
         for valid in [
             "{}",
@@ -408,8 +419,8 @@ mod tests {
             r#"{"id-whitelist":""}"#,
             r#"{"id-whitelist":","}"#,
             r#"{"access-mode":"custom","approve-mode":"password-click","verification-method":"use-both-passwords","temporary-password-length":"6"}"#,
-            r#"{"enable-lan-discovery":true,"direct-server":false,"direct-access-port":21118}"#,
-            r#"{"direct-access-port":"65535","whitelist":"192.168.1.0/24,2001:db8::1"}"#,
+            r#"{"enable-lan-discovery":true,"allow-numeric-one-time-password":true,"allow-only-conn-window-open":false}"#,
+            r#"{"allow-only-conn-window-open":true,"whitelist":"192.168.1.0/24,2001:db8::1"}"#,
             r#"{"whitelist":""}"#,
             r#"{"whitelist":","}"#,
         ] {
@@ -430,10 +441,10 @@ mod tests {
             r#"{"verification-method":"none"}"#,
             r#"{"temporary-password-length":"7"}"#,
             r#"{"enable-lan-discovery":"true"}"#,
-            r#"{"direct-server":1}"#,
-            r#"{"direct-access-port":0}"#,
-            r#"{"direct-access-port":65536}"#,
-            r#"{"direct-access-port":3.5}"#,
+            r#"{"allow-numeric-one-time-password":"true"}"#,
+            r#"{"allow-only-conn-window-open":1}"#,
+            r#"{"direct-server":true}"#,
+            r#"{"direct-access-port":21118}"#,
             r#"{"whitelist":["192.168.1.1"]}"#,
             r#"{"whitelist":"192.168.1.999"}"#,
             r#"{"whitelist":"192.168.1.0/99"}"#,

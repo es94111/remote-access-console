@@ -397,8 +397,8 @@ index 0000000..fb64c6b
 +        "verification-method",
 +        "temporary-password-length",
 +        "enable-lan-discovery",
-+        "direct-server",
-+        "direct-access-port",
++        "allow-numeric-one-time-password",
++        "allow-only-conn-window-open",
 +        "whitelist",
 +    ];
 +    let mut strategy: StrategyState =

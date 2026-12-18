@@ -73,10 +73,10 @@ test('v2 contains 25 canonical keys, independent of its eight historical aliases
   assert.equal(new Set(canonical).size, 25);
   assert.equal(aliases.length, 8);
   assert.equal(new Set([...canonical, ...aliases]).size, 33);
-  assert.ok(['access-mode', 'approve-mode', 'verification-method', 'temporary-password-length', 'enable-lan-discovery', 'direct-server', 'direct-access-port', 'whitelist'].every((key) => canonical.includes(key)));
+  assert.ok(['access-mode', 'approve-mode', 'verification-method', 'temporary-password-length', 'enable-lan-discovery', 'allow-numeric-one-time-password', 'allow-only-conn-window-open', 'whitelist'].every((key) => canonical.includes(key)));
   assert.deepEqual(new Set(catalog.options.map(({ category }) => category)), new Set(['permissions', 'session', 'security', 'network']));
   assert.deepEqual(new Set(catalog.options.map(({ type }) => type)), new Set(['bool', 'enum', 'number', 'string']));
-  assert.deepEqual(catalog.options.filter(({ sensitive }) => !sensitive).map(({ key }) => key), ['auto-disconnect-timeout', 'direct-access-port']);
+  assert.deepEqual(catalog.options.filter(({ sensitive }) => !sensitive).map(({ key }) => key), ['auto-disconnect-timeout']);
   assert.equal(legacySnapshot.version, 1);
   assert.equal(legacySnapshot.options.length, 17);
 });
