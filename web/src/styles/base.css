@@ -225,13 +225,16 @@ code, kbd, samp, .mono {
   background: var(--surface);
 }
 .btn.mode-notice__retry,
-.managed-session-list .btn:not(.btn--sm) {
+.managed-session-list .btn:not(.btn--sm),
+.build-preview-region .btn {
   min-inline-size: var(--tap-min);
   min-block-size: var(--tap-min);
 }
 .btn.mode-notice__retry:focus-visible,
 .managed-session-list .btn:not(.btn--sm):focus-visible,
-.managed-session-list:focus {
+.managed-session-list:focus,
+.build-preview-region .btn:focus-visible,
+.build-preview-region:focus {
   outline: 2px solid var(--fg);
   outline-offset: 2px;
 }

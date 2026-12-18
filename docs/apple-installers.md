@@ -73,7 +73,7 @@ iPhone 沿用上游 iOS 15.0 的最低版本與 CocoaPods 連結設定。
    xcrun vtool -show-build /Applications/RustDesk.app/Contents/MacOS/RustDesk
    ```
 
-2. 依 macOS 提示授予螢幕錄製和輔助使用權限，從測試站核發一次性部署票證，在 Mac 執行下列命令。另找一台低於 27.2 的測試 Mac，確認 Finder 提示需要更新系統。[Apple 最低系統版本設定](https://developer.apple.com/documentation/bundleresources/information-property-list/lsminimumsystemversion)
+2. 依 macOS 提示授予螢幕錄製和輔助使用權限，從測試站核發一次性部署票證，在 Mac 執行下列命令。另找一台 macOS 低於該安裝檔宣告最低版本的 Apple Silicon 測試機，確認 Finder 提示需要更新系統（例如，驗證目前最低為 27.2 的成品時，使用低於 27.2 的系統）。[Apple 最低系統版本設定](https://developer.apple.com/documentation/bundleresources/information-property-list/lsminimumsystemversion)
 
    ```sh
    /Applications/RustDesk.app/Contents/MacOS/RustDesk --deploy --token '<一次性部署票證>'
