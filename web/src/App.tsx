@@ -96,7 +96,7 @@ function Layout() {
           </span>
           <span className="sidebar__brand-text">
             <span className="sidebar__brand-title">{brandName}</span>
-            <DeploymentModeBadge />
+            <DeploymentModeBadge allowRetry />
           </span>
         </div>
 
@@ -146,7 +146,7 @@ function Layout() {
           </button>
           <span className="topbar__title">{current?.label ?? brandName}</span>
           <span className="topbar__spacer" />
-          <DeploymentModeBadge />
+          <DeploymentModeBadge allowRetry />
         </div>
 
         <main className="content" id="main" ref={mainRef} tabIndex={-1}>

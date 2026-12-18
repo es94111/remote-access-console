@@ -40,7 +40,7 @@ export function DeploymentModeSection({ children }: { children: ReactNode }) {
   return (
     <AsyncSection
       loading={mode === 'loading'}
-      error={mode === 'unknown' ? '無法確認部署模式，請重試。' : ''}
+      error={mode === 'unknown' ? '無法確認部署模式。若重試仍失敗，請管理員檢查 API 部署設定。' : ''}
       isEmpty={false}
       empty={null}
       onRetry={retry}
@@ -51,7 +51,14 @@ export function DeploymentModeSection({ children }: { children: ReactNode }) {
   );
 }
 
-export function DeploymentModeBadge() {
-  const mode = useDeploymentMode();
+export function DeploymentModeBadge({ allowRetry = false }: { allowRetry?: boolean }) {
+  const { mode, retry } = useContext(DeploymentModeContext);
+  if (mode === 'unknown' && allowRetry) {
+    return (
+      <button type="button" className="btn btn--sm" onClick={retry} title="若重試仍失敗，請管理員檢查 API 部署設定。">
+        模式未確認・重試
+      </button>
+    );
+  }
   return <StatusBadge tone={mode === 'managed' ? 'info' : 'neutral'} dot={false}>{modeCopy[mode].badge}</StatusBadge>;
 }

@@ -187,7 +187,7 @@ export default function Strategies() {
               label="啟用"
               checked={enabled}
               onChange={(e) => setEnabled(e.target.checked)}
-              hint={mode === 'managed' ? '若此策略為最高優先，停用後不會下發策略，也不會改套下一順位。' : '此開關變更的是策略的啟用狀態。'}
+              hint={mode === 'managed' ? '若此策略排在第一順位，受控端下次同步時會撤回仍由此策略控制的設定，不會改套下一順位。' : '此開關變更的是策略的啟用狀態。'}
             />
             <Field
               label="設定（JSON）"
