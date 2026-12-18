@@ -28,7 +28,7 @@ export default function ManagedSessions() {
   const [busy, setBusy] = useState('');
   const admin = getIsAdmin();
   const perms = getPerms();
-  const canList = admin || perms.includes('logs:view');
+  const canList = mode === 'managed' && (admin || perms.includes('logs:view'));
   const canEnroll = admin || perms.includes('devices:enroll');
   const canDisconnect = admin || perms.includes('sessions:disconnect');
 

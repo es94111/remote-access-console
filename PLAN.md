@@ -1,5 +1,7 @@
 # 補齊 RustDesk Server Pro 缺口 — 實作計畫
 
+> 歷史計畫，保留當時的假設；其中策略、控制角色及連線限制的舊結論不適用於現行受管模式。現況請見[受管模式部署指南](docs/managed-deployment.md)。
+
 比對官方 https://rustdesk.com/docs/zh-tw/self-host/rustdesk-server-pro/ 後，使用者選定補齊四大類：身分整合（OIDC+LDAP）、策略+控制角色、稽核增強、通訊錄回收站+audit/console；管理角色權限改勾選 UI。架構限制功能（中斷連線、rendezvous 存取控制）略過；**多中繼地理位置自動選擇**改以「API 層在 config.json 下載時依設備群組/GeoIP 選擇」實作，相容 OSS hbbs（不需 Pro 版）。
 
 ## 設計原則

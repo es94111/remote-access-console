@@ -10,7 +10,7 @@ import PermissionGrid from '../components/PermissionGrid';
 import { Card, PageHeader, StatusBadge } from '../components/Page';
 import { formatDateTime, TIMEZONE_OPTIONS, useTimezone } from '../timezone';
 import { setTimezoneLocal } from '../api';
-import { DeploymentModeBadge, useDeploymentMode } from '../context/DeploymentModeContext';
+import { useDeploymentMode } from '../context/DeploymentModeContext';
 import { modeCopy } from '../deploymentMode';
 
 type SectionKey =
@@ -644,7 +644,7 @@ export default function Settings() {
           </SettingsCategoryGroup>
 
           <SettingsCategoryGroup active={activeCategory === 'deployment'}>
-        <Card title="部署模式" description="徽章顯示後端設定，不代表連線核心已上線或個別設備已受管。" actions={<DeploymentModeBadge />}>
+        <Card title="部署模式說明" description="導覽列的徽章顯示 API 部署設定，不代表連線核心已上線或個別設備已受管。">
           <StatusBadge tone="neutral" dot={false}>Compat（未提供）</StatusBadge>
         </Card>
         <Card title="中繼伺服器" description={modeCopy[mode].relay}>

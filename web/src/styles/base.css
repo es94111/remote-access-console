@@ -220,6 +220,10 @@ code, kbd, samp, .mono {
   align-items: center;
   gap: var(--space-2);
 }
+.mode-notice:not(.alert--warning) {
+  color: var(--fg);
+  background: var(--surface);
+}
 .btn.mode-notice__retry {
   min-inline-size: var(--tap-min);
   min-block-size: var(--tap-min);

@@ -44,7 +44,7 @@ export function DeploymentModeNotice() {
     : loading ? '正在重新確認部署模式…' : `部署模式已確認：${modeCopy[mode].badge}。`;
 
   return (
-    <div className={showNotice ? `alert alert--${mode === 'unknown' ? 'warning' : 'info'} mode-notice` : 'sr-only'}>
+    <div className={showNotice ? `alert mode-notice${mode === 'unknown' ? ' alert--warning' : ''}` : 'sr-only'}>
       <span id={statusId} role="status" aria-atomic="true">{showNotice ? message : ''}</span>
       {showNotice && (
         <button type="button" className="btn mode-notice__retry" aria-describedby={statusId}
@@ -62,5 +62,5 @@ export function DeploymentModeNotice() {
 
 export function DeploymentModeBadge() {
   const mode = useDeploymentMode();
-  return <StatusBadge tone={mode === 'managed' ? 'info' : 'neutral'} dot={false}>{modeCopy[mode].badge}</StatusBadge>;
+  return <StatusBadge tone="neutral" dot={false}>{modeCopy[mode].badge}</StatusBadge>;
 }
