@@ -258,11 +258,19 @@ async fn authorized_ws_punch(
 ) -> ResultType<PunchHole> {
     ws_send(stream, &punch_request(operator, license)).await?;
     let reply = tokio::select! {
-        reply = udp_reply(registered) => reply?,
-        denial = ws_read(stream) => {
-            let denial = denial?;
+        reply = udp_reply(registered) => reply.map_err(|error| {
+            hbb_common::anyhow::anyhow!(
+                "web controller {controller} punch reply wait failed: {error:#}"
+            )
+        })?,
+        unexpected = ws_read(stream) => {
+            let unexpected = unexpected.map_err(|error| {
+                hbb_common::anyhow::anyhow!(
+                    "web controller {controller} read failed while waiting for its punch reply: {error:#}"
+                )
+            })?;
             hbb_common::bail!(
-                "authorized websocket {controller} received an unexpected message: {denial:?}"
+                "authorized websocket {controller} received an unexpected message: {unexpected:?}"
             );
         }
     };
@@ -421,7 +429,11 @@ async fn check_websocket(
             )
         })?,
         response = ws_read_next(&mut web_b) => {
-            let response = response?;
+            let response = response.map_err(|error| {
+                hbb_common::anyhow::anyhow!(
+                    "web controller B read failed while controller A awaited its relay response: {error:#}"
+                )
+            })?;
             hbb_common::bail!(
                 "web controller B received an unexpected message while controller A awaited its relay response: {response:?}"
             );
@@ -437,7 +449,13 @@ async fn check_websocket(
     };
     assert_eq!(relay_response.uuid, relay_id);
     // Observe B for one normal response window after A receives the reply.
-    let unexpected = ws_try_read(&mut web_b, WS_READ_TIMEOUT).await?;
+    let unexpected = ws_try_read(&mut web_b, WS_READ_TIMEOUT)
+        .await
+        .map_err(|error| {
+            hbb_common::anyhow::anyhow!(
+                "web controller B read failed during relay response isolation check: {error:#}"
+            )
+        })?;
     assert!(
         unexpected.is_none(),
         "web controller B received an unexpected rendezvous message: {unexpected:?}"
