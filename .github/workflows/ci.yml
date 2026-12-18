@@ -66,6 +66,10 @@ jobs:
         shell: bash
         run: python3 scripts/check-upstream-api.py --self-test
 
+      - name: Signing expiry reminder tests
+        shell: bash
+        run: python3 -m unittest discover -s upstream/tests -p 'test_signing_expiry.py'
+
       - name: Unit tests
         shell: bash
         run: cd api && cargo test --locked --lib

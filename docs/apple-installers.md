@@ -22,6 +22,8 @@ cargo install --locked flutter_rust_bridge_codegen --version 1.80.1 --features u
 
 ## Mac 受控端
 
+Developer ID 與公證全流程、下載後的信任驗證、到期提醒及失敗排查見[簽章與憑證管理指南](code-signing.md#macosdeveloper-id-簽署公證與驗證)。
+
 1. 依[受管模式部署指南](managed-deployment.md#原生簽署工作站)設定測試站、私有工作站 HTTPS 入口和建置 token。從同一測試站取得 iPhone 用的三項公開連線設定。
 2. 在工作站安裝 **Developer ID Application** 憑證及私鑰，並在鑰匙圈配置 `notarytool` 憑證設定檔。以 `RUSTDESK_MACOS_SIGN_IDENTITY` 指定完整簽署身分，將設定檔名稱填入 `RUSTDESK_MACOS_NOTARY_PROFILE`。[Apple Developer ID](https://developer.apple.com/developer-id/)
    用個人 Apple 開發者會員設定公證時，在 Apple 帳號產生 App 專用密碼，再於終端機提示中輸入。把設定檔存進登入鑰匙圈時，工作站使用同一個 `RUSTDESK_MACOS_NOTARY_KEYCHAIN` 路徑查詢及送件。[Apple 公證設定指南](https://developer.apple.com/documentation/technotes/tn3147-migrating-to-the-latest-notarization-tool)

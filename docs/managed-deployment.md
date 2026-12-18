@@ -113,7 +113,7 @@ Nginx 終止 TLS 時同理在 `/ws/id`、`/ws/relay` 兩個 location 以 `proxy_
 
 工作站透過 `RUSTDESK_WORKER_URL` 與 `RUSTDESK_BUILD_TOKEN` 取得工作。私鑰保留在工作站的憑證庫或硬體簽署設備。Windows 的 MSI 必須通過 Authenticode 驗證。Mac 只建置一份 `arm64` DMG，支援搭載 M1 或更新晶片、執行 macOS 27.2 以上的 Mac。更新後台時，未完成的 Apple Silicon 工作會改用 27.2，舊版 Mac 成品的下載會關閉。工作站驗證簽章與公證票證後，將安裝檔、雜湊、建置設定、對應原始碼及補丁包成 ZIP。
 
-[Microsoft SignTool](https://learn.microsoft.com/en-us/windows/win32/seccrypto/signtool) · [Apple 公證文件](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)
+依[簽章與憑證管理指南](code-signing.md)配置 Authenticode 或 Developer ID，並在交付前驗證成品。指南也包含到期提醒和簽署／公證失敗的處理方式。
 
 Mac 受控端和 iPhone 控制端的首版建置與實機驗收步驟見 [Apple 安裝檔指南](apple-installers.md)。
 
