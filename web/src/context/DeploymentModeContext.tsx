@@ -10,12 +10,14 @@ export function DeploymentModeProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     let active = true;
     const controller = new AbortController();
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]);
-    api.getDeploymentMode(signal)
+    const timeout = window.setTimeout(() => controller.abort(), 5000);
+    api.getDeploymentMode(controller.signal)
       .then((response) => { if (active) setMode(readDeploymentMode(response?.mode)); })
-      .catch(() => { if (active) setMode('unknown'); });
+      .catch(() => { if (active) setMode('unknown'); })
+      .finally(() => window.clearTimeout(timeout));
     return () => {
       active = false;
+      window.clearTimeout(timeout);
       controller.abort();
     };
   }, []);
