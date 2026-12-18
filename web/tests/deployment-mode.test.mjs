@@ -18,7 +18,8 @@ test('Managed describes enforcement and synchronization only for deployed contro
   assert.match(copy.controlRoles, /受管核心已正確接通.*已部署的受控端.*會套用控制角色/);
   assert.match(copy.relay, /未指定中繼.*選擇可用的中繼/);
   assert.match(copy.groupRelay, /建立受管工作階段時未指定中繼.*優先.*無可用中繼時.*其他區域/);
-  assert.match(modeCopy.lite.groupRelay, /產生用戶端設定時.*不會在建立連線時重新挑選/);
+  assert.match(modeCopy.lite.relay, /建立連線時由開源核心處理中繼選擇/);
+  assert.match(modeCopy.lite.groupRelay, /管理台的區域規則.*產生用戶端設定時.*不會介入開源核心/);
   assert.doesNotMatch(Object.values(copy).join(' '), /需\s*Pro|僅儲存|只保存/);
 });
 

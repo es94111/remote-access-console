@@ -4,7 +4,7 @@ import {
   api, getIsAdmin, getPerms, getSessionSnapshot, getUserName, logoutAndRedirect, setTimezoneLocal, subscribeSessionChanged,
 } from './api';
 import { BrandingProvider, useBranding } from './context/BrandingContext';
-import { DeploymentModeBadge, DeploymentModeProvider } from './context/DeploymentModeContext';
+import { DeploymentModeBadge, DeploymentModeNotice, DeploymentModeProvider } from './context/DeploymentModeContext';
 import BrandMark from './components/BrandMark';
 import LegalNotice from './components/LegalNotice';
 import Icon, { type IconName } from './components/Icon';
@@ -96,7 +96,7 @@ function Layout() {
           </span>
           <span className="sidebar__brand-text">
             <span className="sidebar__brand-title">{brandName}</span>
-            <DeploymentModeBadge allowRetry />
+            <DeploymentModeBadge />
           </span>
         </div>
 
@@ -146,10 +146,11 @@ function Layout() {
           </button>
           <span className="topbar__title">{current?.label ?? brandName}</span>
           <span className="topbar__spacer" />
-          <DeploymentModeBadge allowRetry />
+          <DeploymentModeBadge />
         </div>
 
         <main className="content" id="main" ref={mainRef} tabIndex={-1}>
+          <DeploymentModeNotice />
           <Routes>
             <Route path="/" element={<DashboardPage />} />
             <Route path="/users" element={<UsersPage />} />

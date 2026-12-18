@@ -1,5 +1,5 @@
-import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react';
-import { AsyncSection } from '../components/Feedback';
+import { createContext, useCallback, useContext, useEffect, useId, useState, type ReactNode } from 'react';
+import { Alert } from '../components/Feedback';
 import { api } from '../api';
 import { modeCopy, readDeploymentMode, type DeploymentMode } from '../deploymentMode';
 import { StatusBadge } from '../components/Page';
@@ -35,30 +35,34 @@ export function useDeploymentMode() {
   return useContext(DeploymentModeContext).mode;
 }
 
-export function DeploymentModeSection({ children }: { children: ReactNode }) {
+export function DeploymentModeNotice() {
   const { mode, retry } = useContext(DeploymentModeContext);
+  const [hasRetried, setHasRetried] = useState(false);
+  const statusId = useId();
+  const loading = mode === 'loading';
+  if (mode !== 'unknown' && !hasRetried) return null;
+
   return (
-    <AsyncSection
-      loading={mode === 'loading'}
-      error={mode === 'unknown' ? '無法確認部署模式。若重試仍失敗，請管理員檢查 API 部署設定。' : ''}
-      isEmpty={false}
-      empty={null}
-      onRetry={retry}
-      skeletonRows={1}
-    >
-      {children}
-    </AsyncSection>
+    <Alert tone={mode === 'unknown' ? 'warning' : 'info'}>
+      <div className="mode-notice">
+        <span id={statusId}>
+          {mode === 'unknown' ? '無法確認部署模式。若重試仍失敗，請管理員檢查 API 部署設定。'
+            : loading ? '正在重新確認部署模式…' : `部署模式已確認：${modeCopy[mode].badge}。`}
+        </span>
+        <button type="button" className="btn mode-notice__retry" aria-describedby={statusId}
+          aria-disabled={loading} onClick={() => {
+            if (loading) return;
+            setHasRetried(true);
+            retry();
+          }}>
+          重新確認部署模式
+        </button>
+      </div>
+    </Alert>
   );
 }
 
-export function DeploymentModeBadge({ allowRetry = false }: { allowRetry?: boolean }) {
-  const { mode, retry } = useContext(DeploymentModeContext);
-  if (mode === 'unknown' && allowRetry) {
-    return (
-      <button type="button" className="btn btn--sm" onClick={retry} title="若重試仍失敗，請管理員檢查 API 部署設定。">
-        模式未確認・重試
-      </button>
-    );
-  }
+export function DeploymentModeBadge() {
+  const mode = useDeploymentMode();
   return <StatusBadge tone={mode === 'managed' ? 'info' : 'neutral'} dot={false}>{modeCopy[mode].badge}</StatusBadge>;
 }
