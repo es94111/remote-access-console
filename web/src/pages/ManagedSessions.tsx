@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { api, getIsAdmin, getPerms, type ManagedSession } from '../api';
-import { Alert } from '../components/Feedback';
+import { Alert, AsyncSection } from '../components/Feedback';
 import { CheckField, Field } from '../components/Form';
 import { Card, PageHeader, StatusBadge } from '../components/Page';
 import { useDeploymentMode } from '../context/DeploymentModeContext';
@@ -31,9 +31,12 @@ export default function ManagedSessions() {
   const canList = mode === 'managed' && (admin || perms.includes('logs:view'));
   const canEnroll = admin || perms.includes('devices:enroll');
   const canDisconnect = admin || perms.includes('sessions:disconnect');
+  const [listAttempt, setListAttempt] = useState(0);
 
   useEffect(() => {
     if (!canList) return;
+    setLoading(true);
+    setError('');
     let active = true;
     let timer: number | undefined;
     async function poll() {
@@ -51,7 +54,7 @@ export default function ManagedSessions() {
     }
     void poll();
     return () => { active = false; window.clearTimeout(timer); };
-  }, [canList]);
+  }, [canList, listAttempt]);
 
   async function enroll(event: FormEvent) {
     event.preventDefault();
@@ -89,7 +92,7 @@ export default function ManagedSessions() {
 
   return <>
     <PageHeader title="活動連線" description={modeCopy[mode].sessions} />
-    {(error || actionError) && <Alert tone="error">{actionError || error}</Alert>}
+    {mode === 'managed' && actionError && <Alert tone="error">{actionError}</Alert>}
     <div className="stack">
       {canEnroll && mode === 'managed' && <Card title="受控設備部署">
         <form className="stack" onSubmit={enroll}>
@@ -105,7 +108,9 @@ export default function ManagedSessions() {
         </div>}
       </Card>}
       {canList && <Card title="工作階段" flush>
-        {loading ? <p role="status">載入中…</p> : items.length === 0 ? <p>目前沒有受控端回報的工作階段。</p> : (
+        <AsyncSection loading={loading} error={error} isEmpty={items.length === 0}
+          empty={<p>目前沒有受控端回報的工作階段。</p>}
+          onRetry={() => setListAttempt((value) => value + 1)}>
           <div className="table-wrap"><table className="table">
             <thead><tr>
               <th scope="col">受控設備</th><th scope="col">操作者</th><th scope="col">來源 IP</th>
@@ -120,7 +125,7 @@ export default function ManagedSessions() {
                 <button type="button" className="btn btn--sm btn--danger" onClick={() => disconnect(item)} disabled={!!busy}>中斷</button>}</td>
             </tr>)}</tbody>
           </table></div>
-        )}
+        </AsyncSection>
       </Card>}
     </div>
   </>;

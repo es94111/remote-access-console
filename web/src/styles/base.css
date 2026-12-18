@@ -228,6 +228,9 @@ code, kbd, samp, .mono {
   min-inline-size: var(--tap-min);
   min-block-size: var(--tap-min);
 }
+.btn.mode-notice__retry:focus-visible {
+  outline-color: var(--fg);
+}
 
 .content {
   flex: 1;

@@ -108,7 +108,9 @@ export default function Devices() {
     <>
       <PageHeader
         title="設備管理"
-        description="檢視已註冊的設備、指派設備群組，或停用不再使用的設備。"
+        description={mode === 'lite'
+          ? '一般模式下，停用會更新設備狀態，並將設備從用戶端可存取清單移除，但不會中斷或阻擋透過開源核心的連線。'
+          : '檢視已註冊的設備、指派設備群組，或停用不再使用的設備。'}
         actions={
           <button type="button" className="btn" onClick={() => load(search)} disabled={loading}>
             <Icon name="refresh" size={16} />重新整理
