@@ -4240,6 +4240,30 @@ async fn managed_core_authorize(
     .await
 }
 
+async fn managed_guest_core_authorize(
+    app: &axum::Router,
+    core_token: &str,
+    target: &str,
+    source_ip: &str,
+) -> (StatusCode, Value) {
+    post_json(
+        app,
+        "/api/internal/core/authorize",
+        Some(core_token),
+        json!({"target":target,"source_ip":source_ip}),
+    )
+    .await
+}
+
+async fn set_operator_ip_whitelist(pool: &sqlx::MySqlPool, operator_id: i64, whitelist: &str) {
+    sqlx::query("UPDATE users SET ip_whitelist = ? WHERE id = ?")
+        .bind(whitelist)
+        .bind(operator_id)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn managed_authorize_enforces_ip_whitelist_and_current_admin_claim() {
     const CORE: &str = "test-only-managed-core-token-long-enough";
@@ -4275,23 +4299,13 @@ async fn managed_authorize_enforces_ip_whitelist_and_current_admin_claim() {
     .await
     .unwrap();
 
-    sqlx::query("UPDATE users SET ip_whitelist = ? WHERE id = ?")
-        .bind("192.0.2.0/24")
-        .bind(admin_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    set_operator_ip_whitelist(&pool, admin_id, "192.0.2.0/24").await;
     let (status, body) = managed_core_authorize(&app, CORE, target, &admin, "192.0.2.17").await;
     assert_eq!(status, StatusCode::OK, "CIDR allow failed: {body}");
     let (status, body) = managed_core_authorize(&app, CORE, target, &admin, "198.51.100.17").await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "CIDR deny failed: {body}");
 
-    sqlx::query("UPDATE users SET ip_whitelist = ? WHERE id = ?")
-        .bind("192.0.2.17")
-        .bind(admin_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    set_operator_ip_whitelist(&pool, admin_id, "192.0.2.17").await;
     let (status, body) = managed_core_authorize(&app, CORE, target, &admin, "192.0.2.17").await;
     assert_eq!(status, StatusCode::OK, "single IP allow failed: {body}");
     let (status, body) = managed_core_authorize(&app, CORE, target, &admin, "192.0.2.18").await;
@@ -4301,12 +4315,7 @@ async fn managed_authorize_enforces_ip_whitelist_and_current_admin_claim() {
         "single IP deny failed: {body}"
     );
 
-    sqlx::query("UPDATE users SET ip_whitelist = ? WHERE id = ?")
-        .bind("   ")
-        .bind(admin_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    set_operator_ip_whitelist(&pool, admin_id, "   ").await;
     let (status, body) = managed_core_authorize(&app, CORE, target, &admin, "203.0.113.17").await;
     assert_eq!(
         status,
@@ -4314,7 +4323,7 @@ async fn managed_authorize_enforces_ip_whitelist_and_current_admin_claim() {
         "empty whitelist should allow: {body}"
     );
 
-    let (status, body) = managed_core_authorize(&app, CORE, target, "", "203.0.113.18").await;
+    let (status, body) = managed_guest_core_authorize(&app, CORE, target, "203.0.113.18").await;
     assert_eq!(
         status,
         StatusCode::FORBIDDEN,
@@ -4326,7 +4335,7 @@ async fn managed_authorize_enforces_ip_whitelist_and_current_admin_claim() {
         .execute(&pool)
         .await
         .unwrap();
-    let (status, body) = managed_core_authorize(&app, CORE, target, "", "203.0.113.18").await;
+    let (status, body) = managed_guest_core_authorize(&app, CORE, target, "203.0.113.18").await;
     assert_eq!(
         status,
         StatusCode::OK,

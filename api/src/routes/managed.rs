@@ -390,12 +390,22 @@ fn require_core(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
-        .ok_or_else(|| ApiError::unauthorized("連線核心驗證失敗"))?;
+        .ok_or_else(|| {
+            tracing::warn!(
+                reason = "missing_or_malformed_bearer",
+                "managed core authentication denied"
+            );
+            ApiError::unauthorized("連線核心驗證失敗")
+        })?;
     if !bool::from(
         Sha256::digest(required)
             .as_slice()
             .ct_eq(Sha256::digest(supplied).as_slice()),
     ) {
+        tracing::warn!(
+            reason = "invalid_bearer",
+            "managed core authentication denied"
+        );
         return Err(ApiError::unauthorized("連線核心驗證失敗"));
     }
     Ok(())
@@ -574,12 +584,22 @@ pub async fn core_authorize(
             .ok_or_else(|| ApiError::forbidden("受控設備尚未部署"))?;
     let operator = match lookup_operator(&state, &mut tx, &body.token, body.source_ip).await {
         Ok(operator) => operator,
-        Err(error) => {
+        Err(error) if error.status == StatusCode::UNAUTHORIZED => {
             tracing::warn!(
                 target = %body.target,
                 source_ip = %body.source_ip,
                 via_websocket = body.via_websocket,
                 "managed operator validation denied"
+            );
+            return Err(error);
+        }
+        Err(error) => {
+            tracing::error!(
+                target = %body.target,
+                source_ip = %body.source_ip,
+                via_websocket = body.via_websocket,
+                error_status = %error.status,
+                "managed operator lookup failed"
             );
             return Err(error);
         }
