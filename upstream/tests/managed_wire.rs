@@ -319,8 +319,11 @@ async fn check_websocket(
         WEB_IP,
     )
     .await?;
+    // Keep both WebSocket connections open to exercise simultaneous sessions,
+    // but pair each request with its UDP reply before sending the next one.
+    // The target shares one UDP socket, so replies to concurrent requests can
+    // arrive in either order and cannot identify which WebSocket they belong to.
     ws_send(&mut web_a, &punch_request(operator, license)).await?;
-    ws_send(&mut web_b, &punch_request(operator, license)).await?;
     let first = tokio::select! {
         reply = udp_reply(registered) => reply?,
         denial = ws_read(&mut web_a) => {
@@ -331,10 +334,25 @@ async fn check_websocket(
             ));
         }
     };
-    let second = udp_reply(registered).await?;
-    let punch_a = first.punch_hole();
-    let punch_b = second.punch_hole();
-    for punch in [punch_a, punch_b] {
+    let Some(Union::PunchHole(punch_a)) = first.union else {
+        hbb_common::bail!("expected the first authorized websocket punch response");
+    };
+
+    ws_send(&mut web_b, &punch_request(operator, license)).await?;
+    let second = tokio::select! {
+        reply = udp_reply(registered) => reply?,
+        denial = ws_read(&mut web_b) => {
+            let denial = denial?;
+            return Err(hbb_common::anyhow::anyhow!(
+                "second authorized websocket punch was denied: {:?}",
+                denial.punch_hole_response()
+            ));
+        }
+    };
+    let Some(Union::PunchHole(punch_b)) = second.union else {
+        hbb_common::bail!("expected the second authorized websocket punch response");
+    };
+    for punch in [&punch_a, &punch_b] {
         assert_eq!(permit(punch, server_key)["kind"], "punch");
         assert_eq!(punch.nat_type.enum_value(), Ok(NatType::SYMMETRIC));
         assert_eq!(
@@ -347,7 +365,7 @@ async fn check_websocket(
         AddrMangle::decode(&punch_b.socket_addr).port(),
         "simultaneous web controllers must not share a rendezvous address"
     );
-    let session = permit(punch_a, server_key)["id"].clone();
+    let session = permit(&punch_a, server_key)["id"].clone();
     drop(web_b);
 
     // The controlled device answers with its signed relay-link proof; the
@@ -371,7 +389,11 @@ async fn check_websocket(
     );
     packet.set_relay_response(reply);
     target.send(&packet).await?;
-    let relay_response = ws_read(&mut web_a).await?;
+    let relay_response = ws_read(&mut web_a).await.map_err(|error| {
+        hbb_common::anyhow::anyhow!(
+            "web controller A did not receive the relay response: {error:#}"
+        )
+    })?;
     assert_eq!(relay_response.relay_response().uuid, relay_id);
     assert!(matches!(
         read(&mut target).await?.union,
