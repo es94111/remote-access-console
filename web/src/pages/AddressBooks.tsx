@@ -82,7 +82,7 @@ export default function AddressBooks() {
 
   const removeShare = (p: AbPermission) => {
     if (!permAb) return;
-    if (!confirm('確定移除這筆共享權限？對方將立即失去存取權。')) return;
+    if (!confirm('確定移除這筆通訊錄共享權限？這不會變更設備的連線權限。')) return;
     guard(async () => {
       await api.unshareAb(permAb.guid, {
         share_type: p.share_type, target: p.target_name || '', perm: p.perm,
@@ -196,7 +196,7 @@ export default function AddressBooks() {
     <>
       <PageHeader
         title="通訊錄"
-        description="檢視伺服器上的通訊錄，管理其中的聯絡人、標籤與共享權限。"
+        description="共享權限只決定誰能存取通訊錄，不會授予或撤銷設備的連線權限。"
         actions={
           <span className="btn-group">
             {canEdit && <button type="button" className="btn btn--primary" onClick={() => setEditBook({ name: '' })}>

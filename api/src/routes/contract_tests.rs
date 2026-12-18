@@ -50,6 +50,10 @@ fn assert_audit_notes(manifest: &Value, path: &str, status: &str, required: &[&s
 }
 
 fn test_router() -> axum::Router {
+    build_router(test_state(None))
+}
+
+fn test_state(core_token: Option<String>) -> AppState {
     let cfg = Config {
         listen_addr: "0.0.0.0:21114".into(),
         database_url: "mysql://contract:contract@127.0.0.1:1/contract".into(),
@@ -66,7 +70,7 @@ fn test_router() -> axum::Router {
         maxmind_license_key: String::new(),
         geoip_source: "auto".into(),
         saml_redirect_uri: "/api/saml/acs".into(),
-        core_token: None,
+        core_token,
         build_token: None,
         artifact_dir: None,
         build_retention_days: 30,
@@ -79,7 +83,30 @@ fn test_router() -> axum::Router {
         .acquire_timeout(std::time::Duration::from_millis(300))
         .connect_lazy(&cfg.database_url)
         .expect("lazy pool");
-    build_router(AppState::new(pool, cfg))
+    AppState::new(pool, cfg)
+}
+
+#[tokio::test]
+async fn deployment_mode_reports_only_the_api_configuration() {
+    let (status, _) = call(&test_router(), "GET", "/api/admin/mode", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    for (core_token, expected) in [
+        (None, "lite"),
+        (Some("short".to_owned()), "unknown"),
+        (Some("x".repeat(32)), "managed"),
+    ] {
+        let state = axum::extract::State(test_state(core_token));
+        let user = super::ConsoleUser(crate::auth::Claims {
+            sub: 1,
+            is_admin: false,
+            ver: 0,
+            exp: 0,
+            sso_reauth_until: None,
+        });
+        let body = super::admin_settings::deployment_mode(state, user).await.0;
+        assert_eq!(body, json!({ "mode": expected }));
+    }
 }
 
 async fn call(

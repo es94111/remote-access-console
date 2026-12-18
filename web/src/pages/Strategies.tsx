@@ -5,8 +5,11 @@ import Modal from '../components/Modal';
 import { Alert, AsyncSection, EmptyState } from '../components/Feedback';
 import { Field, SubmitButton, CheckField } from '../components/Form';
 import { Card, PageHeader, StatusBadge } from '../components/Page';
+import { useDeploymentMode } from '../context/DeploymentModeContext';
+import { modeCopy } from '../deploymentMode';
 
 export default function Strategies() {
+  const mode = useDeploymentMode();
   const [strategies, setStrategies] = useState<Strategy[]>([]);
   const [error, setError] = useState('');
   const [actionError, setActionError] = useState('');
@@ -95,7 +98,7 @@ export default function Strategies() {
     <>
       <PageHeader
         title="策略"
-        description="批次同步用戶端設定到使用者/設備/群組。優先級：設備 > 使用者 > 群組。"
+        description={modeCopy[mode].strategies}
         actions={
           <button type="button" className="btn btn--primary" onClick={openCreate}>
             <Icon name="plus" size={16} />新增策略
@@ -115,7 +118,7 @@ export default function Strategies() {
             <EmptyState
               icon="layers"
               title="尚未建立任何策略"
-              description="建立策略後，可指派給使用者/設備/設備群組，批次套用相同的用戶端設定。"
+              description="建立策略後，可指派給使用者、設備或設備群組。"
               action={
                 <button type="button" className="btn btn--primary" onClick={openCreate}>
                   <Icon name="plus" size={16} />新增策略
@@ -194,7 +197,7 @@ export default function Strategies() {
               mono
             />
             <p className="text-muted" style={{ fontSize: 'var(--text-xs)' }}>
-              注意：實際同步到用戶端需 Pro 版 hbbs 通道；OSS hbbs 無此功能，此介面僅儲存策略資料。
+              {modeCopy[mode].strategies}
             </p>
           </form>
         </Modal>

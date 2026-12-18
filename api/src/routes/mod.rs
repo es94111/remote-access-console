@@ -728,6 +728,7 @@ pub fn build_router(state: AppState) -> axum::Router {
             "/api/admin/settings/import",
             post(admin_settings::import_settings),
         )
+        .route("/api/admin/mode", get(admin_settings::deployment_mode))
         // 目前登入者的個人偏好（時區）
         .route(
             "/api/admin/me/timezone",

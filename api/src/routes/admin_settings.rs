@@ -702,6 +702,20 @@ pub async fn set_deployment_preset(
     Ok(Json(load_preset_response(&state).await))
 }
 
+/// Report API wiring, not core health or enforcement on a particular connection.
+/// Managed deployments configure the same core token on the API and both cores.
+pub async fn deployment_mode(State(state): State<AppState>, _: ConsoleUser) -> Json<Value> {
+    let mode = if state.core_token.is_some() {
+        "managed"
+    } else if state.cfg.core_token.is_some() {
+        // A rejected credential is a misconfiguration, not affirmative evidence of Lite.
+        "unknown"
+    } else {
+        "lite"
+    };
+    Json(json!({ "mode": mode }))
+}
+
 // ---------- Health check ----------
 
 /// `/api/health` 公開探活端點。檢查 DB 連線（SELECT 1），回版本與狀態。

@@ -3,6 +3,8 @@ import { api, getIsAdmin, getPerms, type ManagedSession } from '../api';
 import { Alert } from '../components/Feedback';
 import { CheckField, Field } from '../components/Form';
 import { Card, PageHeader, StatusBadge } from '../components/Page';
+import { useDeploymentMode } from '../context/DeploymentModeContext';
+import { modeCopy } from '../deploymentMode';
 import { formatDateTime, useTimezone } from '../timezone';
 
 const STATES: Record<string, string> = {
@@ -11,6 +13,7 @@ const STATES: Record<string, string> = {
 };
 
 export default function ManagedSessions() {
+  const mode = useDeploymentMode();
   const timezone = useTimezone();
   const [items, setItems] = useState<ManagedSession[]>([]);
   const [loading, setLoading] = useState(true);
@@ -85,7 +88,7 @@ export default function ManagedSessions() {
   }
 
   return <>
-    <PageHeader title="活動連線" />
+    <PageHeader title="活動連線" description={modeCopy[mode].sessions} />
     {(error || actionError) && <Alert tone="error">{actionError || error}</Alert>}
     <div className="stack">
       {canEnroll && <Card title="受控設備部署">

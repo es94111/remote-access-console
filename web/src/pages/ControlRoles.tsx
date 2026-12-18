@@ -5,6 +5,8 @@ import Modal from '../components/Modal';
 import { Alert, AsyncSection, EmptyState } from '../components/Feedback';
 import { CheckField, Field, SubmitButton } from '../components/Form';
 import { Card, PageHeader, StatusBadge } from '../components/Page';
+import { useDeploymentMode } from '../context/DeploymentModeContext';
+import { modeCopy } from '../deploymentMode';
 
 interface Catalog {
   perms: Array<{ key: string; label: string }>;
@@ -22,6 +24,7 @@ function parsePerms(perms: string): Record<string, string> {
 }
 
 export default function ControlRoles() {
+  const mode = useDeploymentMode();
   const [roles, setRoles] = useState<ControlRole[]>([]);
   const [catalog, setCatalog] = useState<Catalog>({ perms: [], states: [] });
   const [error, setError] = useState('');
@@ -113,7 +116,7 @@ export default function ControlRoles() {
     <>
       <PageHeader
         title="控制角色"
-        description="決定連線後控制端可執行的操作（鍵盤/剪貼簿/檔案傳輸等）。每個使用者一個控制角色。"
+        description={modeCopy[mode].controlRoles}
         actions={
           <button type="button" className="btn btn--primary" onClick={openCreate}>
             <Icon name="plus" size={16} />新增控制角色
@@ -193,7 +196,7 @@ export default function ControlRoles() {
       {showForm && (
         <Modal
           title={editing ? '編輯控制角色' : '新增控制角色'}
-          description="每個權限可設為「使用用戶端設定」「啟用」或「停用」。優先級：控制權限 > 本機設定。"
+          description="每個權限可設為「使用用戶端設定」、「啟用」或「停用」。"
           size="lg"
           onClose={() => setShowForm(false)}
           footer={
@@ -232,7 +235,7 @@ export default function ControlRoles() {
               ))}
             </div>
             <p className="text-muted" style={{ fontSize: 'var(--text-xs)' }}>
-              注意：實際同步到用戶端需 Pro 版 hbbs 通道；OSS hbbs 無此功能，此介面僅儲存控制角色資料。
+              {modeCopy[mode].controlRoles}
             </p>
           </form>
         </Modal>
