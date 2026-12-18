@@ -224,6 +224,8 @@ code, kbd, samp, .mono {
   color: var(--fg);
   background: var(--surface);
 }
+.build-preview-region { min-block-size: 12rem; }
+
 .btn.mode-notice__retry,
 .managed-session-list .btn:not(.btn--sm),
 .build-preview-region .btn {

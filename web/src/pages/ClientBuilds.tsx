@@ -190,7 +190,7 @@ export default function ClientBuilds() {
               onRetry={() => {
                 previewRegion.current?.focus();
                 setPreviewAttempt((value) => value + 1);
-              }} skeletonRows={2}>
+              }}>
           {preview && <div className="stack" aria-label="將帶入的設定預覽">
             <div className="row" style={{ alignItems: 'center', gap: 'var(--space-3)' }}>
               {preview.logo_data
