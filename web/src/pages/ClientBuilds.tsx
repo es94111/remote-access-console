@@ -32,7 +32,7 @@ const STAGES: Record<string, string> = {
 const FAILURES: Record<string, string> = {
   expired: '工作逾時（工作站未在期限內完成）',
   worker_failed: '工作站建置失敗',
-  minimum_macos_changed: '請重新建置 macOS 27.2 安裝檔',
+  minimum_macos_changed: 'macOS 最低版本已變更，請重新建置安裝檔',
   platform_retired: '平台已停用',
 };
 
@@ -46,7 +46,7 @@ function formatSize(bytes: number | null): string {
 export default function ClientBuilds() {
   const [platform, setPlatform] = useState<ClientBuildPlatform>('windows-x64');
   const [appName, setAppName] = useState('');
-  const [preview, setPreview] = useState<ClientBuildPreview | null>(null);
+  const [loadedPreview, setPreview] = useState<ClientBuildPreview | null>(null);
   const [configured, setConfigured] = useState<boolean | null>(null);
   const [builds, setBuilds] = useState<ClientBuild[]>([]);
   const [busy, setBusy] = useState('');
@@ -132,6 +132,8 @@ export default function ClientBuilds() {
     }
   }
 
+  const preview = loadedPreview?.platform === platform ? loadedPreview : null;
+  const minimumMacOS = preview?.minimum_macos;
   const warnings = preview?.warnings ?? [];
   const canCreate = configured && preview !== null && warnings.length === 0;
 
@@ -145,7 +147,16 @@ export default function ClientBuilds() {
       {configured === false && <Alert tone="warning">這個伺服器尚未啟用安裝檔建置工作佇列（需設定 RUSTDESK_BUILD_TOKEN 與 RUSTDESK_ARTIFACT_DIR 並啟動原生工作站）。</Alert>}
       {configured && <Card title="產生安裝檔">
         <form className="stack" onSubmit={create}>
-          <SelectField label="作業系統與架構" value={platform} onChange={(event) => setPlatform(event.target.value as ClientBuildPlatform)}>
+          <SelectField
+            label="作業系統與架構"
+            value={platform}
+            onChange={(event) => setPlatform(event.target.value as ClientBuildPlatform)}
+            hint={platform === 'macos-arm64'
+              ? minimumMacOS
+                ? `最低系統版本：macOS ${minimumMacOS}（限 Apple Silicon）`
+                : '尚未取得 macOS 最低系統版本。'
+              : undefined}
+          >
             {Object.entries(PLATFORM_NAMES).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
           </SelectField>
           <Field
@@ -161,7 +172,7 @@ export default function ClientBuilds() {
                 ? <img src={preview.logo_data} alt="品牌圖示預覽" style={{ maxHeight: 48, maxWidth: 48, objectFit: 'contain' }} />
                 : <span className="text-muted">{preview.has_logo ? '品牌圖示非 PNG，無法用於建置' : '未設定品牌圖示'}</span>}
               <strong>{preview.app_name}</strong>
-              <span className="text-muted">{PLATFORM_NAMES[preview.platform]}{preview.minimum_macos ? `（需 macOS ${preview.minimum_macos} 以上）` : ''}</span>
+              <span className="text-muted">{PLATFORM_NAMES[preview.platform]}</span>
             </div>
             <dl className="stack" style={{ gap: 'var(--space-1)' }}>
               <div className="row"><dt className="text-muted">ID Server</dt><dd>{preview.id_server || '未設定'}</dd></div>
