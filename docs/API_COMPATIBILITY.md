@@ -23,6 +23,66 @@
 鎖定版本權威來源為 `upstream/sources.json`；manifest 的 `pinned` 必須與其
 一致，契約測試會擋下不一致的提交。
 
+### BE-API-20 上游協定查證（2026-12-18）
+
+查證只讀取公開的 `rustdesk/rustdesk` client 原始碼。`upstream/` 沒有既有
+source checkout；鎖定版依 `upstream/sources.json` 取 1.5.5
+（`c8fcee54fa301850cbe22190e0c2dc38ba4f67bf`）。查證時公開 `master` HEAD 是
+`e52d5a3c74c51fd0bd2862835576f529fb366940`
+（commit 時間 2026-12-18 19:21:16 +08:00；上游 `Cargo.toml` 仍標示 1.5.5），而可取得的
+最高數字版 tag 也是 1.5.5。兩份都是暫存目錄的 depth-1 sparse checkout，
+僅含掃描所需 `src/` 與 `flutter/lib/`，沒有加入本 repo。
+
+掃描結果：
+
+| 查證對象 | 命令結果 |
+|---|---|
+| scanner self-test | `python3 scripts/check-upstream-api.py --self-test` → `self-test OK` |
+| 鎖定版 1.5.5 | 掃描 35 條 API 路徑；manifest 35 條；`OK`，無新增／消失 |
+| 公開 master `e52d5a3…` | 掃描 35 條 API 路徑；manifest 35 條；`OK`，無新增／消失 |
+
+初次 GitHub REST `releases/latest` 查詢回 403；後續重查成功，tag 為 1.5.5，
+與可讀取的最高數字版 Git tag refs 一致。scanner 只比較 API 路徑集合，所以另逐項比對以下請求、
+回應與呼叫點。最新 master `e52d5a3…` 的 `src/hbbs_http/sync.rs` 與前次查證的
+master `4bc7c921…` 相同；因此以下行號仍適用。鎖定版與目前 master 除了
+switch-grant 的 API base URL 取得方式外，這四項的路徑和協定形狀未變。
+
+#### 查證項目與狀態結論
+
+- **`POST /api/plugin-sign` — 維持 `extension`。** 鎖定版與目前 master 的
+  `src/`、`flutter/lib/` 掃描和字面搜尋都沒有呼叫點，故上游沒有可列的
+  檔案／行號，也沒有上游 request/response shape。這是不存在的證據，不是
+  漏列呼叫點。本 repo 的 bearer-auth JSON stub 收 JSON、回 `{}`，見
+  `api/src/routes/client.rs:1061-1068`；不要將本端 stub 當成 upstream 契約。
+- **`POST /api/sysinfo` 與 `preset-*` — 維持 `partial`。** 鎖定版與 master
+  的請求組成及回應判斷都在 `src/hbbs_http/sync.rs:141-191,204-240`：
+  JSON body 是 `get_sysinfo()` 加上 `version`、`id`、`uuid` 與選填
+  `preset-*` 欄位；回應讀純文字 `SYSINFO_UPDATED`，並特別處理
+  `ID_NOT_FOUND`。本端只使用 `id`／`uuid`、`os`、`platform`、`name`，其他
+  preset 欄位不會套用，見 `api/src/routes/client.rs:840-890`；設備指派仍走
+  `--assign`／部署預設。
+- **`POST /api/heartbeat` 與 `strategy.config_options` — 維持 `partial`。**
+  鎖定版與 master 的 `StrategyOptions` 型別在
+  `src/hbbs_http/sync.rs:60-66`；請求、回應解析在 `:247-294`。請求為
+  `{id,uuid,ver,conns?,modified_at}`；回應可帶 `sysinfo`、`disconnect:[i32]`、
+  `strategy:{config_options:{String:String},extra:{String:String}}`、
+  `modified_at:i64`。client 會套用允許的 `config_options`，但在
+  `:312-357` 過濾伺服器／信任、認證及部分 preset 設定。本端一般 heartbeat
+  只回 `{}`，不下發 `strategy`／`disconnect`，見
+  `api/src/routes/client.rs:785-835`；受管模式另走 extension
+  `/api/managed/heartbeat`。
+- **`POST /api/switch-grant` — 維持 `partial`，不需改協定。** 鎖定版呼叫、
+  請求、回應及簽章組裝分別見
+  `src/hbbs_http/sync.rs:417,431-445,452-477,483-504`；master 對應為
+  `:417-420,434-448,455-481,486-507`。請求 JSON 為
+  `{id,switch_code_verifier,timestamp,signature}`；Ed25519 簽章涵蓋
+  `switch-grant\0{id}\0{verifier}\0{timestamp}`。回應 JSON 至少讀取
+  `accepted:boolean`；拒絕時另需 `server_time:i64`，client 會以該時間重簽
+  重試一次。master 將 API base URL 來源由
+  `ui_interface::get_api_server()` 改為 `common::get_api_server(...)`，
+  endpoint／payload／reply 不變。本端僅接受有登記公鑰的受管設備；其他設備
+  fail-closed 回 `accepted:false`，見 `api/src/routes/client.rs:1070-1137`。
+
 ### 狀態定義
 
 - **verified**：上游呼叫點已對照，請求／回應形狀與授權邊界有測試鎖住。
