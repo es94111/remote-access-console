@@ -120,7 +120,7 @@ export default function ManagedSessions() {
         <div className="managed-session-list" ref={listRegion} tabIndex={-1} role="group" aria-label="工作階段列表">
         {hasLoaded && error && <Alert tone="warning">{error}。系統會自動重試；目前顯示上次查詢結果。</Alert>}
         <AsyncSection loading={loading} error={hasLoaded ? '' : error} isEmpty={items.length === 0}
-          empty={<p>目前沒有受控端回報的工作階段。</p>}
+          empty={<p>{error ? '上次查詢未發現受控端回報的工作階段。' : '目前沒有受控端回報的工作階段。'}</p>}
           onRetry={() => {
             listRegion.current?.focus();
             setAttempt((value) => value + 1);
