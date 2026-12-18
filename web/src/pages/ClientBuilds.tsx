@@ -1,6 +1,6 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { api, type ClientBuild, type ClientBuildPlatform, type ClientBuildPreview } from '../api';
-import { Alert } from '../components/Feedback';
+import { Alert, AsyncSection } from '../components/Feedback';
 import { Field, SelectField, SubmitButton } from '../components/Form';
 import Icon from '../components/Icon';
 import { Card, PageHeader, StatusBadge } from '../components/Page';
@@ -32,7 +32,7 @@ const STAGES: Record<string, string> = {
 const FAILURES: Record<string, string> = {
   expired: '工作逾時（工作站未在期限內完成）',
   worker_failed: '工作站建置失敗',
-  minimum_macos_changed: '請重新建置 macOS 27.2 安裝檔',
+  minimum_macos_changed: 'macOS 最低版本已變更，請重新建置安裝檔',
   platform_retired: '平台已停用',
 };
 
@@ -46,13 +46,20 @@ function formatSize(bytes: number | null): string {
 export default function ClientBuilds() {
   const [platform, setPlatform] = useState<ClientBuildPlatform>('windows-x64');
   const [appName, setAppName] = useState('');
-  const [preview, setPreview] = useState<ClientBuildPreview | null>(null);
+  const [previewResult, setPreviewResult] = useState<{
+    key: string;
+    data: ClientBuildPreview | null;
+    error: string;
+  } | null>(null);
+  const [previewAttempt, setPreviewAttempt] = useState(0);
+  const previewRegion = useRef<HTMLDivElement>(null);
   const [configured, setConfigured] = useState<boolean | null>(null);
   const [builds, setBuilds] = useState<ClientBuild[]>([]);
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
   const [refresh, setRefresh] = useState(0);
   const timezone = useTimezone();
+  const previewKey = JSON.stringify([platform, appName, refresh, previewAttempt]);
 
   useEffect(() => {
     let current = true;
@@ -78,11 +85,15 @@ export default function ClientBuilds() {
     let current = true;
     const timer = window.setTimeout(() => {
       api.previewClientBuild(platform, appName)
-        .then((result) => { if (current) setPreview(result); })
-        .catch(() => { if (current) setPreview(null); });
+        .then((result) => {
+          if (current) setPreviewResult({ key: previewKey, data: result, error: '' });
+        })
+        .catch(() => {
+          if (current) setPreviewResult({ key: previewKey, data: null, error: '無法取得安裝檔預覽。請重試；若仍失敗，請管理員檢查伺服器設定。' });
+        });
     }, 300);
     return () => { current = false; window.clearTimeout(timer); };
-  }, [platform, appName, refresh]);
+  }, [platform, appName, previewKey]);
 
   async function run(key: string, action: () => Promise<unknown>, fallback: string) {
     setBusy(key);
@@ -132,6 +143,9 @@ export default function ClientBuilds() {
     }
   }
 
+  const activePreview = previewResult?.key === previewKey ? previewResult : null;
+  const preview = activePreview?.data?.platform === platform ? activePreview.data : null;
+  const minimumMacOS = preview?.minimum_macos;
   const warnings = preview?.warnings ?? [];
   const canCreate = configured && preview !== null && warnings.length === 0;
 
@@ -145,23 +159,45 @@ export default function ClientBuilds() {
       {configured === false && <Alert tone="warning">這個伺服器尚未啟用安裝檔建置工作佇列（需設定 RUSTDESK_BUILD_TOKEN 與 RUSTDESK_ARTIFACT_DIR 並啟動原生工作站）。</Alert>}
       {configured && <Card title="產生安裝檔">
         <form className="stack" onSubmit={create}>
-          <SelectField label="作業系統與架構" value={platform} onChange={(event) => setPlatform(event.target.value as ClientBuildPlatform)}>
+          <SelectField
+            label="作業系統與架構"
+            value={platform}
+            onChange={(event) => {
+              setPreviewResult(null);
+              setPlatform(event.target.value as ClientBuildPlatform);
+            }}
+            hint={platform === 'macos-arm64'
+              ? minimumMacOS
+                ? `最低系統版本：macOS ${minimumMacOS}（限 Apple Silicon）`
+                : activePreview ? '無法確認 macOS 最低系統版本。' : '正在查詢 macOS 最低系統版本…'
+              : undefined}
+          >
             {Object.entries(PLATFORM_NAMES).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
           </SelectField>
           <Field
             label="應用程式名稱（選填）"
             value={appName}
-            onChange={(event) => setAppName(event.target.value)}
+            onChange={(event) => {
+              setPreviewResult(null);
+              setAppName(event.target.value);
+            }}
             placeholder={preview?.app_name || '使用目前品牌名稱'}
             hint="留空使用目前品牌設定。可使用文字、數字、空格、連字號、底線與句點。"
           />
+          <div className="build-preview-region" ref={previewRegion} tabIndex={-1} role="group" aria-label="安裝檔預覽">
+            <AsyncSection loading={!activePreview} error={activePreview?.error ?? ''} isEmpty={!preview}
+              empty={<p>後端未提供所選平台的預覽。請切換平台後再試。</p>}
+              onRetry={() => {
+                previewRegion.current?.focus();
+                setPreviewAttempt((value) => value + 1);
+              }}>
           {preview && <div className="stack" aria-label="將帶入的設定預覽">
             <div className="row" style={{ alignItems: 'center', gap: 'var(--space-3)' }}>
               {preview.logo_data
                 ? <img src={preview.logo_data} alt="品牌圖示預覽" style={{ maxHeight: 48, maxWidth: 48, objectFit: 'contain' }} />
                 : <span className="text-muted">{preview.has_logo ? '品牌圖示非 PNG，無法用於建置' : '未設定品牌圖示'}</span>}
               <strong>{preview.app_name}</strong>
-              <span className="text-muted">{PLATFORM_NAMES[preview.platform]}{preview.minimum_macos ? `（需 macOS ${preview.minimum_macos} 以上）` : ''}</span>
+              <span className="text-muted">{PLATFORM_NAMES[preview.platform]}</span>
             </div>
             <dl className="stack" style={{ gap: 'var(--space-1)' }}>
               <div className="row"><dt className="text-muted">ID Server</dt><dd>{preview.id_server || '未設定'}</dd></div>
@@ -171,6 +207,8 @@ export default function ClientBuilds() {
               <div className="row"><dt className="text-muted">儲存用量</dt><dd>{formatSize(preview.usage_bytes)}{preview.quota_bytes > 0 ? ` / ${formatSize(preview.quota_bytes)}` : ''}</dd></div>
             </dl>
           </div>}
+            </AsyncSection>
+          </div>
           {warnings.map((warning) => <Alert key={warning} tone="warning">{warning}</Alert>)}
           <div className="form-actions">
             <SubmitButton loading={busy === 'create'} disabled={!canCreate}>產生安裝檔</SubmitButton>

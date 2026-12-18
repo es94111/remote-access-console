@@ -2,6 +2,14 @@
 
 Mac 是受控端，交付一份 Apple Silicon `arm64` DMG，適用於 M1 或更新的 Mac，最低版本為 macOS 27.2。iPhone 是控制端，使用本機建置指令產生未簽署的 Xcode 封存檔，配置 Apple 簽署後可匯出供內部 TestFlight 使用的 `.ipa`。兩端使用同一個測試站的 ID Server、HTTPS API Server 和 hbbs 公開金鑰。
 
+## 為什麼目前最低是 macOS 27.2？
+
+- **受控端安裝與執行門檻：** 專案在 [首版 Apple 安裝檔提交 `fef2362`](https://github.com/es94111/remote-access-console/commit/fef2362b9c12610c13b00f05b20e0e25fc873e85) 主動把原先的 `12.3` 建置設定改為 `27.2`。現在 [API](../api/src/routes/client_builds.rs) 仍用 `27.2` 產生預覽與建置工作設定；[工作站腳本](../upstream/build_worker.py) 把它套用到 Rust、vcpkg、CocoaPods 和 Xcode，並在簽署前核對 `Info.plist` 的 `LSMinimumSystemVersion` 與主程式、`service`、Rust 引擎的 Mach-O `minos`。這是本專案對品牌版 DMG 的發行門檻，不是上游門檻。
+- **工作站 SDK 門檻：** 同一支腳本另用 `xcrun --sdk macosx --show-sdk-version` 檢查編譯用 SDK 至少為 `27.2`。SDK 是工作站用來編譯的工具，和使用者 Mac 的最低系統版本是兩件事；目前程式只是共用同一個數值。簽署、公證與 Gatekeeper 驗證另有檢查，Git 歷史未記錄當初選定 `27.2` 的具體原因，也沒有證據顯示簽章要求受控端必須使用 `27.2`。
+- **上游與降版驗證：** 鎖定的 [RustDesk 1.5.5 發行工作流程](https://github.com/rustdesk/rustdesk/blob/c8fcee54fa301850cbe22190e0c2dc38ba4f67bf/.github/workflows/flutter-build.yml#L1189-L1197) 對 `aarch64-apple-darwin` 明訂 `12.3`，覆寫原始建置設定中的 `10.14`。這是上游的建置目標，不保證本專案的補丁和相依套件可在舊版系統執行。本次僅在 macOS 27.3（Xcode／macOS SDK 27.3）檢查，未安裝或執行候選 DMG。維持 `27.2`，直到能在隔離測試站建出已簽署、公證的候選 DMG，並在候選最低版本的 Apple Silicon 實機通過下方驗收，包括開啟、權限、註冊、連線與受管授權。只改版本欄位或只在新系統測試都不能視為通過。
+
+**舊版 Mac 的選擇：** 若需要品牌版受控端，請使用可升級至 macOS 27.2 以上的 Apple Silicon Mac，或改用支援的裝置（如 [Windows x64 MSI](CLIENT_BUILDER.md)）。若不需要受管受控端功能，可依 [README 的用戶端配置](../README.md#用戶端配置方式)在一般模式使用適用於該 Mac 的官方 RustDesk；這不是品牌版受控端的替代品，不適用於要求受管策略或部署票證的情境。
+
 ## 建置工作站
 
 準備一台 Apple Silicon Mac，安裝 Xcode 27.2 與對應的 macOS、iOS SDK、Flutter 3.44.9、Rust 1.99.1、Python 3.11 以上、Pillow、CocoaPods、CMake、Ninja、NASM、Yasm 與 pkg-config。把 GNU sed 的 `gnubin` 放在 PATH 前方，並將 `VCPKG_ROOT` 指向已完成 bootstrap 的 vcpkg 工作目錄。建置採用 RustDesk 1.5.5 鎖定的 vcpkg 基準 `9e593bb18ea69cc5095e012465dcd675a822ed0d`。Mac 另需 create-dmg。[Xcode 支援版本](https://developer.apple.com/xcode/system-requirements/) · [鎖定的 RustDesk 建置環境](https://github.com/rustdesk/rustdesk/blob/c8fcee54fa301850cbe22190e0c2dc38ba4f67bf/.github/workflows/flutter-build.yml)
@@ -13,6 +21,8 @@ cargo install --locked flutter_rust_bridge_codegen --version 1.80.1 --features u
 ```
 
 ## Mac 受控端
+
+Developer ID 與公證全流程、下載後的信任驗證、到期提醒及失敗排查見[簽章與憑證管理指南](code-signing.md#macosdeveloper-id-簽署公證與驗證)。
 
 1. 依[受管模式部署指南](managed-deployment.md#原生簽署工作站)設定測試站、私有工作站 HTTPS 入口和建置 token。從同一測試站取得 iPhone 用的三項公開連線設定。
 2. 在工作站安裝 **Developer ID Application** 憑證及私鑰，並在鑰匙圈配置 `notarytool` 憑證設定檔。以 `RUSTDESK_MACOS_SIGN_IDENTITY` 指定完整簽署身分，將設定檔名稱填入 `RUSTDESK_MACOS_NOTARY_PROFILE`。[Apple Developer ID](https://developer.apple.com/developer-id/)
@@ -65,7 +75,7 @@ iPhone 沿用上游 iOS 15.0 的最低版本與 CocoaPods 連結設定。
    xcrun vtool -show-build /Applications/RustDesk.app/Contents/MacOS/RustDesk
    ```
 
-2. 依 macOS 提示授予螢幕錄製和輔助使用權限，從測試站核發一次性部署票證，在 Mac 執行下列命令。另找一台低於 27.2 的測試 Mac，確認 Finder 提示需要更新系統。[Apple 最低系統版本設定](https://developer.apple.com/documentation/bundleresources/information-property-list/lsminimumsystemversion)
+2. 依 macOS 提示授予螢幕錄製和輔助使用權限，從測試站核發一次性部署票證，在 Mac 執行下列命令。另找一台 macOS 低於該安裝檔宣告最低版本的 Apple Silicon 測試機，確認 Finder 提示需要更新系統（例如，驗證目前最低為 27.2 的成品時，使用低於 27.2 的系統）。[Apple 最低系統版本設定](https://developer.apple.com/documentation/bundleresources/information-property-list/lsminimumsystemversion)
 
    ```sh
    /Applications/RustDesk.app/Contents/MacOS/RustDesk --deploy --token '<一次性部署票證>'
