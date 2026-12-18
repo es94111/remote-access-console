@@ -1,6 +1,6 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { api, getIsAdmin, getPerms, type ManagedSession } from '../api';
-import { Alert } from '../components/Feedback';
+import { Alert, AsyncSection } from '../components/Feedback';
 import { CheckField, Field } from '../components/Form';
 import { Card, PageHeader, StatusBadge } from '../components/Page';
 import { useDeploymentMode } from '../context/DeploymentModeContext';
@@ -18,6 +18,9 @@ export default function ManagedSessions() {
   const [items, setItems] = useState<ManagedSession[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [hasLoaded, setHasLoaded] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const listRegion = useRef<HTMLDivElement>(null);
   const [actionError, setActionError] = useState('');
   const [device, setDevice] = useState('');
   const [guest, setGuest] = useState(false);
@@ -36,24 +39,31 @@ export default function ManagedSessions() {
     if (!canList) return;
     setLoading(true);
     setError('');
+    setHasLoaded(false);
     let active = true;
+    let initialized = false;
     let timer: number | undefined;
     async function poll() {
       try {
         const sessions = await api.listManagedSessions();
-        if (active) { setItems(sessions); setError(''); }
+        if (active) {
+          initialized = true;
+          setHasLoaded(true);
+          setItems(sessions);
+          setError('');
+        }
       } catch (err) {
         if (active) setError(err instanceof Error ? err.message : '無法取得工作階段');
       } finally {
         if (active) {
           setLoading(false);
-          timer = window.setTimeout(poll, 3000);
+          if (initialized) timer = window.setTimeout(poll, 3000);
         }
       }
     }
     void poll();
     return () => { active = false; window.clearTimeout(timer); };
-  }, [canList]);
+  }, [canList, attempt]);
 
   async function enroll(event: FormEvent) {
     event.preventDefault();
@@ -107,10 +117,14 @@ export default function ManagedSessions() {
         </div>}
       </Card>}
       {canList && <Card title="工作階段" flush>
-        {error && <Alert tone="warning">{error}。系統會自動重試；已顯示的資料是上次查詢結果。</Alert>}
-        {loading && <p role="status">載入中…</p>}
-        {!loading && !error && items.length === 0 && <p>目前沒有受控端回報的工作階段。</p>}
-        {items.length > 0 && (
+        <div className="managed-session-list" ref={listRegion} tabIndex={-1} role="group" aria-label="工作階段列表">
+        {hasLoaded && error && <Alert tone="warning">{error}。系統會自動重試；目前顯示上次查詢結果。</Alert>}
+        <AsyncSection loading={loading} error={hasLoaded ? '' : error} isEmpty={items.length === 0}
+          empty={<p>目前沒有受控端回報的工作階段。</p>}
+          onRetry={() => {
+            listRegion.current?.focus();
+            setAttempt((value) => value + 1);
+          }}>
           <div className="table-wrap"><table className="table">
             <thead><tr>
               <th scope="col">受控設備</th><th scope="col">操作者</th><th scope="col">來源 IP</th>
@@ -125,7 +139,8 @@ export default function ManagedSessions() {
                 <button type="button" className="btn btn--sm btn--danger" onClick={() => disconnect(item)} disabled={!!busy}>中斷</button>}</td>
             </tr>)}</tbody>
           </table></div>
-        )}
+        </AsyncSection>
+        </div>
       </Card>}
     </div>
   </>;
