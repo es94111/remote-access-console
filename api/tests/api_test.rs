@@ -4314,6 +4314,13 @@ async fn managed_authorize_enforces_ip_whitelist_and_current_admin_claim() {
         "empty whitelist should allow: {body}"
     );
 
+    let (status, body) = managed_core_authorize(&app, CORE, target, "", "203.0.113.18").await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "guest should be denied when disabled: {body}"
+    );
+
     sqlx::query("UPDATE managed_devices SET allow_guest = TRUE WHERE device_id = ?")
         .bind(device_id)
         .execute(&pool)
