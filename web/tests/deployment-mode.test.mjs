@@ -12,10 +12,12 @@ test('Lite explicitly limits ACL to visibility and does not claim synchronizatio
 
 test('Managed describes enforcement and synchronization only for deployed controlled devices', () => {
   const copy = modeCopy[readDeploymentMode('managed')];
-  assert.equal(copy.badge, 'Managed（受管）');
-  assert.match(copy.acl, /已部署的受控端.*檢查存取規則/);
+  assert.equal(copy.badge, 'Managed（API 已設定）');
+  assert.match(copy.acl, /受管核心已正確接通.*已部署的受控端.*檢查存取規則/);
   assert.match(copy.strategies, /同步至已部署的受控端/);
-  assert.match(copy.controlRoles, /已部署的受控端.*會套用控制角色/);
+  assert.match(copy.controlRoles, /受管核心已正確接通.*已部署的受控端.*會套用控制角色/);
+  assert.match(copy.groupRelay, /建立受管工作階段時/);
+  assert.match(modeCopy.lite.groupRelay, /產生用戶端設定時.*不會在建立連線時重新挑選/);
   assert.doesNotMatch(Object.values(copy).join(' '), /需\s*Pro|僅儲存|只保存/);
 });
 

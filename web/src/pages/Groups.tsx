@@ -425,7 +425,7 @@ export default function Groups() {
                 value={gRegion}
                 onChange={(e) => setGRegion(e.target.value)}
                 placeholder="TW / JP / US"
-                hint="選填。綁定此群組使用哪個區域的中繼（ISO 國碼或標籤）。留空則依設備公網 IP 自動選擇。"
+                hint={`選填，可用 ISO 國碼或區域標籤。${modeCopy[mode].groupRelay}`}
                 mono
               />
             )}

@@ -91,7 +91,7 @@ export default function ManagedSessions() {
     <PageHeader title="活動連線" description={modeCopy[mode].sessions} />
     {(error || actionError) && <Alert tone="error">{actionError || error}</Alert>}
     <div className="stack">
-      {canEnroll && <Card title="受控設備部署">
+      {canEnroll && mode === 'managed' && <Card title="受控設備部署">
         <form className="stack" onSubmit={enroll}>
           <Field label="RustDesk 設備 ID" value={device} required maxLength={64} onChange={(event) => setDevice(event.target.value)} />
           <Field label="裝置 UUID（選填）" value={deviceUuid} maxLength={128} onChange={(event) => setDeviceUuid(event.target.value)} hint="重新部署已知裝置時可留空，後端會自動綁定已登記的裝置；全新設備請由管理員核發，或填入裝置 UUID／公鑰綁定。" />

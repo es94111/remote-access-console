@@ -74,7 +74,7 @@ export default function Strategies() {
   }
 
   async function remove(s: Strategy) {
-    if (!confirm(`確定刪除策略「${s.name}」？已指派此策略的裝置/使用者/群組將不再受管理。`)) return;
+    if (!confirm(`確定刪除策略「${s.name}」？此策略及其指派將移除，其他策略不受影響。`)) return;
     setActionError('');
     try {
       await api.deleteStrategy(s.guid);
@@ -187,7 +187,7 @@ export default function Strategies() {
               label="啟用"
               checked={enabled}
               onChange={(e) => setEnabled(e.target.checked)}
-              hint="停用時，受此策略管理的裝置將不再套用任何策略。"
+              hint="停用時，這一筆策略不再參與選用，不影響其他策略。"
             />
             <Field
               label="設定（JSON）"
