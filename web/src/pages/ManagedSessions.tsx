@@ -3,7 +3,7 @@ import { api, getIsAdmin, getPerms, type ManagedSession } from '../api';
 import { Alert } from '../components/Feedback';
 import { CheckField, Field } from '../components/Form';
 import { Card, PageHeader, StatusBadge } from '../components/Page';
-import { useDeploymentMode } from '../context/DeploymentModeContext';
+import { DeploymentModeSection, useDeploymentMode } from '../context/DeploymentModeContext';
 import { modeCopy } from '../deploymentMode';
 import { formatDateTime, useTimezone } from '../timezone';
 
@@ -91,7 +91,8 @@ export default function ManagedSessions() {
     <PageHeader title="活動連線" description={modeCopy[mode].sessions} />
     {(error || actionError) && <Alert tone="error">{actionError || error}</Alert>}
     <div className="stack">
-      {canEnroll && mode === 'managed' && <Card title="受控設備部署">
+      {canEnroll && mode !== 'lite' && <Card title="受控設備部署">
+        <DeploymentModeSection>
         <form className="stack" onSubmit={enroll}>
           <Field label="RustDesk 設備 ID" value={device} required maxLength={64} onChange={(event) => setDevice(event.target.value)} />
           <Field label="裝置 UUID（選填）" value={deviceUuid} maxLength={128} onChange={(event) => setDeviceUuid(event.target.value)} hint="重新部署已知裝置時可留空，後端會自動綁定已登記的裝置；全新設備請由管理員核發，或填入裝置 UUID／公鑰綁定。" />
@@ -103,6 +104,7 @@ export default function ManagedSessions() {
           <p>票證有效 10 分鐘。{ticketBound ? '此票證已綁定該裝置，他台裝置無法使用。' : '此票證未綁定裝置（管理員首次部署），請儘快使用。'}在受控設備執行以下指令完成登記。</p>
           <code>rustdesk --deploy --token {ticket}</code>
         </div>}
+        </DeploymentModeSection>
       </Card>}
       {canList && <Card title="工作階段" flush>
         {loading ? <p role="status">載入中…</p> : items.length === 0 ? <p>目前沒有受控端回報的工作階段。</p> : (
