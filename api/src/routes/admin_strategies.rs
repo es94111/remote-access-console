@@ -7,7 +7,7 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::{AppState, Session};
+use super::{strategy_catalog, AppState, Session};
 use crate::error::ApiError;
 
 #[derive(Serialize, sqlx::FromRow)]
@@ -25,6 +25,29 @@ pub struct CreateStrategyReq {
     pub enabled: bool,
     #[serde(default)]
     pub settings: String,
+}
+
+#[derive(Deserialize)]
+pub struct UpdateStrategyReq {
+    pub name: Option<String>,
+    pub enabled: Option<bool>,
+    pub settings: Option<String>,
+}
+
+fn settings_or_empty(settings: &str) -> &str {
+    if settings.trim().is_empty() {
+        "{}"
+    } else {
+        settings
+    }
+}
+
+fn trimmed_update_name(name: Option<&str>) -> Result<Option<&str>, ApiError> {
+    let name = name.map(str::trim);
+    if name.is_some_and(str::is_empty) {
+        return Err(ApiError::bad_request("name 不能為空"));
+    }
+    Ok(name)
 }
 
 #[derive(Deserialize)]
@@ -59,20 +82,14 @@ pub async fn create_strategy(
     if body.name.trim().is_empty() {
         return Err(ApiError::bad_request("name 不能為空"));
     }
-    // 驗證 settings 是合法 JSON
-    let settings = if body.settings.trim().is_empty() {
-        "{}".to_string()
-    } else {
-        serde_json::from_str::<Value>(&body.settings)
-            .map_err(|e| ApiError::bad_request(format!("settings 非合法 JSON: {e}")))?;
-        body.settings
-    };
+    let settings = settings_or_empty(&body.settings);
+    strategy_catalog::validate_settings(settings, None)?;
     let guid = uuid::Uuid::new_v4().to_string();
     sqlx::query("INSERT INTO strategies (guid, name, enabled, settings) VALUES (?, ?, ?, ?)")
         .bind(&guid)
         .bind(body.name.trim())
         .bind(body.enabled)
-        .bind(&settings)
+        .bind(settings)
         .execute(&state.pool)
         .await?;
     super::log_console(
@@ -90,37 +107,68 @@ pub async fn update_strategy(
     State(state): State<AppState>,
     session: Session,
     Path(guid): Path<String>,
-    Json(body): Json<CreateStrategyReq>,
+    Json(body): Json<UpdateStrategyReq>,
 ) -> Result<Json<Value>, ApiError> {
     let _ = session
         .require_perm(&state.pool, "strategies:update")
         .await?;
-    let settings = if body.settings.trim().is_empty() {
-        "{}".to_string()
-    } else {
-        serde_json::from_str::<Value>(&body.settings)
-            .map_err(|e| ApiError::bad_request(format!("settings 非合法 JSON: {e}")))?;
-        body.settings
-    };
-    let res =
-        sqlx::query("UPDATE strategies SET name = ?, enabled = ?, settings = ? WHERE guid = ?")
-            .bind(body.name.trim())
-            .bind(body.enabled)
-            .bind(&settings)
+    let name = trimmed_update_name(body.name.as_deref())?;
+    // Lock the previous settings until commit so a concurrent edit cannot reintroduce a
+    // historical field that has since been removed.
+    let mut tx = state.pool.begin().await?;
+    let (previous_name, previous_settings): (String, String) =
+        sqlx::query_as("SELECT name, settings FROM strategies WHERE guid = ? FOR UPDATE")
             .bind(&guid)
-            .execute(&state.pool)
-            .await?;
-    if res.rows_affected() == 0 {
-        return Err(ApiError::not_found("策略不存在"));
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| ApiError::not_found("策略不存在"))?;
+    let settings = body.settings.as_deref().map(|raw| {
+        if raw == previous_settings {
+            raw
+        } else {
+            settings_or_empty(raw)
+        }
+    });
+    if let Some(settings) = settings {
+        strategy_catalog::validate_settings(settings, Some(&previous_settings))?;
     }
+    sqlx::query("UPDATE strategies SET name = COALESCE(?, name), enabled = COALESCE(?, enabled), settings = COALESCE(?, settings) WHERE guid = ?")
+        .bind(name)
+        .bind(body.enabled)
+        .bind(settings)
+        .bind(&guid)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
     super::log_console(
         &state.pool,
         session.sub,
         "strategy_update",
-        &format!("更新策略 {}", body.name.trim()),
+        &format!("更新策略 {}", name.unwrap_or(&previous_name)),
     )
     .await;
     Ok(Json(json!({})))
+}
+
+#[cfg(test)]
+mod strategy_name_tests {
+    use super::trimmed_update_name;
+    use axum::http::StatusCode;
+
+    #[test]
+    fn update_name_rejects_blank_but_allows_omission() {
+        for name in [Some(""), Some("  \t\n")] {
+            assert_eq!(
+                trimmed_update_name(name).unwrap_err().status,
+                StatusCode::BAD_REQUEST
+            );
+        }
+        assert!(matches!(trimmed_update_name(None), Ok(None)));
+        assert!(matches!(
+            trimmed_update_name(Some("  Office  ")),
+            Ok(Some("Office"))
+        ));
+    }
 }
 
 /// 刪除策略（指派關係會因 FK CASCADE 自動清除）。
@@ -379,55 +427,10 @@ pub async fn list_assignments(
 }
 
 /// 可用的用戶端設定鍵目錄（供前端勾選/填寫）。
-pub(crate) const ALLOWED_DEVICE_SETTINGS: &[&str] = &[
-    "enable-keyboard",
-    "enable-clipboard",
-    "enable-file-transfer",
-    "enable-audio",
-    "enable-camera",
-    "enable-terminal",
-    "enable-tunnel",
-    "enable-remote-restart",
-    "allow-remote-config-modification",
-    "allow-auto-disconnect",
-    "auto-disconnect-timeout",
-    "enable-remote-printer",
-    "enable-privacy-mode",
-    "enable-record-session",
-    "enable-block-input",
-    "allow-auto-record-incoming",
-    "id-whitelist",
-];
-
-pub(crate) const LEGACY_DEVICE_SETTINGS: &[(&str, &str)] = &[
-    ("allow-clipboard", "enable-clipboard"),
-    ("allow-file-transfer", "enable-file-transfer"),
-    ("allow-restart", "enable-remote-restart"),
-    ("allow-remote-restart", "enable-remote-restart"),
-    ("enable-record", "enable-record-session"),
-    ("block-input", "enable-block-input"),
-    ("allow-remote-printing", "enable-remote-printer"),
-    ("allow-auto-record", "allow-auto-record-incoming"),
-];
-
 pub async fn catalog(
     State(state): State<AppState>,
     session: Session,
 ) -> Result<Json<Value>, ApiError> {
     let _ = session.require_perm(&state.pool, "strategies:list").await?;
-    // 常見的用戶端設定鍵（對應 RustDesk 用戶端「安全/其他」設定）
-    Ok(Json(json!({
-        "options": [
-            { "key": "enable-clipboard", "label": "允許剪貼簿", "type": "bool" },
-            { "key": "enable-file-transfer", "label": "允許檔案傳輸", "type": "bool" },
-            { "key": "enable-audio", "label": "啟用音訊", "type": "bool" },
-            { "key": "enable-camera", "label": "啟用攝影機", "type": "bool" },
-            { "key": "enable-terminal", "label": "啟用終端機", "type": "bool" },
-            { "key": "enable-tunnel", "label": "啟用 TCP 通道", "type": "bool" },
-            { "key": "enable-remote-restart", "label": "允許遠端重新啟動", "type": "bool" },
-            { "key": "enable-record-session", "label": "允許錄製工作階段", "type": "bool" },
-            { "key": "enable-block-input", "label": "封鎖使用者輸入", "type": "bool" },
-            { "key": "allow-remote-config-modification", "label": "允許遠端配置修改", "type": "bool" },
-        ]
-    })))
+    Ok(Json(strategy_catalog::catalog()))
 }

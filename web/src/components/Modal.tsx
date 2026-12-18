@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, type ReactNode } from 'react';
+import { useCallback, useEffect, useId, useRef, type ReactNode, type RefObject } from 'react';
 import Icon from './Icon';
 
 interface ModalProps {
@@ -8,13 +8,14 @@ interface ModalProps {
   children: ReactNode;
   footer?: ReactNode;
   size?: 'md' | 'lg';
+  returnFocusFallback?: RefObject<HTMLElement | null>;
 }
 
 /**
  * 對話框：Esc 或點擊遮罩可關閉、焦點鎖在內部、關閉後焦點回到觸發元素。
  * 遮罩帶模糊是為了表示背景暫時不可互動，不是裝飾。
  */
-export default function Modal({ title, description, onClose, children, footer, size = 'md' }: ModalProps) {
+export default function Modal({ title, description, onClose, children, footer, size = 'md', returnFocusFallback }: ModalProps) {
   const titleId = useId();
   const descId = useId();
   const dialogRef = useRef<HTMLDivElement>(null);
@@ -71,9 +72,11 @@ export default function Modal({ title, description, onClose, children, footer, s
     return () => {
       document.removeEventListener('keydown', onKeyDown, true);
       document.body.style.overflow = prevOverflow;
-      restoreFocusRef.current?.focus();
+      const trigger = restoreFocusRef.current;
+      if (trigger?.isConnected && trigger !== document.body) trigger.focus();
+      else returnFocusFallback?.current?.focus();
     };
-  }, [focusables]);
+  }, [focusables, returnFocusFallback]);
 
   return (
     <div

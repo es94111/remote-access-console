@@ -869,26 +869,29 @@ async fn effective_strategy(state: &AppState, device: &Device) -> Result<Value, 
         .filter(|(enabled, _)| *enabled)
         .and_then(|(_, settings)| serde_json::from_str(&settings).ok())
         .unwrap_or(json!({}));
+    Ok(managed_strategy_options(&raw))
+}
+
+pub(super) fn managed_strategy_options(raw: &Value) -> Value {
     let mut allowed = serde_json::Map::new();
     if let Some(object) = raw.as_object() {
-        for key in super::admin_strategies::ALLOWED_DEVICE_SETTINGS {
-            let value = object.get(*key).or_else(|| {
-                super::admin_strategies::LEGACY_DEVICE_SETTINGS
-                    .iter()
-                    .find_map(|(old, new)| if new == key { object.get(*old) } else { None })
-            });
+        for spec in super::strategy_catalog::OPTIONS {
+            let key = spec.key;
+            let value = object
+                .get(key)
+                .or_else(|| spec.aliases.iter().find_map(|alias| object.get(*alias)));
             if let Some(value) = value {
                 if let Some(value) = value.as_str() {
-                    allowed.insert((*key).to_owned(), json!(value));
+                    allowed.insert(key.to_owned(), json!(value));
                 } else if let Some(value) = value.as_bool() {
-                    allowed.insert((*key).to_owned(), json!(if value { "Y" } else { "N" }));
+                    allowed.insert(key.to_owned(), json!(if value { "Y" } else { "N" }));
                 } else if value.is_number() {
-                    allowed.insert((*key).to_owned(), json!(value.to_string()));
+                    allowed.insert(key.to_owned(), json!(value.to_string()));
                 }
             }
         }
     }
-    Ok(Value::Object(allowed))
+    Value::Object(allowed)
 }
 
 #[derive(Deserialize)]

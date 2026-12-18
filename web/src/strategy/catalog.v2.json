@@ -1,0 +1,320 @@
+{
+  "version": 2,
+  "options": [
+    {
+      "aliases": [],
+      "category": "permissions",
+      "default": true,
+      "description": "允許控制端操作鍵盤與滑鼠。",
+      "key": "enable-keyboard",
+      "label": "允許鍵盤與滑鼠",
+      "min_client_version": "1.5.5",
+      "sensitive": true,
+      "type": "bool"
+    },
+    {
+      "aliases": [
+        "allow-clipboard"
+      ],
+      "category": "permissions",
+      "default": true,
+      "description": "允許同步剪貼簿內容。",
+      "key": "enable-clipboard",
+      "label": "允許剪貼簿",
+      "min_client_version": "1.5.5",
+      "sensitive": true,
+      "type": "bool"
+    },
+    {
+      "aliases": [
+        "allow-file-transfer"
+      ],
+      "category": "permissions",
+      "default": true,
+      "description": "允許控制端與受控端互傳檔案。",
+      "key": "enable-file-transfer",
+      "label": "允許檔案傳輸",
+      "min_client_version": "1.5.5",
+      "sensitive": true,
+      "type": "bool"
+    },
+    {
+      "aliases": [],
+      "category": "permissions",
+      "default": true,
+      "description": "允許傳送受控端音訊。",
+      "key": "enable-audio",
+      "label": "啟用音訊",
+      "min_client_version": "1.5.5",
+      "sensitive": true,
+      "type": "bool"
+    },
+    {
+      "aliases": [],
+      "category": "permissions",
+      "default": true,
+      "description": "允許控制端查看受控端攝影機。",
+      "key": "enable-camera",
+      "label": "啟用攝影機",
+      "min_client_version": "1.5.5",
+      "sensitive": true,
+      "type": "bool"
+    },
+    {
+      "aliases": [],
+      "category": "permissions",
+      "default": true,
+      "description": "允許使用遠端終端機。",
+      "key": "enable-terminal",
+      "label": "啟用終端機",
+      "min_client_version": "1.5.5",
+      "sensitive": true,
+      "type": "bool"
+    },
+    {
+      "aliases": [],
+      "category": "permissions",
+      "default": true,
+      "description": "允許使用 TCP 通道轉送連線。",
+      "key": "enable-tunnel",
+      "label": "啟用 TCP 通道",
+      "min_client_version": "1.5.5",
+      "sensitive": true,
+      "type": "bool"
+    },
+    {
+      "aliases": [
+        "allow-restart",
+        "allow-remote-restart"
+      ],
+      "category": "permissions",
+      "default": true,
+      "description": "允許控制端重新啟動受控端。",
+      "key": "enable-remote-restart",
+      "label": "允許遠端重新啟動",
+      "min_client_version": "1.5.5",
+      "sensitive": true,
+      "type": "bool"
+    },
+    {
+      "aliases": [],
+      "category": "security",
+      "default": false,
+      "description": "允許從遠端更改受控端設定。",
+      "key": "allow-remote-config-modification",
+      "label": "允許遠端配置修改",
+      "min_client_version": "1.5.5",
+      "sensitive": true,
+      "type": "bool"
+    },
+    {
+      "aliases": [],
+      "category": "session",
+      "default": false,
+      "description": "逾閒置時間後中斷連線。",
+      "key": "allow-auto-disconnect",
+      "label": "啟用閒置自動中斷",
+      "min_client_version": "1.5.5",
+      "sensitive": true,
+      "type": "bool"
+    },
+    {
+      "aliases": [],
+      "category": "session",
+      "default": 10,
+      "description": "以分鐘計算的整數（0–65535）；0 代表沿用用戶端預設 10 分鐘。需啟用閒置自動中斷。",
+      "key": "auto-disconnect-timeout",
+      "label": "閒置中斷時間",
+      "max": 65535,
+      "min": 0,
+      "min_client_version": "1.5.5",
+      "sensitive": false,
+      "type": "number",
+      "unit": "minutes"
+    },
+    {
+      "aliases": [
+        "allow-remote-printing"
+      ],
+      "category": "permissions",
+      "default": true,
+      "description": "允許使用遠端列印功能。",
+      "key": "enable-remote-printer",
+      "label": "允許遠端列印",
+      "min_client_version": "1.5.5",
+      "sensitive": true,
+      "type": "bool"
+    },
+    {
+      "aliases": [],
+      "category": "security",
+      "default": true,
+      "description": "允許控制端啟用隱私模式。",
+      "key": "enable-privacy-mode",
+      "label": "允許隱私模式",
+      "min_client_version": "1.5.5",
+      "sensitive": true,
+      "type": "bool"
+    },
+    {
+      "aliases": [
+        "enable-record"
+      ],
+      "category": "session",
+      "default": true,
+      "description": "允許錄製遠端工作階段。",
+      "key": "enable-record-session",
+      "label": "允許錄製工作階段",
+      "min_client_version": "1.5.5",
+      "sensitive": true,
+      "type": "bool"
+    },
+    {
+      "aliases": [
+        "block-input"
+      ],
+      "category": "security",
+      "default": true,
+      "description": "允許控制端封鎖受控端本機輸入。",
+      "key": "enable-block-input",
+      "label": "封鎖使用者輸入",
+      "min_client_version": "1.5.5",
+      "sensitive": true,
+      "type": "bool"
+    },
+    {
+      "aliases": [
+        "allow-auto-record"
+      ],
+      "category": "session",
+      "default": false,
+      "description": "自動錄製傳入的遠端工作階段。",
+      "key": "allow-auto-record-incoming",
+      "label": "自動錄製傳入連線",
+      "min_client_version": "1.5.5",
+      "sensitive": true,
+      "type": "bool"
+    },
+    {
+      "aliases": [],
+      "category": "security",
+      "default": "",
+      "description": "以逗號分隔設備 ID，可含伺服器後綴與萬用字元 *、?；項目內不可含空白或分號。空字串（或單一逗號）表示不限制 ID；此清單不代替身分驗證。",
+      "format": "id-whitelist",
+      "key": "id-whitelist",
+      "label": "設備 ID 允許清單",
+      "min_client_version": "1.5.5",
+      "sensitive": true,
+      "type": "string"
+    },
+    {
+      "aliases": [],
+      "category": "security",
+      "choices": [
+        "custom",
+        "full",
+        "view"
+      ],
+      "default": "custom",
+      "description": "選擇傳入連線的權限模式。",
+      "key": "access-mode",
+      "label": "傳入連線存取模式",
+      "min_client_version": "1.5.5",
+      "sensitive": true,
+      "type": "enum"
+    },
+    {
+      "aliases": [],
+      "category": "security",
+      "choices": [
+        "password",
+        "click",
+        "password-click"
+      ],
+      "default": "password-click",
+      "description": "選擇以密碼或手動確認接受傳入連線。",
+      "key": "approve-mode",
+      "label": "傳入連線核准方式",
+      "min_client_version": "1.5.5",
+      "sensitive": true,
+      "type": "enum"
+    },
+    {
+      "aliases": [],
+      "category": "security",
+      "choices": [
+        "use-temporary-password",
+        "use-permanent-password",
+        "use-both-passwords"
+      ],
+      "default": "use-both-passwords",
+      "description": "選擇允許使用臨時密碼、永久密碼或兩者。",
+      "key": "verification-method",
+      "label": "密碼驗證方式",
+      "min_client_version": "1.5.5",
+      "sensitive": true,
+      "type": "enum"
+    },
+    {
+      "aliases": [],
+      "category": "security",
+      "choices": [
+        "6",
+        "8",
+        "10"
+      ],
+      "default": "6",
+      "description": "臨時密碼只能設定為 6、8 或 10 位數。",
+      "key": "temporary-password-length",
+      "label": "臨時密碼長度",
+      "min_client_version": "1.5.5",
+      "sensitive": true,
+      "type": "enum"
+    },
+    {
+      "aliases": [],
+      "category": "network",
+      "default": true,
+      "description": "允許區域網路上的對等端探索此設備。",
+      "key": "enable-lan-discovery",
+      "label": "允許區域網路探索",
+      "min_client_version": "1.5.5",
+      "sensitive": true,
+      "type": "bool"
+    },
+    {
+      "aliases": [],
+      "category": "security",
+      "default": false,
+      "description": "允許使用純數字格式的一次性（臨時）密碼。",
+      "key": "allow-numeric-one-time-password",
+      "label": "允許數字一次性密碼",
+      "min_client_version": "1.5.5",
+      "sensitive": true,
+      "type": "bool"
+    },
+    {
+      "aliases": [],
+      "category": "security",
+      "default": false,
+      "description": "啟用後，受控端 RustDesk 主視窗未開啟時會拒絕傳入連線。",
+      "key": "allow-only-conn-window-open",
+      "label": "僅在主視窗開啟時允許連線",
+      "min_client_version": "1.5.5",
+      "sensitive": true,
+      "type": "bool"
+    },
+    {
+      "aliases": [],
+      "category": "network",
+      "default": ",",
+      "description": "以逗號分隔 IPv4／IPv6 位址或 CIDR 網段。空字串（或單一逗號）表示不限制來源 IP。",
+      "format": "ip-whitelist",
+      "key": "whitelist",
+      "label": "IP 允許清單",
+      "min_client_version": "1.5.5",
+      "sensitive": true,
+      "type": "string"
+    }
+  ]
+}
