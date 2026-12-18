@@ -599,6 +599,10 @@ async fn control_permissions(
         .unwrap_or(json!({})))
 }
 
+fn escaped_log_field(value: &str) -> String {
+    format!("{value:?}")
+}
+
 pub async fn core_authorize(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -622,7 +626,7 @@ pub async fn core_authorize(
             .await?;
     let Some(device) = device else {
         tracing::warn!(
-            target = %body.target,
+            target = %escaped_log_field(&body.target),
             source_ip = %body.source_ip,
             via_websocket = body.via_websocket,
             "managed connection authorization denied: target not deployed"
@@ -633,7 +637,7 @@ pub async fn core_authorize(
         Ok(operator) => operator,
         Err(error) if error.status == StatusCode::UNAUTHORIZED => {
             tracing::warn!(
-                target = %body.target,
+                target = %escaped_log_field(&body.target),
                 source_ip = %body.source_ip,
                 via_websocket = body.via_websocket,
                 "managed operator validation denied"
@@ -642,7 +646,7 @@ pub async fn core_authorize(
         }
         Err(error) => {
             tracing::error!(
-                target = %body.target,
+                target = %escaped_log_field(&body.target),
                 source_ip = %body.source_ip,
                 via_websocket = body.via_websocket,
                 error_status = %error.status,
@@ -653,7 +657,7 @@ pub async fn core_authorize(
     };
     if !eligible(&mut tx, operator.as_ref(), &device).await? {
         tracing::warn!(
-            target = %body.target,
+            target = %escaped_log_field(&body.target),
             source_ip = %body.source_ip,
             via_websocket = body.via_websocket,
             controller = operator.as_ref().map(|user| user.id),
@@ -663,7 +667,7 @@ pub async fn core_authorize(
     }
     if body.relay_required && relay_host.is_none() {
         tracing::warn!(
-            target = %body.target,
+            target = %escaped_log_field(&body.target),
             source_ip = %body.source_ip,
             via_websocket = body.via_websocket,
             "managed connection denied: no live relay"
@@ -683,7 +687,7 @@ pub async fn core_authorize(
         .execute(&mut *tx).await?;
     tx.commit().await?;
     tracing::info!(
-        target = %body.target,
+        target = %escaped_log_field(&body.target),
         source_ip = %body.source_ip,
         via_websocket = body.via_websocket,
         controller = operator.as_ref().map(|user| user.id),
@@ -1057,5 +1061,18 @@ pub async fn maintenance_loop(pool: MySqlPool) {
                 tracing::warn!(%error, "清理受管連線過期資料失敗");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::escaped_log_field;
+
+    #[test]
+    fn escaped_log_field_keeps_control_characters_on_one_line() {
+        let escaped = escaped_log_field("wire-target\nforged\r\u{1b}[2J");
+
+        assert_eq!(escaped, r#""wire-target\nforged\r\u{1b}[2J""#);
+        assert!(!escaped.chars().any(char::is_control));
     }
 }
