@@ -37,6 +37,14 @@ test('unknown historical settings accept object-key reordering but reject value 
   assert.match(validateSettings(changedArrayOrder.entries, previous.entries, options).get('legacy'), /不支援新增或修改/);
 });
 
+test('deep historical JSON whitespace changes compare iteratively without repeated serialization', () => {
+  const depth = 2048;
+  const previous = parseSettings(`{"legacy":${'['.repeat(depth)}{"z":1,"a":2}${']'.repeat(depth)}}`);
+  const reformatted = parseSettings(`{"legacy":${'[ '.repeat(depth)}{ "a" : 2 , "z" : 1 }${' ]'.repeat(depth)}}`);
+  assert.ok('entries' in previous && 'entries' in reformatted);
+  assert.deepEqual(validateSettings(reformatted.entries, previous.entries, options), new Map());
+});
+
 test('typed controls reject invalid values and allow clearing a field', () => {
   const timeout = options.get('auto-disconnect-timeout');
   for (const value of [-1, 65536, 1.5, '1e2', '']) {

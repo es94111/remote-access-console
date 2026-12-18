@@ -42,38 +42,125 @@ export function serializeSettings(entries: JsonEntries): string {
 
 // Canonicalize object key order and string escapes while preserving number
 // lexemes, so harmless formatting edits don't turn into historical value edits.
+type ComparableJson =
+  | ['array', ComparableJson[]]
+  | ['object', Array<[string, ComparableJson]>]
+  | ['string', string]
+  | ['primitive', string];
+
 function comparableSource(raw: string): string {
   const tokens = [...raw.matchAll(jsonToken)].map(([token]) => token);
   let index = 0;
+  type Frame =
+    | { kind: 'array'; values: ComparableJson[]; state: 'valueOrEnd' | 'value' | 'delimiter' }
+    | { kind: 'object'; properties: Array<[string, ComparableJson]>; key?: string; state: 'keyOrEnd' | 'value' | 'delimiter' };
+  type Output = { node: ComparableJson } | { text: string };
+  const frames: Frame[] = [];
+  let root: ComparableJson | undefined;
 
-  const parse = (): string => {
-    const token = tokens[index++];
-    if (token === '[') {
-      const values: string[] = [];
-      while (tokens[index] !== ']') {
-        values.push(parse());
-        if (tokens[index] === ',') index++;
-      }
-      index++;
-      return JSON.stringify(['array', values]);
+  const attach = (value: ComparableJson): void => {
+    const parent = frames[frames.length - 1];
+    if (!parent) {
+      root = value;
+    } else if (parent.kind === 'array') {
+      parent.values.push(value);
+      parent.state = 'delimiter';
+    } else {
+      parent.properties.push([parent.key!, value]);
+      delete parent.key;
+      parent.state = 'delimiter';
     }
-    if (token === '{') {
-      const properties: Array<[string, string]> = [];
-      while (tokens[index] !== '}') {
-        const key = JSON.parse(tokens[index++]);
-        index++; // colon
-        properties.push([key, parse()]);
-        if (tokens[index] === ',') index++;
-      }
-      index++;
-      properties.sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0);
-      return JSON.stringify(['object', properties]);
-    }
-    if (token.startsWith('"')) return JSON.stringify(['string', JSON.parse(token)]);
-    return JSON.stringify(['primitive', token]);
   };
 
-  return parse();
+  const close = (frame: Frame): void => {
+    frames.pop();
+    if (frame.kind === 'array') {
+      attach(['array', frame.values]);
+    } else {
+      frame.properties.sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0);
+      attach(['object', frame.properties]);
+    }
+  };
+
+  while (index < tokens.length) {
+    const frame = frames[frames.length - 1];
+    if (frame?.state === 'delimiter') {
+      const closing = frame.kind === 'array' ? ']' : '}';
+      if (tokens[index] === closing) {
+        index++;
+        close(frame);
+      } else {
+        index++; // comma
+        frame.state = frame.kind === 'array' ? 'valueOrEnd' : 'keyOrEnd';
+      }
+      continue;
+    }
+    if (frame?.kind === 'object' && frame.state === 'keyOrEnd') {
+      if (tokens[index] === '}') {
+        index++;
+        close(frame);
+      } else {
+        frame.key = JSON.parse(tokens[index++]);
+        index++; // colon
+        frame.state = 'value';
+      }
+      continue;
+    }
+    if (frame?.kind === 'array' && frame.state === 'valueOrEnd') {
+      if (tokens[index] === ']') {
+        index++;
+        close(frame);
+        continue;
+      }
+      frame.state = 'value';
+    }
+
+    const token = tokens[index++];
+    if (token === '[') {
+      frames.push({ kind: 'array', values: [], state: 'valueOrEnd' });
+    } else if (token === '{') {
+      frames.push({ kind: 'object', properties: [], state: 'keyOrEnd' });
+    } else if (token.startsWith('"')) {
+      attach(['string', JSON.parse(token)]);
+    } else {
+      attach(['primitive', token]);
+    }
+  }
+
+  const output: string[] = [];
+  const pending: Output[] = [{ node: root! }];
+  while (pending.length > 0) {
+    const part = pending.pop()!;
+    if ('text' in part) {
+      output.push(part.text);
+      continue;
+    }
+    const [kind, value] = part.node;
+    if (kind === 'primitive') {
+      output.push(`P${value};`);
+    } else if (kind === 'string') {
+      output.push(`S${JSON.stringify(value)};`);
+    } else if (kind === 'array') {
+      output.push('A[');
+      pending.push({ text: ']' });
+      for (let i = value.length - 1; i >= 0; i--) {
+        pending.push({ node: value[i] });
+        if (i > 0) pending.push({ text: ',' });
+      }
+    } else {
+      output.push('O{');
+      pending.push({ text: '}' });
+      for (let i = value.length - 1; i >= 0; i--) {
+        const [key, property] = value[i];
+        pending.push({ node: property });
+        pending.push({ text: ':' });
+        pending.push({ text: JSON.stringify(key) });
+        if (i > 0) pending.push({ text: ',' });
+      }
+    }
+  }
+
+  return output.join('');
 }
 
 const rustTrim = (text: string) => text.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '');
