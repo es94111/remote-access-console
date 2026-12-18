@@ -1,8 +1,10 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { api, getIsAdmin, getPerms, type ManagedSession } from '../api';
-import { Alert } from '../components/Feedback';
+import { Alert, AsyncSection } from '../components/Feedback';
 import { CheckField, Field } from '../components/Form';
 import { Card, PageHeader, StatusBadge } from '../components/Page';
+import { useDeploymentMode } from '../context/DeploymentModeContext';
+import { modeCopy } from '../deploymentMode';
 import { formatDateTime, useTimezone } from '../timezone';
 
 const STATES: Record<string, string> = {
@@ -11,10 +13,14 @@ const STATES: Record<string, string> = {
 };
 
 export default function ManagedSessions() {
+  const mode = useDeploymentMode();
   const timezone = useTimezone();
   const [items, setItems] = useState<ManagedSession[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [hasLoaded, setHasLoaded] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const listRegion = useRef<HTMLDivElement>(null);
   const [actionError, setActionError] = useState('');
   const [device, setDevice] = useState('');
   const [guest, setGuest] = useState(false);
@@ -25,30 +31,39 @@ export default function ManagedSessions() {
   const [busy, setBusy] = useState('');
   const admin = getIsAdmin();
   const perms = getPerms();
-  const canList = admin || perms.includes('logs:view');
+  const canList = mode === 'managed' && (admin || perms.includes('logs:view'));
   const canEnroll = admin || perms.includes('devices:enroll');
   const canDisconnect = admin || perms.includes('sessions:disconnect');
 
   useEffect(() => {
     if (!canList) return;
+    setLoading(true);
+    setError('');
+    setHasLoaded(false);
     let active = true;
+    let initialized = false;
     let timer: number | undefined;
     async function poll() {
       try {
         const sessions = await api.listManagedSessions();
-        if (active) { setItems(sessions); setError(''); }
+        if (active) {
+          initialized = true;
+          setHasLoaded(true);
+          setItems(sessions);
+          setError('');
+        }
       } catch (err) {
         if (active) setError(err instanceof Error ? err.message : '無法取得工作階段');
       } finally {
         if (active) {
           setLoading(false);
-          timer = window.setTimeout(poll, 3000);
+          if (initialized) timer = window.setTimeout(poll, 3000);
         }
       }
     }
     void poll();
     return () => { active = false; window.clearTimeout(timer); };
-  }, [canList]);
+  }, [canList, attempt]);
 
   async function enroll(event: FormEvent) {
     event.preventDefault();
@@ -85,10 +100,10 @@ export default function ManagedSessions() {
   }
 
   return <>
-    <PageHeader title="活動連線" />
-    {(error || actionError) && <Alert tone="error">{actionError || error}</Alert>}
+    <PageHeader title="活動連線" description={modeCopy[mode].sessions} />
+    {mode === 'managed' && actionError && <Alert tone="error">{actionError}</Alert>}
     <div className="stack">
-      {canEnroll && <Card title="受控設備部署">
+      {canEnroll && mode === 'managed' && <Card title="受控設備部署">
         <form className="stack" onSubmit={enroll}>
           <Field label="RustDesk 設備 ID" value={device} required maxLength={64} onChange={(event) => setDevice(event.target.value)} />
           <Field label="裝置 UUID（選填）" value={deviceUuid} maxLength={128} onChange={(event) => setDeviceUuid(event.target.value)} hint="重新部署已知裝置時可留空，後端會自動綁定已登記的裝置；全新設備請由管理員核發，或填入裝置 UUID／公鑰綁定。" />
@@ -102,7 +117,14 @@ export default function ManagedSessions() {
         </div>}
       </Card>}
       {canList && <Card title="工作階段" flush>
-        {loading ? <p role="status">載入中…</p> : items.length === 0 ? <p>目前沒有受控端回報的工作階段。</p> : (
+        <div className="managed-session-list" ref={listRegion} tabIndex={-1} role="group" aria-label="工作階段列表">
+        {hasLoaded && error && <Alert tone="warning">{error}。系統會自動重試；目前顯示上次查詢結果。</Alert>}
+        <AsyncSection loading={loading} error={hasLoaded ? '' : error} isEmpty={items.length === 0}
+          empty={<p>{error ? '上次查詢未發現受控端回報的工作階段。' : '目前沒有受控端回報的工作階段。'}</p>}
+          onRetry={() => {
+            listRegion.current?.focus();
+            setAttempt((value) => value + 1);
+          }}>
           <div className="table-wrap"><table className="table">
             <thead><tr>
               <th scope="col">受控設備</th><th scope="col">操作者</th><th scope="col">來源 IP</th>
@@ -113,11 +135,12 @@ export default function ManagedSessions() {
               <td>{item.source_ip}</td><td>{item.transport === 'relay' ? '中繼' : item.transport === 'p2p' ? 'P2P' : '—'}{item.controller_via === 'websocket' ? '（Web）' : ''}</td>
               <td>{formatDateTime(item.created_at, timezone)}</td>
               <td><StatusBadge tone={item.state === 'active' ? 'success' : 'neutral'}>{STATES[item.state] ?? item.state}</StatusBadge></td>
-              <td>{canDisconnect && ['active', 'offline', 'timeout'].includes(item.state) &&
+              <td>{mode === 'managed' && canDisconnect && ['active', 'offline', 'timeout'].includes(item.state) &&
                 <button type="button" className="btn btn--sm btn--danger" onClick={() => disconnect(item)} disabled={!!busy}>中斷</button>}</td>
             </tr>)}</tbody>
           </table></div>
-        )}
+        </AsyncSection>
+        </div>
       </Card>}
     </div>
   </>;

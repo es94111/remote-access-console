@@ -5,8 +5,11 @@ import Modal from '../components/Modal';
 import { Alert, AsyncSection, EmptyState } from '../components/Feedback';
 import { Field, SubmitButton, CheckField } from '../components/Form';
 import { Card, PageHeader, StatusBadge } from '../components/Page';
+import { useDeploymentMode } from '../context/DeploymentModeContext';
+import { modeCopy } from '../deploymentMode';
 
 export default function Strategies() {
+  const mode = useDeploymentMode();
   const [strategies, setStrategies] = useState<Strategy[]>([]);
   const [error, setError] = useState('');
   const [actionError, setActionError] = useState('');
@@ -71,7 +74,7 @@ export default function Strategies() {
   }
 
   async function remove(s: Strategy) {
-    if (!confirm(`確定刪除策略「${s.name}」？已指派此策略的裝置/使用者/群組將不再受管理。`)) return;
+    if (!confirm(`確定刪除策略「${s.name}」？此策略及其指派將移除，其他策略不受影響。`)) return;
     setActionError('');
     try {
       await api.deleteStrategy(s.guid);
@@ -95,7 +98,7 @@ export default function Strategies() {
     <>
       <PageHeader
         title="策略"
-        description="批次同步用戶端設定到使用者/設備/群組。優先級：設備 > 使用者 > 群組。"
+        description={modeCopy[mode].strategies}
         actions={
           <button type="button" className="btn btn--primary" onClick={openCreate}>
             <Icon name="plus" size={16} />新增策略
@@ -115,7 +118,7 @@ export default function Strategies() {
             <EmptyState
               icon="layers"
               title="尚未建立任何策略"
-              description="建立策略後，可指派給使用者/設備/設備群組，批次套用相同的用戶端設定。"
+              description="建立策略後，可指派給使用者、設備或設備群組。"
               action={
                 <button type="button" className="btn btn--primary" onClick={openCreate}>
                   <Icon name="plus" size={16} />新增策略
@@ -184,7 +187,7 @@ export default function Strategies() {
               label="啟用"
               checked={enabled}
               onChange={(e) => setEnabled(e.target.checked)}
-              hint="停用時，受此策略管理的裝置將不再套用任何策略。"
+              hint={mode === 'managed' ? '若此策略排在第一順位，受控端下次同步時會撤回仍由此策略控制的設定，不會改套下一順位。' : '此開關變更的是策略的啟用狀態。'}
             />
             <Field
               label="設定（JSON）"
@@ -194,7 +197,7 @@ export default function Strategies() {
               mono
             />
             <p className="text-muted" style={{ fontSize: 'var(--text-xs)' }}>
-              注意：實際同步到用戶端需 Pro 版 hbbs 通道；OSS hbbs 無此功能，此介面僅儲存策略資料。
+              {modeCopy[mode].strategies}
             </p>
           </form>
         </Modal>

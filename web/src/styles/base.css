@@ -102,13 +102,13 @@ code, kbd, samp, .mono {
 }
 .sidebar__brand-text { min-width: 0; }
 .sidebar__brand-title {
+  display: block;
   font-size: var(--text-base);
   font-weight: 600;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.sidebar__brand-sub { font-size: var(--text-xs); color: var(--nav-fg); }
 
 .sidebar__nav {
   display: flex;
@@ -205,8 +205,36 @@ code, kbd, samp, .mono {
   top: 0;
   z-index: var(--z-sticky);
 }
-.topbar__title { font-size: var(--text-md); font-weight: 600; }
+.topbar__title {
+  font-size: var(--text-md);
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .topbar__spacer { flex: 1; }
+
+.mode-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+.mode-notice:not(.alert--warning) {
+  color: var(--fg);
+  background: var(--surface);
+}
+.btn.mode-notice__retry,
+.managed-session-list .btn:not(.btn--sm) {
+  min-inline-size: var(--tap-min);
+  min-block-size: var(--tap-min);
+}
+.btn.mode-notice__retry:focus-visible,
+.managed-session-list .btn:not(.btn--sm):focus-visible,
+.managed-session-list:focus {
+  outline: 2px solid var(--fg);
+  outline-offset: 2px;
+}
 
 .content {
   flex: 1;

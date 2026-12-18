@@ -4,6 +4,7 @@ import {
   api, getIsAdmin, getPerms, getSessionSnapshot, getUserName, logoutAndRedirect, setTimezoneLocal, subscribeSessionChanged,
 } from './api';
 import { BrandingProvider, useBranding } from './context/BrandingContext';
+import { DeploymentModeBadge, DeploymentModeNotice, DeploymentModeProvider } from './context/DeploymentModeContext';
 import BrandMark from './components/BrandMark';
 import LegalNotice from './components/LegalNotice';
 import Icon, { type IconName } from './components/Icon';
@@ -95,7 +96,7 @@ function Layout() {
           </span>
           <span className="sidebar__brand-text">
             <span className="sidebar__brand-title">{brandName}</span>
-            <span className="sidebar__brand-sub">管理主控台</span>
+            <DeploymentModeBadge />
           </span>
         </div>
 
@@ -144,9 +145,12 @@ function Layout() {
             <Icon name="menu" />
           </button>
           <span className="topbar__title">{current?.label ?? brandName}</span>
+          <span className="topbar__spacer" />
+          <DeploymentModeBadge />
         </div>
 
         <main className="content" id="main" ref={mainRef} tabIndex={-1}>
+          <DeploymentModeNotice />
           <Routes>
             <Route path="/" element={<DashboardPage />} />
             <Route path="/users" element={<UsersPage />} />
@@ -179,7 +183,7 @@ export default function App() {
       <Routes>
         <Route path="/login" element={authed ? <Navigate to="/" /> : <LoginPage />} />
         <Route path="/register" element={<RegisterPage />} />
-        <Route path="/*" element={authed ? <Layout /> : <Navigate to="/login" />} />
+        <Route path="/*" element={authed ? <DeploymentModeProvider><Layout /></DeploymentModeProvider> : <Navigate to="/login" />} />
       </Routes>
     </BrandingProvider>
   );

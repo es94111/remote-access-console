@@ -10,6 +10,8 @@ import PermissionGrid from '../components/PermissionGrid';
 import { Card, PageHeader, StatusBadge } from '../components/Page';
 import { formatDateTime, TIMEZONE_OPTIONS, useTimezone } from '../timezone';
 import { setTimezoneLocal } from '../api';
+import { useDeploymentMode } from '../context/DeploymentModeContext';
+import { modeCopy } from '../deploymentMode';
 
 type SectionKey =
   | 'audit' | 'tfa' | 'policy' | 'smtp' | 'smtpTest' | 'emails' | 'relay' | 'relayGeoip' | 'oidc' | 'oidcTest'
@@ -77,6 +79,7 @@ function emailStatusTone(status: string): 'success' | 'danger' | 'warning' | 'in
 }
 
 export default function Settings() {
+  const mode = useDeploymentMode();
   const [searchParams, setSearchParams] = useSearchParams();
   const requestedCategory = searchParams.get('section');
   const activeCategory = isSettingsCategory(requestedCategory) ? requestedCategory : 'general';
@@ -641,7 +644,10 @@ export default function Settings() {
           </SettingsCategoryGroup>
 
           <SettingsCategoryGroup active={activeCategory === 'deployment'}>
-        <Card title="中繼伺服器" description="受管連線會在建立工作階段時選擇可用的中繼。">
+        <Card title="部署模式說明" description="導覽列的徽章顯示 API 部署設定，不代表連線核心已上線或個別設備已受管。">
+          <StatusBadge tone="neutral" dot={false}>Compat（未提供）</StatusBadge>
+        </Card>
+        <Card title="中繼伺服器" description={modeCopy[mode].relay}>
           <form onSubmit={saveRelay}><div className="stack">
             {relayServers.length === 0 && <Alert tone="warning">尚未設定中繼伺服器，「自訂用戶端設定」下載將無法使用。</Alert>}
             {relayServers.map((s, i) => (
@@ -662,7 +668,7 @@ export default function Settings() {
               <div className="field">
                 <span className="field__label">hbbs 啟動參數</span>
                 <div className="secret-block">hbbs -r {relayHbbsCommand}</div>
-                <p className="field__hint">此啟動參數供使用 OSS 中繼模式的部署使用。</p>
+                <p className="field__hint">此啟動參數供 Lite（一般）模式的開源 hbbs 部署使用。</p>
               </div>
             )}
             {relayHealth.length > 0 && <div className="field">

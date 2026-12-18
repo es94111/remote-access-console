@@ -821,6 +821,10 @@ export const api = {
     return request<{ hbbs_key: string }>('/admin/settings/hbbs-key', { method: 'POST', body: JSON.stringify({ hbbs_key }) });
   },
 
+  getDeploymentMode(signal: AbortSignal) {
+    return request<{ mode?: unknown } | null>('/admin/mode', { signal, cache: 'no-store' });
+  },
+
   // 目前登入者的時區偏好
   getMyTimezone() {
     return request<{ timezone: string }>('/admin/me/timezone');

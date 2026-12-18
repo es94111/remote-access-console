@@ -118,6 +118,10 @@ jobs:
         shell: bash
         run: cd web && npm run lint
 
+      - name: Test
+        shell: bash
+        run: cd web && npm test
+
       - name: Build
         shell: bash
         run: cd web && npm run build

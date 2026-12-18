@@ -5,6 +5,8 @@ import Modal from '../components/Modal';
 import { Alert, AsyncSection, EmptyState } from '../components/Feedback';
 import { Field, SelectField, SubmitButton } from '../components/Form';
 import { Card, PageHeader } from '../components/Page';
+import { useDeploymentMode } from '../context/DeploymentModeContext';
+import { modeCopy } from '../deploymentMode';
 
 type GroupKind = 'user' | 'device';
 
@@ -14,6 +16,7 @@ const KIND_META: Record<GroupKind, { title: string; unit: string }> = {
 };
 
 export default function Groups() {
+  const mode = useDeploymentMode();
   const [userGroups, setUserGroups] = useState<UserGroup[]>([]);
   const [deviceGroups, setDeviceGroups] = useState<DeviceGroup[]>([]);
   const [users, setUsers] = useState<User[]>([]);
@@ -194,7 +197,7 @@ export default function Groups() {
     <>
       <PageHeader
         title="群組與跨群組存取"
-        description="使用者可歸屬一個使用者群組，設備可歸屬一個設備群組。跨群組存取規則可讓特定群組存取另一群組使用者的設備。"
+        description={modeCopy[mode].acl}
       />
 
       {actionError && <Alert tone="error">{actionError}</Alert>}
@@ -266,7 +269,7 @@ export default function Groups() {
 
         <Card
           title="跨群組存取控制"
-          description="允許「來源群組」的使用者存取「目標群組」使用者的設備。"
+          description="設定「來源群組」對「目標群組」成員設備的存取規則。"
         >
           {userGroups.length < 2 ? (
             <Alert tone="info">至少需要 2 個使用者群組才能設定跨群組存取。</Alert>
@@ -330,7 +333,7 @@ export default function Groups() {
 
         <Card
           title="設備群組存取權限"
-          description="允許指定使用者或使用者群組存取特定設備群組中的設備。此權限與跨群組存取累積，任一允許即授權。"
+          description="可為指定使用者或使用者群組設定規則。設備群組與跨群組規則可同時使用。"
         >
           {deviceGroups.length === 0 ? (
             <Alert tone="info">尚未建立設備群組，無法設定設備群組存取權限。</Alert>
@@ -422,7 +425,7 @@ export default function Groups() {
                 value={gRegion}
                 onChange={(e) => setGRegion(e.target.value)}
                 placeholder="TW / JP / US"
-                hint="選填。綁定此群組使用哪個區域的中繼（ISO 國碼或標籤）。留空則依設備公網 IP 自動選擇。"
+                hint={`選填，可用 ISO 國碼或區域標籤。${modeCopy[mode].groupRelay}`}
                 mono
               />
             )}
