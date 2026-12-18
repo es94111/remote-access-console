@@ -3,7 +3,7 @@ use std::time::Duration;
 use hbb_common::futures_util::{SinkExt, StreamExt};
 use hbb_common::protobuf::{Message, UnknownValueRef};
 use hbb_common::rendezvous_proto::{
-    rendezvous_message::Union, FetchLocalAddr, KeyExchange, NatType, PunchHoleRequest,
+    rendezvous_message::Union, FetchLocalAddr, KeyExchange, NatType, PunchHole, PunchHoleRequest,
     PunchHoleSent, RegisterPk, RelayResponse, RendezvousMessage, RequestRelay,
 };
 use hbb_common::tcp::{new_listener, FramedStream};
@@ -21,6 +21,7 @@ const WS_SECRET: &str = "wire-test-managed-ws-secret-0123456789";
 // Documentation-range address standing in for the browser's public IP, as
 // reported by the WSS reverse proxy in X-Real-IP.
 const WEB_IP: &str = "198.51.100.23";
+const WS_READ_TIMEOUT: Duration = Duration::from_secs(8);
 
 async fn connect(host: &str) -> ResultType<FramedStream> {
     let socket = TcpStream::connect(host).await?;
@@ -202,14 +203,39 @@ async fn ws_send(stream: &mut WsStream, msg: &RendezvousMessage) -> ResultType<(
     Ok(())
 }
 
+async fn ws_read_next(stream: &mut WsStream) -> ResultType<RendezvousMessage> {
+    loop {
+        let message = stream
+            .next()
+            .await
+            .ok_or_else(|| hbb_common::anyhow::anyhow!("websocket closed"))??;
+        match message {
+            tungstenite::Message::Binary(bytes) => {
+                return Ok(RendezvousMessage::parse_from_bytes(&bytes)?);
+            }
+            tungstenite::Message::Ping(payload) => {
+                stream.send(tungstenite::Message::Pong(payload)).await?;
+            }
+            tungstenite::Message::Pong(_) => {}
+            other => hbb_common::bail!("unexpected websocket frame: {other:?}"),
+        }
+    }
+}
+
+async fn ws_try_read(
+    stream: &mut WsStream,
+    timeout: Duration,
+) -> ResultType<Option<RendezvousMessage>> {
+    match tokio::time::timeout(timeout, ws_read_next(stream)).await {
+        Ok(message) => message.map(Some),
+        Err(_) => Ok(None),
+    }
+}
+
 async fn ws_read(stream: &mut WsStream) -> ResultType<RendezvousMessage> {
-    let msg = tokio::time::timeout(Duration::from_secs(8), stream.next())
+    ws_try_read(stream, WS_READ_TIMEOUT)
         .await?
-        .ok_or_else(|| hbb_common::anyhow::anyhow!("websocket closed"))??;
-    let tungstenite::Message::Binary(bytes) = msg else {
-        hbb_common::bail!("expected binary websocket frame");
-    };
-    Ok(RendezvousMessage::parse_from_bytes(&bytes)?)
+        .ok_or_else(|| hbb_common::anyhow::anyhow!("websocket read timed out"))
 }
 
 fn punch_request(token: &str, license: &str) -> RendezvousMessage {
@@ -221,6 +247,41 @@ fn punch_request(token: &str, license: &str) -> RendezvousMessage {
         ..Default::default()
     });
     packet
+}
+
+async fn authorized_ws_punch(
+    stream: &mut WsStream,
+    registered: &UdpSocket,
+    operator: &str,
+    license: &str,
+    controller: &str,
+) -> ResultType<PunchHole> {
+    ws_send(stream, &punch_request(operator, license)).await?;
+    let reply = tokio::select! {
+        reply = udp_reply(registered) => reply.map_err(|error| {
+            hbb_common::anyhow::anyhow!(
+                "web controller {controller} punch reply wait failed: {error:#}"
+            )
+        })?,
+        unexpected = ws_read(stream) => {
+            let unexpected = unexpected.map_err(|error| {
+                hbb_common::anyhow::anyhow!(
+                    "web controller {controller} read failed while waiting for its punch reply: {error:#}"
+                )
+            })?;
+            hbb_common::bail!(
+                "authorized websocket {controller} received an unexpected message: {unexpected:?}"
+            );
+        }
+    };
+    match reply.union {
+        Some(Union::PunchHole(punch)) => Ok(punch),
+        other => {
+            hbb_common::bail!(
+                "expected the authorized websocket {controller} punch response, got {other:?}"
+            );
+        }
+    }
 }
 
 async fn check_websocket(
@@ -319,22 +380,13 @@ async fn check_websocket(
         WEB_IP,
     )
     .await?;
-    ws_send(&mut web_a, &punch_request(operator, license)).await?;
-    ws_send(&mut web_b, &punch_request(operator, license)).await?;
-    let first = tokio::select! {
-        reply = udp_reply(registered) => reply?,
-        denial = ws_read(&mut web_a) => {
-            let denial = denial?;
-            return Err(hbb_common::anyhow::anyhow!(
-                "authorized websocket punch was denied: {:?}",
-                denial.punch_hole_response()
-            ));
-        }
-    };
-    let second = udp_reply(registered).await?;
-    let punch_a = first.punch_hole();
-    let punch_b = second.punch_hole();
-    for punch in [punch_a, punch_b] {
+    // Keep both WebSocket connections open to exercise simultaneous sessions,
+    // but pair each request with its UDP reply before sending the next one.
+    // The target shares one UDP socket, so replies to concurrent requests can
+    // arrive in either order and cannot identify which WebSocket they belong to.
+    let punch_a = authorized_ws_punch(&mut web_a, registered, operator, license, "A").await?;
+    let punch_b = authorized_ws_punch(&mut web_b, registered, operator, license, "B").await?;
+    for punch in [&punch_a, &punch_b] {
         assert_eq!(permit(punch, server_key)["kind"], "punch");
         assert_eq!(punch.nat_type.enum_value(), Ok(NatType::SYMMETRIC));
         assert_eq!(
@@ -347,8 +399,7 @@ async fn check_websocket(
         AddrMangle::decode(&punch_b.socket_addr).port(),
         "simultaneous web controllers must not share a rendezvous address"
     );
-    let session = permit(punch_a, server_key)["id"].clone();
-    drop(web_b);
+    let session = permit(&punch_a, server_key)["id"].clone();
 
     // The controlled device answers with its signed relay-link proof; the
     // reply must reach the matching web controller only.
@@ -371,8 +422,44 @@ async fn check_websocket(
     );
     packet.set_relay_response(reply);
     target.send(&packet).await?;
-    let relay_response = ws_read(&mut web_a).await?;
-    assert_eq!(relay_response.relay_response().uuid, relay_id);
+    let relay_response = tokio::select! {
+        response = ws_read(&mut web_a) => response.map_err(|error| {
+            hbb_common::anyhow::anyhow!(
+                "web controller A did not receive the relay response: {error:#}"
+            )
+        })?,
+        response = ws_read_next(&mut web_b) => {
+            let response = response.map_err(|error| {
+                hbb_common::anyhow::anyhow!(
+                    "web controller B read failed while controller A awaited its relay response: {error:#}"
+                )
+            })?;
+            hbb_common::bail!(
+                "web controller B received an unexpected message while controller A awaited its relay response: {response:?}"
+            );
+        }
+    };
+    let relay_response = match relay_response.union {
+        Some(Union::RelayResponse(relay_response)) => relay_response,
+        other => {
+            hbb_common::bail!(
+                "web controller A received an unexpected rendezvous message: {other:?}"
+            );
+        }
+    };
+    assert_eq!(relay_response.uuid, relay_id);
+    // Observe B for one normal response window after A receives the reply.
+    let unexpected = ws_try_read(&mut web_b, WS_READ_TIMEOUT)
+        .await
+        .map_err(|error| {
+            hbb_common::anyhow::anyhow!(
+                "web controller B read failed during relay response isolation check: {error:#}"
+            )
+        })?;
+    assert!(
+        unexpected.is_none(),
+        "web controller B received an unexpected rendezvous message: {unexpected:?}"
+    );
     assert!(matches!(
         read(&mut target).await?.union,
         Some(Union::RelayResponse(_))

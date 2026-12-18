@@ -384,20 +384,61 @@ fn ensure_configured(state: &AppState) -> Result<&str, ApiError> {
         .ok_or_else(|| ApiError::forbidden("受控連線核心尚未設定"))
 }
 
-fn require_core(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
-    let required = ensure_configured(state)?;
+#[derive(Clone, Copy)]
+enum CoreAction {
+    Register,
+    Authorize,
+    RelayLink,
+    RelayAdmission,
+}
+
+impl CoreAction {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Register => "register",
+            Self::Authorize => "authorize",
+            Self::RelayLink => "relay_link",
+            Self::RelayAdmission => "relay_admission",
+        }
+    }
+}
+
+fn require_core(state: &AppState, headers: &HeaderMap, action: CoreAction) -> Result<(), ApiError> {
+    let required = match ensure_configured(state) {
+        Ok(required) => required,
+        Err(error) => {
+            tracing::error!(
+                core_action = action.as_str(),
+                "managed core token is not configured"
+            );
+            return Err(error);
+        }
+    };
     let supplied = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
-        .ok_or_else(|| ApiError::unauthorized("連線核心驗證失敗"))?;
+        .ok_or_else(|| {
+            tracing::warn!(
+                core_action = action.as_str(),
+                reason = "missing_or_malformed_bearer",
+                "managed core authentication denied"
+            );
+            ApiError::unauthorized("連線核心驗證失敗")
+        })?;
     if !bool::from(
         Sha256::digest(required)
             .as_slice()
             .ct_eq(Sha256::digest(supplied).as_slice()),
     ) {
+        tracing::warn!(
+            core_action = action.as_str(),
+            reason = "invalid_bearer",
+            "managed core authentication denied"
+        );
         return Err(ApiError::unauthorized("連線核心驗證失敗"));
     }
+    tracing::info!(core_action = action.as_str(), "managed core token accepted");
     Ok(())
 }
 
@@ -415,7 +456,7 @@ pub async fn core_register(
     headers: HeaderMap,
     Json(body): Json<RegisterEnvelope>,
 ) -> Result<Json<Value>, ApiError> {
-    require_core(&state, &headers)?;
+    require_core(&state, &headers, CoreAction::Register)?;
     let pending = find_device(&state, &body.id).await?;
     let public_key = STANDARD.decode(&body.public_key).unwrap_or_default();
     if let Some(device) = pending {
@@ -463,6 +504,7 @@ struct Operator {
     id: i64,
     name: String,
     status: i8,
+    is_admin: bool,
     token_version: i32,
     ip_whitelist: Option<String>,
 }
@@ -480,16 +522,25 @@ async fn lookup_operator(
     let claims =
         crate::auth::verify_token(&state.cfg.jwt_secret, token).map_err(|_| unauthorized())?;
     let operator: Operator = sqlx::query_as(
-        "SELECT id, name, status, token_version, ip_whitelist FROM users WHERE id = ? FOR SHARE",
+        "SELECT id, name, status, is_admin, token_version, ip_whitelist FROM users WHERE id = ? FOR SHARE",
     )
     .bind(claims.sub)
     .fetch_optional(conn)
     .await?
     .ok_or_else(unauthorized)?;
     if operator.status != 1
+        || operator.is_admin != claims.is_admin
         || operator.token_version != claims.ver
-        || !super::client::login_ip_allowed(&ip.to_string(), operator.ip_whitelist.as_deref())
     {
+        return Err(unauthorized());
+    }
+    if !super::client::login_ip_allowed(&ip.to_string(), operator.ip_whitelist.as_deref()) {
+        tracing::warn!(
+            operator_id = operator.id,
+            source_ip = %ip,
+            reason = "ip_whitelist_mismatch",
+            "managed operator IP whitelist denied"
+        );
         return Err(unauthorized());
     }
     Ok(Some(operator))
@@ -548,12 +599,16 @@ async fn control_permissions(
         .unwrap_or(json!({})))
 }
 
+fn escaped_log_field(value: &str) -> String {
+    format!("{value:?}")
+}
+
 pub async fn core_authorize(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(body): Json<Authorize>,
 ) -> Result<Json<Value>, ApiError> {
-    require_core(&state, &headers)?;
+    require_core(&state, &headers, CoreAction::Authorize)?;
     let relay_host = if let Some(requested) = &body.relay_host {
         super::admin_relay::is_live(&state, requested)
             .await
@@ -568,12 +623,41 @@ pub async fn core_authorize(
             .bind(&body.target)
             .bind(&body.target)
             .fetch_optional(&mut *tx)
-            .await?
-            .ok_or_else(|| ApiError::forbidden("受控設備尚未部署"))?;
-    let operator = lookup_operator(&state, &mut tx, &body.token, body.source_ip).await?;
+            .await?;
+    let Some(device) = device else {
+        tracing::warn!(
+            target = %escaped_log_field(&body.target),
+            source_ip = %body.source_ip,
+            via_websocket = body.via_websocket,
+            "managed connection authorization denied: target not deployed"
+        );
+        return Err(ApiError::forbidden("受控設備尚未部署"));
+    };
+    let operator = match lookup_operator(&state, &mut tx, &body.token, body.source_ip).await {
+        Ok(operator) => operator,
+        Err(error) if error.status == StatusCode::UNAUTHORIZED => {
+            tracing::warn!(
+                target = %escaped_log_field(&body.target),
+                source_ip = %body.source_ip,
+                via_websocket = body.via_websocket,
+                "managed operator validation denied"
+            );
+            return Err(error);
+        }
+        Err(error) => {
+            tracing::error!(
+                target = %escaped_log_field(&body.target),
+                source_ip = %body.source_ip,
+                via_websocket = body.via_websocket,
+                error_status = %error.status,
+                "managed operator lookup failed"
+            );
+            return Err(error);
+        }
+    };
     if !eligible(&mut tx, operator.as_ref(), &device).await? {
         tracing::warn!(
-            target = %body.target,
+            target = %escaped_log_field(&body.target),
             source_ip = %body.source_ip,
             via_websocket = body.via_websocket,
             controller = operator.as_ref().map(|user| user.id),
@@ -583,7 +667,7 @@ pub async fn core_authorize(
     }
     if body.relay_required && relay_host.is_none() {
         tracing::warn!(
-            target = %body.target,
+            target = %escaped_log_field(&body.target),
             source_ip = %body.source_ip,
             via_websocket = body.via_websocket,
             "managed connection denied: no live relay"
@@ -602,6 +686,13 @@ pub async fn core_authorize(
         .bind(if body.via_websocket { "websocket" } else { "native" })
         .execute(&mut *tx).await?;
     tx.commit().await?;
+    tracing::info!(
+        target = %escaped_log_field(&body.target),
+        source_ip = %body.source_ip,
+        via_websocket = body.via_websocket,
+        controller = operator.as_ref().map(|user| user.id),
+        "managed connection authorization allowed"
+    );
     Ok(Json(
         json!({ "session_id": id, "target": device.guid, "permissions": permissions, "relay_host": relay_host,
                     "relay_uuid": body.relay_uuid,
@@ -637,7 +728,7 @@ pub async fn relay_link(
     headers: HeaderMap,
     Json(body): Json<RelayLink>,
 ) -> Result<StatusCode, ApiError> {
-    require_core(&state, &headers)?;
+    require_core(&state, &headers, CoreAction::RelayLink)?;
     let (device, proof): (Device, RelayLinkPayload) =
         verify_device(&state, body.proof, "relay-link").await?;
     if device.status == 0
@@ -665,7 +756,7 @@ pub async fn relay_admission(
     headers: HeaderMap,
     Json(body): Json<RelayAdmission>,
 ) -> Result<Json<Value>, ApiError> {
-    require_core(&state, &headers)?;
+    require_core(&state, &headers, CoreAction::RelayAdmission)?;
     let affected = sqlx::query("UPDATE managed_sessions SET relay_claims = relay_claims + 1
         WHERE relay_uuid = ? AND relay_host = ? AND relay_claims < 2 AND state = 'pending'
         AND disconnect_at IS NULL
@@ -970,5 +1061,18 @@ pub async fn maintenance_loop(pool: MySqlPool) {
                 tracing::warn!(%error, "清理受管連線過期資料失敗");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::escaped_log_field;
+
+    #[test]
+    fn escaped_log_field_keeps_control_characters_on_one_line() {
+        let escaped = escaped_log_field("wire-target\nforged\r\u{1b}[2J");
+
+        assert_eq!(escaped, r#""wire-target\nforged\r\u{1b}[2J""#);
+        assert!(!escaped.chars().any(char::is_control));
     }
 }
