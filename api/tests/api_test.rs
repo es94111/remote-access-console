@@ -4224,6 +4224,137 @@ fn managed_envelope(
     json!({"id": id, "timestamp": timestamp, "nonce": nonce, "payload": payload, "signature": signature})
 }
 
+async fn managed_core_authorize(
+    app: &axum::Router,
+    core_token: &str,
+    target: &str,
+    token: &str,
+    source_ip: &str,
+) -> (StatusCode, Value) {
+    post_json(
+        app,
+        "/api/internal/core/authorize",
+        Some(core_token),
+        json!({"target":target,"token":token,"source_ip":source_ip}),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn managed_authorize_enforces_ip_whitelist_and_current_admin_claim() {
+    const CORE: &str = "test-only-managed-core-token-long-enough";
+    let app = test_app_with(|config| config.core_token = Some(CORE.into())).await;
+    let admin = get_admin_token(&app).await;
+    let pool = sqlx::MySqlPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    let admin_id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE name = 'admin'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let target = "managed-ip-whitelist-target";
+    sqlx::query("INSERT INTO devices (guid, name, owner_user_id) VALUES (?, ?, ?)")
+        .bind(target)
+        .bind(target)
+        .bind(admin_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let device_id: i64 = sqlx::query_scalar("SELECT id FROM devices WHERE guid = ?")
+        .bind(target)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO managed_devices (device_id, public_key, device_uuid) VALUES (?, ?, ?)",
+    )
+    .bind(device_id)
+    .bind(vec![42_u8; 32])
+    .bind("managed-ip-whitelist-uuid")
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query("UPDATE users SET ip_whitelist = ? WHERE id = ?")
+        .bind("192.0.2.0/24")
+        .bind(admin_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, body) = managed_core_authorize(&app, CORE, target, &admin, "192.0.2.17").await;
+    assert_eq!(status, StatusCode::OK, "CIDR allow failed: {body}");
+    let (status, body) = managed_core_authorize(&app, CORE, target, &admin, "198.51.100.17").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "CIDR deny failed: {body}");
+
+    sqlx::query("UPDATE users SET ip_whitelist = ? WHERE id = ?")
+        .bind("192.0.2.17")
+        .bind(admin_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, body) = managed_core_authorize(&app, CORE, target, &admin, "192.0.2.17").await;
+    assert_eq!(status, StatusCode::OK, "single IP allow failed: {body}");
+    let (status, body) = managed_core_authorize(&app, CORE, target, &admin, "192.0.2.18").await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "single IP deny failed: {body}"
+    );
+
+    sqlx::query("UPDATE users SET ip_whitelist = ? WHERE id = ?")
+        .bind("   ")
+        .bind(admin_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, body) = managed_core_authorize(&app, CORE, target, &admin, "203.0.113.17").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "empty whitelist should allow: {body}"
+    );
+
+    sqlx::query("UPDATE managed_devices SET allow_guest = TRUE WHERE device_id = ?")
+        .bind(device_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, body) = managed_core_authorize(&app, CORE, target, "", "203.0.113.18").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "enabled guest should be allowed: {body}"
+    );
+
+    let (status, body) = post_json(
+        &app,
+        "/api/internal/core/authorize",
+        None,
+        json!({"target":target,"token":admin,"source_ip":"203.0.113.17"}),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "missing core token: {body}"
+    );
+    let (status, body) =
+        managed_core_authorize(&app, "wrong-core-token", target, &admin, "203.0.113.17").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "wrong core token: {body}");
+
+    sqlx::query("UPDATE users SET is_admin = FALSE WHERE id = ?")
+        .bind(admin_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, body) = managed_core_authorize(&app, CORE, target, &admin, "203.0.113.17").await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "stale administrator claim should be rejected: {body}"
+    );
+}
+
 #[tokio::test]
 async fn managed_enrollment_strategy_and_disconnect() {
     use base64::{engine::general_purpose::STANDARD, Engine};

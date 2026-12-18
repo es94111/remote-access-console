@@ -38,6 +38,12 @@
 
 受管模式負責登入、ACL 和工作階段權限。操作者仍須通過受控端原有的連線核准或密碼驗證。設備角色在登入工作階段時確定，套用新角色時重新連線。設備策略會在策略版本變更時同步設定。參考 [RustDesk 存取控制](https://rustdesk.com/docs/en/self-host/rustdesk-server-pro/permissions/) 及 [控制角色](https://rustdesk.com/docs/en/self-host/rustdesk-server-pro/control-role/)。
 
+### Core token 與來源 IP 信任
+
+`RUSTDESK_CORE_TOKEN` 是 API、受管 hbbs 與 hbbr 共用的內部憑證。請放在部署環境的 Secret 或 `.env`，不要提交到版本庫或寫進日誌。輪替時產生新的隨機值，同步更新三個服務的設定，再於維護時段一起重建 `api`、`hbbs`、`hbbr`；新舊值不一致期間，核心呼叫會被 API 拒絕。
+
+`/api/internal/core/*` 僅供受管核心呼叫。維持 API 的 loopback 綁定，反向代理也不要轉送這些路徑。`/api/internal/core/authorize` 的 `source_ip` 是受管核心從操作者實際 TCP 連線取得的對端 IP，透過已驗證的 core token 傳給 API；API 以此 IP 套用使用者的 IP 白名單。不要讓核心從未受信任的代理標頭或瀏覽器欄位取值。授權成功與操作者驗證失敗會寫入結構化服務日誌，包含目標設備、來源 IP、連線方式及操作者 ID，不包含 token。
+
 可用獨立的 Docker 測試重跑部署、P2P 許可驗簽、中繼資料轉送、中斷指令，以及 WebSocket 授權／偽造標頭拒絕／停用設備拒絕／中繼配對。測試使用兩個內部網路的位址觸發 hbbs 的非區網打洞分支，再於同一測試容器內驗證兩端可用 TCP 雙向傳輸。Windows 和 macOS 桌面端還需執行兩台實機的遠端連線驗收。
 
 ```sh

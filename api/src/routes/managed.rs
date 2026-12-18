@@ -463,6 +463,7 @@ struct Operator {
     id: i64,
     name: String,
     status: i8,
+    is_admin: bool,
     token_version: i32,
     ip_whitelist: Option<String>,
 }
@@ -480,13 +481,14 @@ async fn lookup_operator(
     let claims =
         crate::auth::verify_token(&state.cfg.jwt_secret, token).map_err(|_| unauthorized())?;
     let operator: Operator = sqlx::query_as(
-        "SELECT id, name, status, token_version, ip_whitelist FROM users WHERE id = ? FOR SHARE",
+        "SELECT id, name, status, is_admin, token_version, ip_whitelist FROM users WHERE id = ? FOR SHARE",
     )
     .bind(claims.sub)
     .fetch_optional(conn)
     .await?
     .ok_or_else(unauthorized)?;
     if operator.status != 1
+        || operator.is_admin != claims.is_admin
         || operator.token_version != claims.ver
         || !super::client::login_ip_allowed(&ip.to_string(), operator.ip_whitelist.as_deref())
     {
@@ -570,7 +572,18 @@ pub async fn core_authorize(
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(|| ApiError::forbidden("受控設備尚未部署"))?;
-    let operator = lookup_operator(&state, &mut tx, &body.token, body.source_ip).await?;
+    let operator = match lookup_operator(&state, &mut tx, &body.token, body.source_ip).await {
+        Ok(operator) => operator,
+        Err(error) => {
+            tracing::warn!(
+                target = %body.target,
+                source_ip = %body.source_ip,
+                via_websocket = body.via_websocket,
+                "managed operator validation denied"
+            );
+            return Err(error);
+        }
+    };
     if !eligible(&mut tx, operator.as_ref(), &device).await? {
         tracing::warn!(
             target = %body.target,
@@ -602,6 +615,13 @@ pub async fn core_authorize(
         .bind(if body.via_websocket { "websocket" } else { "native" })
         .execute(&mut *tx).await?;
     tx.commit().await?;
+    tracing::info!(
+        target = %body.target,
+        source_ip = %body.source_ip,
+        via_websocket = body.via_websocket,
+        controller = operator.as_ref().map(|user| user.id),
+        "managed connection authorization allowed"
+    );
     Ok(Json(
         json!({ "session_id": id, "target": device.guid, "permissions": permissions, "relay_host": relay_host,
                     "relay_uuid": body.relay_uuid,
