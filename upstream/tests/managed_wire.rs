@@ -3,7 +3,7 @@ use std::time::Duration;
 use hbb_common::futures_util::{SinkExt, StreamExt};
 use hbb_common::protobuf::{Message, UnknownValueRef};
 use hbb_common::rendezvous_proto::{
-    rendezvous_message::Union, FetchLocalAddr, KeyExchange, NatType, PunchHoleRequest,
+    rendezvous_message::Union, FetchLocalAddr, KeyExchange, NatType, PunchHole, PunchHoleRequest,
     PunchHoleSent, RegisterPk, RelayResponse, RendezvousMessage, RequestRelay,
 };
 use hbb_common::tcp::{new_listener, FramedStream};
@@ -223,6 +223,30 @@ fn punch_request(token: &str, license: &str) -> RendezvousMessage {
     packet
 }
 
+async fn authorized_ws_punch(
+    stream: &mut WsStream,
+    registered: &UdpSocket,
+    operator: &str,
+    license: &str,
+    controller: &str,
+) -> ResultType<PunchHole> {
+    ws_send(stream, &punch_request(operator, license)).await?;
+    let reply = tokio::select! {
+        reply = udp_reply(registered) => reply?,
+        denial = ws_read(stream) => {
+            let denial = denial?;
+            hbb_common::bail!(
+                "authorized websocket {controller} punch was denied: {:?}",
+                denial.punch_hole_response()
+            );
+        }
+    };
+    let Some(Union::PunchHole(punch)) = reply.union else {
+        hbb_common::bail!("expected the authorized websocket {controller} punch response");
+    };
+    Ok(punch)
+}
+
 async fn check_websocket(
     http: &reqwest::Client,
     server_key: &sign::PublicKey,
@@ -323,35 +347,8 @@ async fn check_websocket(
     // but pair each request with its UDP reply before sending the next one.
     // The target shares one UDP socket, so replies to concurrent requests can
     // arrive in either order and cannot identify which WebSocket they belong to.
-    ws_send(&mut web_a, &punch_request(operator, license)).await?;
-    let first = tokio::select! {
-        reply = udp_reply(registered) => reply?,
-        denial = ws_read(&mut web_a) => {
-            let denial = denial?;
-            return Err(hbb_common::anyhow::anyhow!(
-                "authorized websocket punch was denied: {:?}",
-                denial.punch_hole_response()
-            ));
-        }
-    };
-    let Some(Union::PunchHole(punch_a)) = first.union else {
-        hbb_common::bail!("expected the first authorized websocket punch response");
-    };
-
-    ws_send(&mut web_b, &punch_request(operator, license)).await?;
-    let second = tokio::select! {
-        reply = udp_reply(registered) => reply?,
-        denial = ws_read(&mut web_b) => {
-            let denial = denial?;
-            return Err(hbb_common::anyhow::anyhow!(
-                "second authorized websocket punch was denied: {:?}",
-                denial.punch_hole_response()
-            ));
-        }
-    };
-    let Some(Union::PunchHole(punch_b)) = second.union else {
-        hbb_common::bail!("expected the second authorized websocket punch response");
-    };
+    let punch_a = authorized_ws_punch(&mut web_a, registered, operator, license, "A").await?;
+    let punch_b = authorized_ws_punch(&mut web_b, registered, operator, license, "B").await?;
     for punch in [&punch_a, &punch_b] {
         assert_eq!(permit(punch, server_key)["kind"], "punch");
         assert_eq!(punch.nat_type.enum_value(), Ok(NatType::SYMMETRIC));
@@ -366,7 +363,6 @@ async fn check_websocket(
         "simultaneous web controllers must not share a rendezvous address"
     );
     let session = permit(&punch_a, server_key)["id"].clone();
-    drop(web_b);
 
     // The controlled device answers with its signed relay-link proof; the
     // reply must reach the matching web controller only.
@@ -389,12 +385,27 @@ async fn check_websocket(
     );
     packet.set_relay_response(reply);
     target.send(&packet).await?;
-    let relay_response = ws_read(&mut web_a).await.map_err(|error| {
-        hbb_common::anyhow::anyhow!(
-            "web controller A did not receive the relay response: {error:#}"
-        )
-    })?;
+    let relay_response = tokio::select! {
+        response = ws_read(&mut web_a) => response.map_err(|error| {
+            hbb_common::anyhow::anyhow!(
+                "web controller A did not receive the relay response: {error:#}"
+            )
+        })?,
+        response = ws_read(&mut web_b) => {
+            let response = response?;
+            hbb_common::bail!(
+                "web controller B received controller A's relay response: {:?}",
+                response.relay_response().uuid
+            );
+        }
+    };
     assert_eq!(relay_response.relay_response().uuid, relay_id);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), web_b.next())
+            .await
+            .is_err(),
+        "web controller B must not receive controller A's relay response"
+    );
     assert!(matches!(
         read(&mut target).await?.union,
         Some(Union::RelayResponse(_))
