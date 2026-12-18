@@ -23,6 +23,20 @@ test('form changes preserve unknown historical settings and stored aliases', () 
   assert.equal('enable-clipboard' in saved, false);
 });
 
+test('unknown historical settings accept object-key reordering but reject value and array changes', () => {
+  const previous = parseSettings('{"legacy":{"z":1,"a":{"d":2,"c":3,"list":[1,2]}}}');
+  const reordered = parseSettings('{"legacy":{"a":{"list":[1,2],"c":3,"d":2},"z":1}}');
+  const changed = parseSettings('{"legacy":{"a":{"c":3,"d":4,"list":[1,2]},"z":1}}');
+  const changedNumberLexeme = parseSettings('{"legacy":{"a":{"c":3,"d":2.0,"list":[1,2]},"z":1}}');
+  const changedArrayOrder = parseSettings('{"legacy":{"a":{"c":3,"d":2,"list":[2,1]},"z":1}}');
+  assert.ok('entries' in previous && 'entries' in reordered && 'entries' in changed && 'entries' in changedNumberLexeme && 'entries' in changedArrayOrder);
+
+  assert.deepEqual(validateSettings(reordered.entries, previous.entries, options), new Map());
+  assert.match(validateSettings(changed.entries, previous.entries, options).get('legacy'), /不支援新增或修改/);
+  assert.match(validateSettings(changedNumberLexeme.entries, previous.entries, options).get('legacy'), /不支援新增或修改/);
+  assert.match(validateSettings(changedArrayOrder.entries, previous.entries, options).get('legacy'), /不支援新增或修改/);
+});
+
 test('typed controls reject invalid values and allow clearing a field', () => {
   const timeout = options.get('auto-disconnect-timeout');
   for (const value of [-1, 65536, 1.5, '1e2', '']) {

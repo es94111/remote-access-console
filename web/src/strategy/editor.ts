@@ -40,11 +40,40 @@ export function serializeSettings(entries: JsonEntries): string {
   return `{\n${[...entries].map(([key, { raw }]) => `  ${JSON.stringify(key)}: ${raw}`).join(',\n')}\n}`;
 }
 
-// String properties compare by decoded text; leave numeric lexemes intact to
-// avoid treating two different historical integers as equal after JS rounding.
+// Canonicalize object key order and string escapes while preserving number
+// lexemes, so harmless formatting edits don't turn into historical value edits.
 function comparableSource(raw: string): string {
-  return [...raw.matchAll(jsonToken)].map(([token]) => token.startsWith('"')
-    ? JSON.stringify(JSON.parse(token)) : token).join(' ');
+  const tokens = [...raw.matchAll(jsonToken)].map(([token]) => token);
+  let index = 0;
+
+  const parse = (): string => {
+    const token = tokens[index++];
+    if (token === '[') {
+      const values: string[] = [];
+      while (tokens[index] !== ']') {
+        values.push(parse());
+        if (tokens[index] === ',') index++;
+      }
+      index++;
+      return JSON.stringify(['array', values]);
+    }
+    if (token === '{') {
+      const properties: Array<[string, string]> = [];
+      while (tokens[index] !== '}') {
+        const key = JSON.parse(tokens[index++]);
+        index++; // colon
+        properties.push([key, parse()]);
+        if (tokens[index] === ',') index++;
+      }
+      index++;
+      properties.sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0);
+      return JSON.stringify(['object', properties]);
+    }
+    if (token.startsWith('"')) return JSON.stringify(['string', JSON.parse(token)]);
+    return JSON.stringify(['primitive', token]);
+  };
+
+  return parse();
 }
 
 const rustTrim = (text: string) => text.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '');
