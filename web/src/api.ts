@@ -590,6 +590,9 @@ export const api = {
   listStrategies() {
     return request<Strategy[]>('/admin/strategies');
   },
+  getStrategyCatalog() {
+    return request<unknown>('/admin/strategies/catalog', { signal: AbortSignal.timeout(5000) });
+  },
   createStrategy(body: { name: string; enabled?: boolean; settings?: string }) {
     return request<{ guid: string }>('/admin/strategies', { method: 'POST', body: JSON.stringify(body) });
   },

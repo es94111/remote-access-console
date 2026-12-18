@@ -1649,6 +1649,80 @@ async fn identity_provider_settings_roundtrip() {
 
 /// 策略與控制角色可建立、更新、指派並查詢。
 #[tokio::test]
+async fn strategy_catalog_validates_writes_and_preserves_historical_settings() {
+    let app = test_app().await;
+    let admin = get_admin_token(&app).await;
+    let path = "/api/admin/strategies";
+    let (status, catalog) = get_json(&app, &format!("{path}/catalog"), Some(&admin)).await;
+    assert_eq!(status, StatusCode::OK, "{catalog}");
+    assert_eq!(catalog["version"], 2);
+    assert_eq!(catalog["options"].as_array().unwrap().len(), 25);
+
+    let (status, error) = post_json(
+        &app,
+        path,
+        Some(&admin),
+        json!({
+            "name": "Office", "settings": "{\"enable-audio\":42}"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert!(error["error"].as_str().unwrap().contains("enable-audio"));
+
+    let settings = r#"{"enable-audio":false,"allow-clipboard":"N","auto-disconnect-timeout":10,"id-whitelist":"office*","access-mode":"custom","approve-mode":"password-click","verification-method":"use-both-passwords","temporary-password-length":"8","enable-lan-discovery":true,"direct-server":false,"direct-access-port":21118,"whitelist":"192.168.1.0/24,2001:db8::1"}"#;
+    let (status, strategy) = post_json(
+        &app,
+        path,
+        Some(&admin),
+        json!({
+            "name": "Office", "enabled": true, "settings": settings
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{strategy}");
+    let guid = strategy["guid"].as_str().unwrap();
+    let url = format!("{path}/{guid}");
+    let (_, list) = get_json(&app, path, Some(&admin)).await;
+    assert_eq!(list[0]["settings"], settings);
+
+    let pool = sqlx::MySqlPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    let historical = r#"{"old-unlisted-setting":"saved","enable-audio":false}"#;
+    sqlx::query("UPDATE strategies SET settings = ? WHERE guid = ?")
+        .bind(historical)
+        .bind(guid)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (_, list) = get_json(&app, path, Some(&admin)).await;
+    assert_eq!(list[0]["settings"], historical);
+
+    let (status, body) = put_json(&app, &url, Some(&admin), json!({"enabled": false})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, list) = get_json(&app, path, Some(&admin)).await;
+    assert_eq!(list[0]["settings"], historical);
+    assert_eq!(list[0]["enabled"], false);
+
+    let changed = r#"{"old-unlisted-setting":"saved","enable-audio":true}"#;
+    let (status, body) = put_json(&app, &url, Some(&admin), json!({"settings": changed})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for invalid in [
+        r#"{"auto-disconnect-timeout":65536}"#,
+        r#"{"temporary-password-length":"7"}"#,
+        r#"{"direct-access-port":65536}"#,
+        r#"{"whitelist":"192.168.1.0/99"}"#,
+        r#"{"old-unlisted-setting":"edited"}"#,
+    ] {
+        let (status, body) = put_json(&app, &url, Some(&admin), json!({"settings": invalid})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+    let (_, list) = get_json(&app, path, Some(&admin)).await;
+    assert_eq!(list[0]["settings"], changed);
+}
+
+#[tokio::test]
 async fn strategies_and_control_roles_crud() {
     let app = test_app().await;
     let admin = get_admin_token(&app).await;
@@ -4527,7 +4601,7 @@ async fn managed_enrollment_strategy_and_disconnect() {
     assert_eq!(permit["permissions"]["clipboard"], "disabled");
 
     let (status, strategy) = post_json(&app, "/api/admin/strategies", Some(&admin),
-        json!({"name":"ManagedClipboard","settings":"{\"allow-clipboard\":false,\"enable-record-session\":false,\"api-server\":\"ignored\"}","enabled":true})).await;
+        json!({"name":"ManagedClipboard","settings":"{\"allow-clipboard\":false,\"enable-record-session\":false}","enabled":true})).await;
     assert_eq!(status, StatusCode::OK, "{strategy}");
     let strategy = strategy["guid"].as_str().unwrap();
     assert_eq!(

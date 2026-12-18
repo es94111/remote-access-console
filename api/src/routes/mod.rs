@@ -27,6 +27,7 @@ mod contract_tests;
 pub mod managed;
 mod oidc_login;
 pub mod recordings;
+mod strategy_catalog;
 
 use axum::extract::{FromRef, FromRequestParts};
 use axum::http::request::Parts;

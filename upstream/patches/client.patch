@@ -392,6 +392,14 @@ index 0000000..fb64c6b
 +        "enable-block-input",
 +        "allow-auto-record-incoming",
 +        "id-whitelist",
++        "access-mode",
++        "approve-mode",
++        "verification-method",
++        "temporary-password-length",
++        "enable-lan-discovery",
++        "direct-server",
++        "direct-access-port",
++        "whitelist",
 +    ];
 +    let mut strategy: StrategyState =
 +        serde_json::from_str(&LocalConfig::get_option("managed-strategy")).unwrap_or_default();
