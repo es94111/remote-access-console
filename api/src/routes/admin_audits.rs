@@ -22,6 +22,7 @@ pub struct QueryParams {
     pub device: Option<String>,
     pub operator: Option<String>,
     pub source_ip: Option<String>,
+    pub trust_level: Option<String>,
     pub primary_auth: Option<i16>,
     pub connection_state: Option<String>,
 }
@@ -47,6 +48,8 @@ pub struct AuditLogOut {
     pub source_device: Option<String>,
     pub target_device: Option<String>,
     pub source_ip: Option<String>,
+    pub reporter_ip: Option<String>,
+    pub trust_level: String,
     pub primary_auth: Option<i16>,
     pub two_factor: Option<i16>,
     pub connection_state: Option<String>,
@@ -78,6 +81,17 @@ pub(crate) async fn load_audits(
     if !["conn", "file", "alarm", "console"].contains(&kind) {
         return Err(ApiError::bad_request("未知的日誌類型"));
     }
+    if q.trust_level.as_deref().is_some_and(|level| {
+        ![
+            "managed_signed",
+            "authenticated",
+            "unverified",
+            "quarantined",
+        ]
+        .contains(&level)
+    }) {
+        return Err(ApiError::bad_request("未知的審計信任等級"));
+    }
     let scope = super::load_scope(&state.pool, session.sub, session.is_admin).await;
     let mut sql = QueryBuilder::<MySql>::new(
         "SELECT a.id, DATE_FORMAT(a.created_at, '%Y-%m-%dT%H:%i:%s') AS created_at,
@@ -85,7 +99,8 @@ pub(crate) async fn load_audits(
                 COALESCE(NULLIF(u.display_name, ''), u.name) AS user_name,
                 COALESCE(a.device_name_snapshot, NULLIF(d.name, '')) AS device_name,
                 a.controller_name, a.source_device, COALESCE(a.target_device, d.guid) AS target_device,
-                a.source_ip, a.primary_auth, a.two_factor, a.connection_state, a.connection_ref
+                a.source_ip, a.reporter_ip, a.trust_level,
+                a.primary_auth, a.two_factor, a.connection_state, a.connection_ref
          FROM audit_logs a LEFT JOIN users u ON u.id = a.user_id
          LEFT JOIN devices d ON d.id = a.device_id WHERE a.kind = ",
     );
@@ -136,6 +151,14 @@ pub(crate) async fn load_audits(
             .parse()
             .map_err(|_| ApiError::bad_request("來源 IP 格式無效"))?;
         sql.push(" AND a.source_ip = ").push_bind(ip.to_string());
+    }
+    if let Some(level) = q
+        .trust_level
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        sql.push(" AND a.trust_level = ").push_bind(level);
     }
     if let Some(auth) = q.primary_auth {
         sql.push(" AND a.primary_auth = ").push_bind(auth);
@@ -207,7 +230,7 @@ pub async fn export_csv(
     session.require_perm(&state.pool, "audits:export").await?;
     let logs = load_audits(&state, &session, &kind, &q.0, 1000, 1000).await?;
     let mut csv = String::from(
-        "id,created_at,user_id,user_name,device_id,device_name,kind,action,detail,note,controller_name,source_device,target_device,source_ip,primary_auth,two_factor,connection_state,connection_ref\n",
+        "id,created_at,user_id,user_name,device_id,device_name,kind,action,detail,note,controller_name,source_device,target_device,source_ip,reporter_ip,trust_level,primary_auth,two_factor,connection_state,connection_ref\n",
     );
     for log in logs {
         let fields = [
@@ -225,6 +248,8 @@ pub async fn export_csv(
             log.source_device.unwrap_or_default(),
             log.target_device.unwrap_or_default(),
             log.source_ip.unwrap_or_default(),
+            log.reporter_ip.unwrap_or_default(),
+            log.trust_level,
             log.primary_auth.map(|v| v.to_string()).unwrap_or_default(),
             log.two_factor.map(|v| v.to_string()).unwrap_or_default(),
             log.connection_state.unwrap_or_default(),

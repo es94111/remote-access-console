@@ -158,7 +158,7 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 
 ### 5. 自訂用戶端設定與部署封裝
 
-管理後台「設定 → 自訂用戶端設定與部署封裝」會在產生時優先讀取目前伺服器的設定；只有偵測結果不正確時，管理員才需要展開手動覆寫。跨平台部署封裝內容包含：
+管理後台「設定 → 自訂用戶端設定與部署封裝」會在產生時優先讀取目前伺服器的設定；只有偵測結果不正確時，管理員才需要展開手動覆寫。讀取設定、產製封裝與 Windows 安裝包，以及下載 `/api/client-config` 均需 `client-bundle:generate` 權限；原有只有 `settings:view` 的委派角色需由管理員另行授予此權限。非管理員即使持有產製權限，也不能手動覆寫 ID、Relay、API 伺服器或 hbbs key。跨平台部署封裝內容包含：
 
 - `config.json` 與可匯入的伺服器配置字串。
 - Windows、Linux、macOS 的設定套用指令。
@@ -276,7 +276,9 @@ npm run build # 產出 dist/
 - 在「使用者」頁指派角色給使用者。
 - 非管理員登入後台後，側欄只顯示其有權限的頁面；無權限的 API 呼叫回 `403`。
 
-常用權限鍵：`dashboard:view`、`users:list`、`users:create`、`users:delete`、`users:enable_disable`、`users:update_group`、`users:update_role`、`users:force_logout`、`users:manage_2fa`、`users:edit`、`users:invite`、`users:assign_control_role`、`devices:list`、`devices:delete`、`devices:enable_disable`、`devices:update_group`、`logs:view`、`audits:export`、`api-tokens:manage`、`ab:list`、`ab:share`、`groups:list`、`groups:create`、`groups:delete`、`groups:update`、`roles:list`、`roles:create`、`roles:update`、`roles:delete`、`strategies:list`、`strategies:create`、`strategies:update`、`strategies:delete`、`control-roles:list`、`control-roles:edit`、`oidc:view`、`oidc:update`、`saml:view`、`saml:update`、`ldap:view`、`ldap:update`、`alerts:manage`、`settings:view`、`settings:update`。
+常用權限鍵：`dashboard:view`、`users:list`、`users:create`、`users:delete`、`users:enable_disable`、`users:update_group`、`users:update_role`、`users:force_logout`、`users:manage_2fa`、`users:edit`、`users:invite`、`users:assign_control_role`、`devices:list`、`devices:delete`、`devices:enable_disable`、`devices:update_group`、`logs:view`、`audits:export`、`api-tokens:manage`、`ab:list`、`ab:share`、`groups:list`、`groups:create`、`groups:delete`、`groups:update`、`roles:list`、`roles:create`、`roles:update`、`roles:delete`、`strategies:list`、`strategies:create`、`strategies:update`、`strategies:delete`、`control-roles:list`、`control-roles:edit`、`oidc:view`、`oidc:update`、`saml:view`、`saml:update`、`ldap:view`、`ldap:update`、`alerts:manage`、`settings:view`、`settings:update`、`client-bundle:generate`。
+
+品牌、Relay 清單、GeoIP 更新及 hbbs 公開金鑰的變更只允許真管理員執行；`settings:update` 或 `settings:relay_geo` 等委派權限不會繞過這項限制。
 
 ### 強制登出
 
@@ -320,7 +322,11 @@ npm run build # 產出 dist/
 
 **使用方式**：呼叫 `GET /api/audits/query?kind=conn&limit=50` 並在 Header 帶 `X-API-Token: <明文 token>`。Token 一律經 Header 傳遞，**不要放在 URL query string**，以免洩漏到 Web server access log、瀏覽器歷史或 Referrer。
 
-**安全說明**：審計上傳端點（`/api/audit/conn|file|alarm|console`）與設備心跳端點（`/api/heartbeat`、`/api/sysinfo`）刻意不做 JWT 驗證，以相容官方用戶端由背景服務無 token 上傳的協定。這表示任何能連到 API 的人都可以寫入審計日誌或註冊虛假設備；此類請求應透過防火牆或 reverse proxy 限制來源。
+**安全說明**：審計上傳端點（`/api/audit/conn|file|alarm|console`）與設備心跳端點（`/api/heartbeat`、`/api/sysinfo`）刻意不做 JWT 驗證，以相容官方用戶端由背景服務無 token 上傳的協定。未認證上報的 ID 會先彙整到待核准 sightings，不會直接建立設備；管理員可由 `GET /api/admin/device-sightings` 檢視，再以 `POST /api/admin/device-sightings/{guid}/approve` 核准。已知設備若回報 UUID 不符，預設 `uuid_binding_enforce=true` 會隔離且不更新設備；設為 `false` 時會記錄告警並允許更新名稱、OS、平台與在線時間，但不會重綁可信 UUID，也不會覆寫觀測到的 TCP IP。此開關不會放寬登入時的設備擁有者搶占防護。
+
+待核准 sightings 有保留上限：每個上報來源 IP 最多 1,000 個活躍 GUID，全表最多 10,000 列。超過上限的新 GUID 會靜默略過以維持舊版用戶端相容；30 日內同一 GUID 與來源 IP 的既有列仍會聚合更新。超過 30 日的舊 pair 會在配額鎖內清除，再重新檢查名額。每次收到新 GUID 時，系統最多清除 1,000 列過期紀錄；積存更多時會隨後續新上報逐批清理。
+
+審計資料另有 `trust_level` 與 `reporter_ip`：`unverified` 是未驗證用戶端上報，`managed_signed` 是受管端 Ed25519 簽章事件，`authenticated` 是經驗證的請求或可信後端內部維護操作，`quarantined` 是隔離中的事件。`reporter_ip` 由 API 根據 TCP 連線與設定的受信任代理鏈推導；`source_ip` 則是事件 body 中由用戶端宣稱的 IP，不能當作真實上報來源。管理端審計清單、API Token 查詢及 CSV 匯出會提供這些欄位，並可用 `?trust_level=unverified` 篩選；儀表板統計與近期活動預設排除 `quarantined`。舊資料升級後以 `unverified` 標記，`reporter_ip` 保持空值。
 
 ### 主控台日誌與個人日誌範圍
 

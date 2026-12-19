@@ -9,7 +9,9 @@
 //! 用戶端 `decode()` 與 `--config`（src/custom_server.rs `get_custom_server_from_string`）
 //! 皆可解析此格式（未簽章 JSON 直接可用）。
 
+use std::future::Future;
 use std::io::{Cursor, Write};
+use std::pin::Pin;
 use std::time::Duration;
 
 use axum::extract::State;
@@ -96,7 +98,13 @@ pub async fn get_client_config(
     State(state): State<AppState>,
     user: ConsoleUser,
 ) -> Result<Json<ClientConfigOut>, ApiError> {
-    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "settings:view").await?;
+    let _ = require_perm(
+        &state.pool,
+        user.0.sub,
+        user.0.is_admin,
+        "client-bundle:generate",
+    )
+    .await?;
     let (config, relay_host) = build_client_config(&state, "", "").await?;
     let key = hbbs_public_key(&state).await;
     let id_server = config["custom-rendezvous-server"]
@@ -126,7 +134,16 @@ pub async fn generate_client_bundle(
     user: ConsoleUser,
     Json(body): Json<ClientBundleReq>,
 ) -> Result<Response, ApiError> {
-    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "settings:view").await?;
+    let _ = require_perm(
+        &state.pool,
+        user.0.sub,
+        user.0.is_admin,
+        "client-bundle:generate",
+    )
+    .await?;
+    if has_manual_connection_value(&body) {
+        super::admin_settings::require_admin(&user)?;
+    }
     let resolved = resolve_client_bundle(&state, &body).await?;
     let package = build_client_bundle(
         &resolved.app_name,
@@ -144,12 +161,8 @@ pub async fn generate_client_bundle(
         user.0.sub,
         "settings_client_bundle",
         &format!(
-            "產生用戶端部署封裝（{}）",
-            if resolved.app_name.is_empty() {
-                "預設名稱"
-            } else {
-                &resolved.app_name
-            }
+            "產生用戶端部署封裝摘要：{}",
+            bundle_audit_summary(&resolved, &body)
         ),
     )
     .await;
@@ -179,9 +192,18 @@ pub async fn generate_windows_installer_bundle(
     user: ConsoleUser,
     Json(body): Json<ClientBundleReq>,
 ) -> Result<Response, ApiError> {
-    let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "settings:view").await?;
+    let _ = require_perm(
+        &state.pool,
+        user.0.sub,
+        user.0.is_admin,
+        "client-bundle:generate",
+    )
+    .await?;
+    if has_manual_connection_value(&body) {
+        super::admin_settings::require_admin(&user)?;
+    }
     let resolved = resolve_client_bundle(&state, &body).await?;
-    let installer = download_official_windows_installer().await?;
+    let installer = state.windows_installer_provider.download().await?;
     let package = build_windows_installer_bundle(
         &resolved.app_name,
         &resolved.config,
@@ -199,13 +221,9 @@ pub async fn generate_windows_installer_bundle(
         user.0.sub,
         "settings_client_windows_installer",
         &format!(
-            "產生 Windows 一鍵安裝包（{}，RustDesk {} x64）",
-            if resolved.app_name.is_empty() {
-                "預設名稱"
-            } else {
-                &resolved.app_name
-            },
-            installer.version
+            "產生 Windows 一鍵安裝包（RustDesk {} x64），摘要：{}",
+            installer.version,
+            bundle_audit_summary(&resolved, &body)
         ),
     )
     .await;
@@ -230,6 +248,49 @@ struct ResolvedClientBundle {
     app_name: String,
     config: Value,
     config_string: String,
+}
+
+/// 紀錄產製目標與覆寫欄位；只保留主機與埠，不記 key、URL 路徑、查詢參數或帳密。
+fn bundle_audit_summary(resolved: &ResolvedClientBundle, body: &ClientBundleReq) -> String {
+    let api_server = resolved.config["api-server"].as_str().unwrap_or_default();
+    let api_host = reqwest::Url::parse(api_server)
+        .ok()
+        .and_then(|url| {
+            let host = url.host_str()?.to_string();
+            Some(match url.port() {
+                Some(port) => format!("{host}:{port}"),
+                None => host,
+            })
+        })
+        .unwrap_or_else(|| "<invalid>".to_string());
+    let target_addresses = |value: &str| {
+        value
+            .split(',')
+            .filter_map(|address| {
+                let url = reqwest::Url::parse(&format!("tcp://{}", address.trim())).ok()?;
+                let host = url.host_str()?;
+                Some(match url.port() {
+                    Some(port) => format!("{host}:{port}"),
+                    None => host.to_string(),
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    json!({
+        "app_name": resolved.app_name,
+        "target": {
+            "id_servers": target_addresses(resolved.config["custom-rendezvous-server"].as_str().unwrap_or_default()),
+            "relay_servers": target_addresses(resolved.config["relay-server"].as_str().unwrap_or_default()),
+            "api_host": api_host,
+        },
+        "overrides": {
+            "id_server": !body.id_server.trim().is_empty(),
+            "relay_server": !body.relay_server.trim().is_empty(),
+            "api_server": !body.api_server.trim().is_empty(),
+            "hbbs_key": !body.hbbs_key.trim().is_empty(),
+        },
+    })
+    .to_string()
 }
 
 async fn resolve_client_bundle(
@@ -379,12 +440,31 @@ fn package_slug(app_name: &str) -> String {
     }
 }
 
-struct OfficialWindowsInstaller {
-    version: &'static str,
-    filename: &'static str,
-    source_url: &'static str,
-    sha256: &'static str,
-    bytes: Vec<u8>,
+pub struct OfficialWindowsInstaller {
+    pub version: &'static str,
+    pub filename: &'static str,
+    pub source_url: &'static str,
+    pub sha256: &'static str,
+    pub bytes: Vec<u8>,
+}
+
+/// 取得已固定版本並完成摘要驗證的官方 MSI。
+pub trait WindowsInstallerProvider: Send + Sync {
+    fn download<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<OfficialWindowsInstaller, ApiError>> + Send + 'a>>;
+}
+
+/// 正式環境只從釘選的 GitHub Release 下載並驗證 Windows MSI。
+#[derive(Default)]
+pub struct NetworkWindowsInstallerProvider;
+
+impl WindowsInstallerProvider for NetworkWindowsInstallerProvider {
+    fn download<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<OfficialWindowsInstaller, ApiError>> + Send + 'a>> {
+        Box::pin(download_official_windows_installer())
+    }
 }
 
 /// 下載官方發行檔並比對釘選的 SHA-256。使用者輸入完全不參與 URL，因此這不是 proxy
@@ -837,6 +917,7 @@ pub async fn set_hbbs_key(
     Json(body): Json<SetHbbsKeyReq>,
 ) -> Result<Json<Value>, ApiError> {
     let _ = require_perm(&state.pool, user.0.sub, user.0.is_admin, "settings:update").await?;
+    super::admin_settings::require_admin(&user)?;
     let key = body.hbbs_key.trim().to_string();
     set_setting(&state.pool, "hbbs_public_key", &key).await?;
     super::log_console(

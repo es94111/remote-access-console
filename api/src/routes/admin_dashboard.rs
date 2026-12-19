@@ -68,14 +68,16 @@ pub async fn stats(
         let abs: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM address_books")
             .fetch_one(&state.pool)
             .await?;
-        let audits: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM audit_logs")
-            .fetch_one(&state.pool)
-            .await?;
+        let audits: (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM audit_logs WHERE trust_level <> 'quarantined'")
+                .fetch_one(&state.pool)
+                .await?;
 
         // 近期連線審計（最近 10 筆）
         let recent = sqlx::query_as::<_, (i64, String, String, String, Option<String>)>(
             "SELECT id, DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%s') AS created_at,
-                    kind, action, detail FROM audit_logs ORDER BY id DESC LIMIT 10",
+                    kind, action, detail FROM audit_logs
+             WHERE trust_level <> 'quarantined' ORDER BY id DESC LIMIT 10",
         )
         .fetch_all(&state.pool)
         .await?;
@@ -161,8 +163,10 @@ pub async fn stats(
     .await?;
 
     // 審計數 / 近期審計：與 list_audits 相同的範圍（自己 + 自己範圍內設備）。
-    let audit_where =
-        format!("a.user_id = ? OR a.device_id IN (SELECT id FROM devices WHERE {dev_cond})");
+    let audit_where = format!(
+        "(a.user_id = ? OR a.device_id IN (SELECT id FROM devices WHERE {dev_cond}))
+         AND a.trust_level <> 'quarantined'"
+    );
     let audits: (i64,) = {
         let sql = format!("SELECT COUNT(*) FROM audit_logs a WHERE {audit_where}");
         let mut q = sqlx::query_as::<_, (i64,)>(sqlx::AssertSqlSafe(sql)).bind(me);

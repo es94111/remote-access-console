@@ -196,6 +196,9 @@ pub async fn login(
     ClientIp(ip): ClientIp,
     Json(body): Json<LoginRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    if body.uuid.len() > 128 || body.uuid.chars().any(char::is_control) {
+        return Err(ApiError::bad_request("設備 UUID 格式無效"));
+    }
     match body.r#type.as_str() {
         "oauth" => {
             // 用戶端若要求 oauth 登入，應走 /api/oauth/redirect → IdP → /api/oauth/callback。
@@ -291,7 +294,7 @@ pub async fn login(
         }
     }
 
-    login_response(&state, user, &body, None).await
+    login_response(&state, user, &body, None, &ip).await
 }
 
 async fn login_response(
@@ -299,7 +302,11 @@ async fn login_response(
     user: User,
     body: &LoginRequest,
     sso_reauth_until: Option<i64>,
+    reporter_ip: &str,
 ) -> Result<Json<Value>, ApiError> {
+    if body.uuid.len() > 128 || body.uuid.chars().any(char::is_control) {
+        return Err(ApiError::bad_request("設備 UUID 格式無效"));
+    }
     // R3-A1：SSO 續接（SAML MFA 挑戰）完成時，呼叫端傳入 Some(now+300)，
     // 使 SAML-only 使用者也能以新鮮 IdP/TOTP 證明做 step-up（見 admin_me
     // reauthenticate 的 SSO-only 例外）。密碼登入一律傳 None。
@@ -313,7 +320,7 @@ async fn login_response(
     )?;
 
     // 登記設備
-    register_device(state, &user, body).await;
+    register_device(state, &user, body, reporter_ip).await;
 
     let resp = LoginResponse {
         access_token: token,
@@ -526,7 +533,7 @@ async fn email_code_login(
         return Err(invalid_code());
     }
 
-    login_response(state, user, body, None).await
+    login_response(state, user, body, None, ip).await
 }
 
 /// 用戶端完成密碼驗證後，以同一設備的短效 challenge 續接第二因素。
@@ -609,7 +616,7 @@ async fn tfa_continuation_login(
     } else {
         None
     };
-    login_response(state, user, body, sso_reauth_until).await
+    login_response(state, user, body, sso_reauth_until, ip).await
 }
 
 // ---------- 登出 ----------
@@ -768,69 +775,15 @@ pub async fn ab_set(
 /// 我們用它更新設備的 last_online，作為「線上設備」的判斷依據。
 ///
 /// 注意：官方用戶端的心跳**不帶 Bearer token**（與審計上傳一樣由背景服務送出），
-/// 因此此端點刻意不做 JWT 驗證，僅以 body 內的設備 id/uuid 對應設備。
-/// 設備擁有者仍由登入流程的 register_device 設定，此處不會改寫既有的擁有者；
-/// 心跳 body 不含 name，故名稱只在首次建立時以 guid 暫代，之後由登入流程補上。
-/// 設備是否已被管理端停用（status=0）。停用設備不回寫 last_online，
-/// 避免停用後又因心跳/登入復活為在線狀態。
-async fn device_is_disabled(pool: &sqlx::MySqlPool, guid: &str) -> bool {
-    let row: Option<(i8,)> = sqlx::query_as("SELECT status FROM devices WHERE guid = ?")
-        .bind(guid)
-        .fetch_optional(pool)
-        .await
-        .unwrap_or(None);
-    matches!(row, Some((0,)))
-}
-
+/// 因此此端點刻意不做 JWT 驗證，只更新已登記設備的線上資訊；未知 ID 彙整為 sighting，
+/// 待管理員核准或經登入／部署流程正式建立。
 pub async fn heartbeat(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    let guid = body["id"].as_str().or_else(|| body["uuid"].as_str());
-    if let Some(guid) = guid {
-        // 停用設備：不更新 last_online / 不復活。協定上仍回成功避免用戶端重試。
-        if device_is_disabled(&state.pool, guid).await {
-            return Ok(Json(json!({})));
-        }
-        let os = body["os"].as_str().unwrap_or("").to_string();
-        let platform = body["platform"].as_str().unwrap_or("").to_string();
-        let name = body["name"].as_str().unwrap_or("").to_string();
-        let insert_name = if name.is_empty() {
-            guid.to_string()
-        } else {
-            name.clone()
-        };
-        let last_ip = if ip == "0.0.0.0" {
-            String::new()
-        } else {
-            ip.clone()
-        };
-        let _ = sqlx::query(
-            "INSERT INTO devices (guid, name, owner_user_id, os, platform, last_online, status, last_ip)
-             VALUES (?, ?, NULL, ?, ?, NOW(), 1, ?)
-             ON DUPLICATE KEY UPDATE
-                name = IF(? = '', name, ?),
-                os = IF(? = '', os, ?),
-                platform = IF(? = '', platform, ?),
-                last_online = NOW(),
-                last_ip = IF(? = '', last_ip, ?)",
-        )
-        .bind(guid)
-        .bind(&insert_name)
-        .bind(&os)
-        .bind(&platform)
-        .bind(&last_ip)
-        .bind(&name)
-        .bind(&name)
-        .bind(&os)
-        .bind(&os)
-        .bind(&platform)
-        .bind(&platform)
-        .bind(&last_ip)
-        .bind(&last_ip)
-        .execute(&state.pool)
-        .await;
+    if let Some(guid) = client_guid(&body) {
+        record_client_sighting(&state, guid, &body, &ip).await?;
     }
     Ok(Json(json!({})))
 }
@@ -842,52 +795,19 @@ pub async fn sysinfo(
     ClientIp(ip): ClientIp,
     Json(body): Json<Value>,
 ) -> Result<String, ApiError> {
-    let guid = body["id"].as_str().or_else(|| body["uuid"].as_str());
-    if let Some(guid) = guid {
-        // 停用設備：不更新 last_online、不復活。回傳成功字串維持協定。
-        if device_is_disabled(&state.pool, guid).await {
-            return Ok("SYSINFO_UPDATED".to_string());
-        }
-        let os = body["os"].as_str().unwrap_or("").to_string();
-        let platform = body["platform"].as_str().unwrap_or("").to_string();
-        let name = body["name"].as_str().unwrap_or("").to_string();
-        let insert_name = if name.is_empty() {
-            guid.to_string()
-        } else {
-            name.clone()
-        };
-        let last_ip = if ip == "0.0.0.0" {
-            String::new()
-        } else {
-            ip.clone()
-        };
-        let _ = sqlx::query(
-            "INSERT INTO devices (guid, name, owner_user_id, os, platform, last_online, status, last_ip)
-             VALUES (?, ?, NULL, ?, ?, NOW(), 1, ?)
-             ON DUPLICATE KEY UPDATE
-                name = IF(? = '', name, ?),
-                os = IF(? = '', os, ?),
-                platform = IF(? = '', platform, ?),
-                last_online = NOW(),
-                last_ip = IF(? = '', last_ip, ?)",
-        )
-        .bind(guid)
-        .bind(&insert_name)
-        .bind(&os)
-        .bind(&platform)
-        .bind(&last_ip)
-        .bind(&name)
-        .bind(&name)
-        .bind(&os)
-        .bind(&os)
-        .bind(&platform)
-        .bind(&platform)
-        .bind(&last_ip)
-        .bind(&last_ip)
-        .execute(&state.pool)
-        .await;
+    if let Some(guid) = client_guid(&body) {
+        record_client_sighting(&state, guid, &body, &ip).await?;
     }
     Ok("SYSINFO_UPDATED".to_string())
+}
+
+/// RustDesk may send an empty `id` while `uuid` remains populated; follow the
+/// same id-first, non-empty fallback used by login registration.
+fn client_guid(body: &Value) -> Option<&str> {
+    body["id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .or_else(|| body["uuid"].as_str().filter(|uuid| !uuid.is_empty()))
 }
 
 /// 版本檢查。官方用戶端在決定是否上傳 sysinfo 前呼叫，同樣不帶 token，
@@ -895,6 +815,207 @@ pub async fn sysinfo(
 /// 回傳純文字版本字串（官方協定）。
 pub async fn sysinfo_ver(State(_state): State<AppState>) -> Result<String, ApiError> {
     Ok("1.0.0".to_string())
+}
+
+/// 未認證 client 上報只可更新已知設備的線上時間；新 ID 聚合到待核准區。
+async fn record_client_sighting(
+    state: &AppState,
+    guid: &str,
+    body: &Value,
+    ip: &str,
+) -> Result<(), ApiError> {
+    if guid.is_empty()
+        || guid.len() > 64
+        || !guid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+    {
+        return Err(ApiError::bad_request("設備 ID 格式無效"));
+    }
+    let field = |key: &str, max: usize| -> Result<String, ApiError> {
+        let value = body[key].as_str().unwrap_or("");
+        if value.chars().any(char::is_control) {
+            return Err(ApiError::bad_request("設備資訊含控制字元"));
+        }
+        Ok(value.chars().take(max).collect())
+    };
+    let name = field("name", 128)?;
+    let os = field("os", 64)?;
+    let platform = field("platform", 64)?;
+    let uuid = body["uuid"].as_str().unwrap_or("");
+    if uuid.len() > 128 || uuid.chars().any(char::is_control) {
+        return Err(ApiError::bad_request("設備 UUID 格式無效"));
+    }
+    let last_ip = if ip == "0.0.0.0" { "" } else { ip };
+    let current: Option<(i8, Option<String>)> =
+        sqlx::query_as("SELECT status, device_uuid FROM devices WHERE guid = ?")
+            .bind(guid)
+            .fetch_optional(&state.pool)
+            .await?;
+    let Some((status, bound_uuid)) = current else {
+        record_pending_sighting(state, guid, last_ip, &name, &os, &platform).await?;
+        return Ok(());
+    };
+    if status == 0 {
+        return Ok(());
+    }
+    let mismatch = bound_uuid
+        .as_deref()
+        .is_some_and(|bound| !uuid.is_empty() && bound != uuid);
+    if mismatch {
+        let _ = sqlx::query("INSERT INTO audit_logs (kind, action, detail, reporter_ip, trust_level) VALUES ('alarm', 'device_uuid_mismatch', ?, ?, 'quarantined')")
+            .bind(format!("guid={guid}; uuid mismatch" )).bind(last_ip).execute(&state.pool).await;
+        let enforce = super::admin_settings::get_setting(&state.pool, "uuid_binding_enforce")
+            .await
+            .and_then(|v| v.parse::<bool>().ok())
+            .unwrap_or(true);
+        if !enforce {
+            // Log-only mode preserves the previous metadata update behavior, but
+            // never rebinds the trusted UUID or replaces the observed TCP IP.
+            update_device_metadata_and_presence(state, guid, &name, &os, &platform).await?;
+        }
+        return Ok(());
+    }
+    // 空 UUID 是舊客戶端相容路徑：只記錄在線時間，不綁定，也不覆寫資料欄。
+    if bound_uuid
+        .as_deref()
+        .is_some_and(|bound| !uuid.is_empty() && bound == uuid)
+    {
+        update_device_metadata_and_presence(state, guid, &name, &os, &platform).await?;
+    } else {
+        sqlx::query("UPDATE devices SET last_online=NOW() WHERE guid=? AND status<>0")
+            .bind(guid)
+            .execute(&state.pool)
+            .await?;
+    }
+    Ok(())
+}
+
+async fn update_device_metadata_and_presence(
+    state: &AppState,
+    guid: &str,
+    name: &str,
+    os: &str,
+    platform: &str,
+) -> Result<(), ApiError> {
+    sqlx::query("UPDATE devices SET name=IF(?='',name,?), os=IF(?='',os,?), platform=IF(?='',platform,?), last_online=NOW() WHERE guid=? AND status<>0")
+        .bind(name)
+        .bind(name)
+        .bind(os)
+        .bind(os)
+        .bind(platform)
+        .bind(platform)
+        .bind(guid)
+        .execute(&state.pool)
+        .await?;
+    Ok(())
+}
+
+/// Aggregate known reporter/GUID pairs without admission locking. New pairs
+/// are serialized through the guard row so concurrent requests cannot exceed
+/// either retention cap.
+const DEVICE_SIGHTING_PER_REPORTER_LIMIT: i64 = 1_000;
+const DEVICE_SIGHTING_TOTAL_LIMIT: i64 = 10_000;
+const DEVICE_SIGHTING_CLEANUP_BATCH: i64 = 1_000;
+
+async fn update_existing_sighting<'e, E>(
+    executor: E,
+    guid: &'e str,
+    reporter_ip: &'e str,
+    name: &'e str,
+    os: &'e str,
+    platform: &'e str,
+) -> Result<bool, ApiError>
+where
+    E: sqlx::Executor<'e, Database = sqlx::MySql>,
+{
+    let updated = sqlx::query(
+        "UPDATE device_sightings SET name=IF(?='',name,?), os=IF(?='',os,?),
+         platform=IF(?='',platform,?), last_seen=NOW(), count=count+1
+         WHERE guid=? AND reporter_ip=?
+         AND last_seen >= DATE_SUB(NOW(), INTERVAL ? DAY)",
+    )
+    .bind(name)
+    .bind(name)
+    .bind(os)
+    .bind(os)
+    .bind(platform)
+    .bind(platform)
+    .bind(guid)
+    .bind(reporter_ip)
+    .bind(super::DEVICE_SIGHTING_RETENTION_DAYS)
+    .execute(executor)
+    .await?;
+    Ok(updated.rows_affected() > 0)
+}
+
+async fn record_pending_sighting(
+    state: &AppState,
+    guid: &str,
+    reporter_ip: &str,
+    name: &str,
+    os: &str,
+    platform: &str,
+) -> Result<(), ApiError> {
+    if update_existing_sighting(&state.pool, guid, reporter_ip, name, os, platform).await? {
+        return Ok(());
+    }
+
+    let mut tx = state.pool.begin().await?;
+    sqlx::query("SELECT id FROM device_sighting_admission_guard WHERE id=1 FOR UPDATE")
+        .fetch_one(&mut *tx)
+        .await?;
+    if update_existing_sighting(&mut *tx, guid, reporter_ip, name, os, platform).await? {
+        tx.commit().await?;
+        return Ok(());
+    }
+    // A stale row is not an active aggregate: remove it while holding the
+    // admission lock so it must pass the same caps as a brand-new GUID.
+    let stale_deleted = sqlx::query(
+        "DELETE FROM device_sightings WHERE guid=? AND reporter_ip=?
+         AND last_seen < DATE_SUB(NOW(), INTERVAL ? DAY)",
+    )
+    .bind(guid)
+    .bind(reporter_ip)
+    .bind(super::DEVICE_SIGHTING_RETENTION_DAYS)
+    .execute(&mut *tx)
+    .await?;
+    let cleanup_limit = DEVICE_SIGHTING_CLEANUP_BATCH - stale_deleted.rows_affected() as i64;
+    // Bounded cleanup keeps request cost predictable. Repeated new sightings
+    // continue draining expired rows in batches of at most 1,000.
+    sqlx::query(
+        "DELETE FROM device_sightings WHERE last_seen < DATE_SUB(NOW(), INTERVAL ? DAY)
+         ORDER BY last_seen LIMIT ?",
+    )
+    .bind(super::DEVICE_SIGHTING_RETENTION_DAYS)
+    .bind(cleanup_limit)
+    .execute(&mut *tx)
+    .await?;
+    let per_reporter: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM device_sightings WHERE reporter_ip=? AND last_seen >= DATE_SUB(NOW(), INTERVAL ? DAY)",
+    )
+    .bind(reporter_ip)
+    .bind(super::DEVICE_SIGHTING_RETENTION_DAYS)
+    .fetch_one(&mut *tx)
+    .await?;
+    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM device_sightings")
+        .fetch_one(&mut *tx)
+        .await?;
+    if per_reporter < DEVICE_SIGHTING_PER_REPORTER_LIMIT && total < DEVICE_SIGHTING_TOTAL_LIMIT {
+        sqlx::query(
+            "INSERT INTO device_sightings (guid, reporter_ip, name, os, platform)
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(guid)
+        .bind(reporter_ip)
+        .bind(name)
+        .bind(os)
+        .bind(platform)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 // ---------- 群組面板（新版 RustDesk 用戶端） ----------
@@ -1517,7 +1638,8 @@ pub async fn devices_deploy(
         preset.alias.clone()
     };
     let note = (!preset.note.is_empty()).then_some(preset.note.as_str());
-    let _ = sqlx::query(
+    let mut tx = state.pool.begin().await?;
+    sqlx::query(
         "INSERT INTO devices (guid, name, owner_user_id, platform, last_online, note, status)
          VALUES (?, ?, ?, 'deploy', NOW(), ?, 1)",
     )
@@ -1525,8 +1647,13 @@ pub async fn devices_deploy(
     .bind(&name)
     .bind(session.sub)
     .bind(note)
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await?;
+    sqlx::query("DELETE FROM device_sightings WHERE guid = ?")
+        .bind(&guid)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
     let _ = apply_deployment_preset(&state, session.sub, &guid, &preset).await;
 
     Ok(Json(json!({ "result": "OK" })))
@@ -1536,33 +1663,37 @@ pub async fn devices_deploy(
 
 pub async fn audit_conn(
     State(state): State<AppState>,
+    ClientIp(reporter_ip): ClientIp,
     Json(body): Json<Value>,
 ) -> Result<StatusCode, ApiError> {
-    insert_audit(&state, "conn", &body).await?;
+    insert_audit(&state, "conn", &body, &reporter_ip).await?;
     Ok(StatusCode::OK)
 }
 
 pub async fn audit_file(
     State(state): State<AppState>,
+    ClientIp(reporter_ip): ClientIp,
     Json(body): Json<Value>,
 ) -> Result<StatusCode, ApiError> {
-    insert_audit(&state, "file", &body).await?;
+    insert_audit(&state, "file", &body, &reporter_ip).await?;
     Ok(StatusCode::OK)
 }
 
 pub async fn audit_alarm(
     State(state): State<AppState>,
+    ClientIp(reporter_ip): ClientIp,
     Json(body): Json<Value>,
 ) -> Result<StatusCode, ApiError> {
-    insert_audit(&state, "alarm", &body).await?;
+    insert_audit(&state, "alarm", &body, &reporter_ip).await?;
     Ok(StatusCode::OK)
 }
 
 pub async fn audit_console(
     State(state): State<AppState>,
+    ClientIp(reporter_ip): ClientIp,
     Json(body): Json<Value>,
 ) -> Result<StatusCode, ApiError> {
-    insert_audit(&state, "console", &body).await?;
+    insert_audit(&state, "console", &body, &reporter_ip).await?;
     Ok(StatusCode::OK)
 }
 
@@ -1783,13 +1914,19 @@ mod client_config_tests {
 
 /// 產生用戶端設定（config.json 內容）。
 /// 提供給後台「自訂用戶端」一鍵下載，替代手動填寫 ID 伺服器 / Relay / Key。
-/// 管理員需要 settings:view 權限。
+/// 需要 client-bundle:generate 權限；輸出的主機摘要寫入審計，不記錄公開金鑰。
 pub async fn client_config(
     State(state): State<AppState>,
     user: super::ConsoleUser,
     Query(query): Query<ClientConfigQuery>,
 ) -> Result<axum::response::Response, ApiError> {
-    let _ = super::require_perm(&state.pool, user.0.sub, user.0.is_admin, "settings:view").await?;
+    let _ = super::require_perm(
+        &state.pool,
+        user.0.sub,
+        user.0.is_admin,
+        "client-bundle:generate",
+    )
+    .await?;
     let (config, _relay_host) = build_client_config(&state, &query.device, &query.ip).await?;
     let body = config.to_string();
     use axum::response::IntoResponse;
@@ -1866,13 +2003,22 @@ async fn find_or_create_ab(
 }
 
 /// 登入時登記設備（upsert）。
-async fn register_device(state: &AppState, user: &User, body: &LoginRequest) {
+async fn register_device(state: &AppState, user: &User, body: &LoginRequest, reporter_ip: &str) {
     let guid = if body.id.is_empty() {
         body.uuid.clone()
     } else {
         body.id.clone()
     };
     if guid.is_empty() {
+        return;
+    }
+    if guid.len() > 64
+        || !guid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+        || body.uuid.len() > 128
+        || body.uuid.chars().any(char::is_control)
+    {
         return;
     }
     let Ok(mut tx) = state.pool.begin().await else {
@@ -1900,25 +2046,96 @@ async fn register_device(state: &AppState, user: &User, body: &LoginRequest) {
     {
         return;
     }
-
-    if sqlx::query(
+    let Ok(existing_uuid): Result<Option<Option<String>>, _> =
+        sqlx::query_scalar("SELECT device_uuid FROM devices WHERE guid=?")
+            .bind(&guid)
+            .fetch_optional(&mut *tx)
+            .await
+    else {
+        return;
+    };
+    let uuid_matches = existing_uuid
+        .as_ref()
+        .and_then(|v| v.as_deref())
+        .is_none_or(|bound| body.uuid.is_empty() || bound == body.uuid);
+    let Ok(owner): Result<Option<Option<i64>>, _> =
+        sqlx::query_scalar("SELECT owner_user_id FROM devices WHERE guid=?")
+            .bind(&guid)
+            .fetch_optional(&mut *tx)
+            .await
+    else {
+        return;
+    };
+    let owner_ok = owner.flatten().is_none_or(|owner| owner == user.id);
+    if !uuid_matches || !owner_ok {
+        let reporter_ip = if reporter_ip == "0.0.0.0" {
+            ""
+        } else {
+            reporter_ip
+        };
+        let _ = sqlx::query("INSERT INTO audit_logs (kind, action, detail, reporter_ip, trust_level) VALUES ('alarm', ?, ?, ?, 'quarantined')")
+            .bind(if owner_ok { "device_uuid_mismatch" } else { "device_owner_takeover_blocked" })
+            .bind(format!("guid={guid}; login ownership/binding conflict" ))
+            .bind(reporter_ip).execute(&mut *tx).await;
+        if !owner_ok {
+            let _ = sqlx::query("INSERT INTO audit_logs (user_id, kind, action, detail, reporter_ip, trust_level) VALUES (?, 'console', 'device_owner_takeover_blocked', ?, ?, 'quarantined')")
+                .bind(user.id)
+                .bind(format!("登入設備 {guid} 的 owner 不符，已拒絕變更"))
+                .bind(reporter_ip)
+                .execute(&mut *tx)
+                .await;
+        }
+        let _ = tx.commit().await;
+        return;
+    }
+    let update = sqlx::query(
         "UPDATE devices d
          LEFT JOIN managed_devices md ON md.device_id = d.id
          LEFT JOIN managed_enrollments me ON me.device_id = d.id AND me.expires_at > UTC_TIMESTAMP()
-         SET d.name = ?, d.owner_user_id = ?, d.os = ?, d.platform = ?, d.last_online = NOW()
+         SET d.name = ?, d.owner_user_id = IF(d.owner_user_id IS NULL, ?, d.owner_user_id), d.os = ?, d.platform = ?, d.last_online = NOW(),
+             d.device_uuid = IF(d.device_uuid IS NULL AND ? <> '', ?, d.device_uuid),
+             d.uuid_bound_at = IF(d.uuid_bound_at IS NULL AND ? <> '', NOW(), d.uuid_bound_at)
          WHERE d.guid = ? AND d.status <> 0
+           AND (d.owner_user_id IS NULL OR d.owner_user_id = ?)
            AND ((md.device_id IS NULL AND me.device_id IS NULL) OR d.owner_user_id = ?)",
     )
     .bind(&name)
     .bind(user.id)
     .bind(&os)
     .bind(&platform)
+    .bind(&body.uuid)
+    .bind(&body.uuid)
+    .bind(&body.uuid)
     .bind(&guid)
     .bind(user.id)
+    .bind(user.id)
     .execute(&mut *tx)
-    .await
-    .is_ok()
-    {
+    .await;
+    if update.is_ok() {
+        // MySQL may report zero changed rows even when UPDATE matched an
+        // eligible device (e.g. same metadata within the same second). Decide
+        // promotion from the trust/ownership predicates, not rows_affected.
+        let registered: Result<bool, _> = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM devices d
+                LEFT JOIN managed_devices md ON md.device_id = d.id
+                LEFT JOIN managed_enrollments me ON me.device_id = d.id AND me.expires_at > UTC_TIMESTAMP()
+                WHERE d.guid = ? AND d.status <> 0
+                  AND (d.owner_user_id IS NULL OR d.owner_user_id = ?)
+                  AND ((md.device_id IS NULL AND me.device_id IS NULL) OR d.owner_user_id = ?)
+            )",
+        )
+        .bind(&guid)
+        .bind(user.id)
+        .bind(user.id)
+        .fetch_one(&mut *tx)
+        .await;
+        if registered.unwrap_or(false) {
+            let _ = sqlx::query("DELETE FROM device_sightings WHERE guid = ?")
+                .bind(&guid)
+                .execute(&mut *tx)
+                .await;
+        }
         let _ = tx.commit().await;
     }
 }
@@ -2035,7 +2252,63 @@ async fn apply_deployment_preset(
 }
 
 /// 寫入審計日誌。
-async fn insert_audit(state: &AppState, kind: &str, body: &Value) -> Result<(), ApiError> {
+async fn insert_audit(
+    state: &AppState,
+    kind: &str,
+    body: &Value,
+    reporter_ip: &str,
+) -> Result<(), ApiError> {
+    let reported_uuid = body.get("uuid").and_then(Value::as_str).unwrap_or("");
+    if reported_uuid.len() > 128 || reported_uuid.chars().any(char::is_control) {
+        return Err(ApiError::bad_request("設備 UUID 格式無效"));
+    }
+    let target = audit_id(client_guid(body));
+    if !reported_uuid.is_empty() {
+        if let Some(guid) = target.as_deref() {
+            let bound: Option<Option<String>> =
+                sqlx::query_scalar("SELECT device_uuid FROM devices WHERE guid = ?")
+                    .bind(guid)
+                    .fetch_optional(&state.pool)
+                    .await?;
+            if bound.flatten().is_some_and(|bound| bound != reported_uuid) {
+                let device: Option<(i64, Option<i64>, String)> =
+                    sqlx::query_as("SELECT id, owner_user_id, name FROM devices WHERE guid = ?")
+                        .bind(guid)
+                        .fetch_optional(&state.pool)
+                        .await?;
+                let (device_id, owner_id, device_name) = device
+                    .map(|(id, owner, name)| (Some(id), owner, Some(name)))
+                    .unwrap_or((None, None, None));
+                let action = body
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("client_upload");
+                let detail: String = body.to_string().chars().take(4000).collect();
+                let reporter_ip = if reporter_ip == "0.0.0.0" {
+                    ""
+                } else {
+                    reporter_ip
+                };
+                sqlx::query(
+                    "INSERT INTO audit_logs (guid,user_id,device_id,kind,action,detail,target_device,device_name_snapshot,target_owner_id,reporter_ip,trust_level)
+                     VALUES (?,?,?,?,?,?,?,?,?,?, 'quarantined')",
+                )
+                .bind(uuid::Uuid::new_v4().to_string())
+                .bind(owner_id)
+                .bind(device_id)
+                .bind("alarm")
+                .bind("device_uuid_mismatch")
+                .bind(format!("event_action={}; {detail}", action.chars().take(64).collect::<String>()))
+                .bind(guid)
+                .bind(device_name)
+                .bind(owner_id)
+                .bind(reporter_ip)
+                .execute(&state.pool)
+                .await?;
+                return Ok(());
+            }
+        }
+    }
     // 主控端備註形狀（ui_session_interface.rs）：POST /api/audit/conn
     // body {id: 對端 id, session_id, note}，無 nonce/action/peer。
     // 這不是新事件，而是把備註寫到該連線既有的審計列。
@@ -2066,7 +2339,6 @@ async fn insert_audit(state: &AppState, kind: &str, body: &Value) -> Result<(), 
     }
     // RustDesk 在被控端背景服務上傳審計事件，這類請求不帶帳號 JWT。
     // 以事件內的本機 RustDesk ID 對應已登記設備與擁有者。
-    let target = audit_id(body.get("id").and_then(Value::as_str));
     let device = if let Some(guid) = target.as_deref() {
         sqlx::query_as::<_, (i64, Option<i64>, String)>(
             "SELECT id, owner_user_id, name FROM devices WHERE guid = ?",
@@ -2116,6 +2388,8 @@ async fn insert_audit(state: &AppState, kind: &str, body: &Value) -> Result<(), 
             .and_then(Value::as_str)
             .or_else(|| body.pointer("/peer/0").and_then(Value::as_str)),
     );
+    // `ip` is a client-reported source address and is not authoritative. Keep
+    // the transport-derived reporter address in its own server-controlled field.
     let source_ip = body
         .get("ip")
         .and_then(Value::as_str)
@@ -2149,14 +2423,15 @@ async fn insert_audit(state: &AppState, kind: &str, body: &Value) -> Result<(), 
     sqlx::query(
         "INSERT INTO audit_logs (guid, session_id, user_id, device_id, kind, action, detail, nonce, note,
                                  source_device, target_device, device_name_snapshot, target_owner_id,
-                                 source_ip, primary_auth, two_factor, connection_state)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                 source_ip, reporter_ip, trust_level, primary_auth, two_factor, connection_state)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unverified', ?, ?, ?)
          ON DUPLICATE KEY UPDATE nonce = VALUES(nonce), note = COALESCE(VALUES(note), note)",
     )
     .bind(&guid)
     .bind(&session_id)
     .bind(user_id).bind(device_id).bind(kind).bind(&action).bind(&detail).bind(nonce).bind(note)
     .bind(source_device).bind(target).bind(target_name).bind(user_id).bind(source_ip)
+    .bind(reporter_ip)
     .bind(primary_auth).bind(two_factor).bind(connection_state)
     .execute(&state.pool).await?;
     // alarm 事件觸發告警通知（fire-and-forget，不阻擋審計上傳）

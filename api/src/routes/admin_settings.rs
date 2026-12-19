@@ -34,6 +34,35 @@ pub fn require_admin(user: &ConsoleUser) -> Result<(), ApiError> {
     Ok(())
 }
 
+#[cfg(test)]
+mod authorization_tests {
+    use super::require_admin;
+    use crate::auth::Claims;
+    use crate::routes::ConsoleUser;
+    use axum::http::StatusCode;
+
+    fn user(is_admin: bool) -> ConsoleUser {
+        ConsoleUser(Claims {
+            sub: 1,
+            is_admin,
+            ver: 0,
+            exp: usize::MAX,
+            sso_reauth_until: None,
+        })
+    }
+
+    #[test]
+    fn require_admin_accepts_only_real_administrators() {
+        assert!(require_admin(&user(true)).is_ok());
+
+        let err = match require_admin(&user(false)) {
+            Ok(()) => panic!("delegated users must not pass the administrator guard"),
+            Err(err) => err,
+        };
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+    }
+}
+
 /// 讀取一個設定值。僅密鑰類鍵以部署金鑰解密後回傳明文（舊版明文不再原樣
 /// 回傳，見 secret.rs；啟動遷移會先重加密）；非密鑰鍵原樣回傳，絕不經
 /// `decrypt_stored`（否則無 `enc:v1:` 前綴的一般設定值會被誤判為明文密鑰而回空）。
@@ -516,6 +545,9 @@ pub struct OtherSwitches {
     /// 呼叫 set_other_switches 時把 JIT 靜默關閉。讀取端一律回 Some(值)。
     #[serde(default)]
     pub sso_jit_enabled: Option<bool>,
+    /// UUID mismatch 時拒絕未認證寫入；缺省 true。
+    #[serde(default)]
+    pub uuid_binding_enforce: Option<bool>,
 }
 
 pub async fn get_other_switches(
@@ -545,6 +577,12 @@ pub async fn get_other_switches(
                 .await
                 .and_then(|s| s.parse::<bool>().ok())
                 .unwrap_or(false),
+        ),
+        uuid_binding_enforce: Some(
+            get_setting(&state.pool, "uuid_binding_enforce")
+                .await
+                .and_then(|s| s.parse::<bool>().ok())
+                .unwrap_or(true),
         ),
     }))
 }
@@ -591,6 +629,15 @@ pub async fn set_other_switches(
             .and_then(|s| s.parse::<bool>().ok())
             .unwrap_or(false)
     };
+    let uuid_enforce = if let Some(value) = body.uuid_binding_enforce {
+        set_setting(&state.pool, "uuid_binding_enforce", &value.to_string()).await?;
+        value
+    } else {
+        get_setting(&state.pool, "uuid_binding_enforce")
+            .await
+            .and_then(|s| s.parse::<bool>().ok())
+            .unwrap_or(true)
+    };
     super::log_console(
         &state.pool,
         user.0.sub,
@@ -600,6 +647,7 @@ pub async fn set_other_switches(
     .await;
     Ok(Json(OtherSwitches {
         sso_jit_enabled: Some(jit_value),
+        uuid_binding_enforce: Some(uuid_enforce),
         ..body
     }))
 }

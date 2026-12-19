@@ -75,6 +75,65 @@ pub(crate) async fn run_migrations(
     .execute(pool)
     .await?;
 
+    ensure_column(
+        pool,
+        "devices",
+        "device_uuid",
+        "ADD COLUMN device_uuid VARCHAR(128)",
+    )
+    .await?;
+    ensure_column(
+        pool,
+        "devices",
+        "uuid_bound_at",
+        "ADD COLUMN uuid_bound_at DATETIME",
+    )
+    .await?;
+    ensure_index(
+        pool,
+        "devices",
+        "idx_devices_device_uuid",
+        "ADD INDEX idx_devices_device_uuid (device_uuid)",
+    )
+    .await?;
+    sqlx::query(
+        r#"CREATE TABLE IF NOT EXISTS device_sightings (
+        id BIGINT AUTO_INCREMENT PRIMARY KEY,
+        guid VARCHAR(64) NOT NULL,
+        reporter_ip VARCHAR(45) NOT NULL DEFAULT '',
+        name VARCHAR(128) NOT NULL DEFAULT '',
+        os VARCHAR(64) NOT NULL DEFAULT '',
+        platform VARCHAR(64) NOT NULL DEFAULT '',
+        first_seen DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        last_seen DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        count BIGINT UNSIGNED NOT NULL DEFAULT 1,
+        UNIQUE KEY uq_device_sightings_guid_ip (guid, reporter_ip),
+        INDEX idx_device_sightings_last_seen (last_seen),
+        INDEX idx_device_sightings_reporter_last_seen (reporter_ip, last_seen)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"#,
+    )
+    .execute(pool)
+    .await?;
+    ensure_index(
+        pool,
+        "device_sightings",
+        "idx_device_sightings_reporter_last_seen",
+        "ADD INDEX idx_device_sightings_reporter_last_seen (reporter_ip, last_seen)",
+    )
+    .await?;
+
+    // A single locked row serializes only new-key admission checks. Existing
+    // (guid, reporter_ip) aggregates stay on the unlocked fast path.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS device_sighting_admission_guard (id TINYINT PRIMARY KEY)
+         ENGINE=InnoDB",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query("INSERT IGNORE INTO device_sighting_admission_guard (id) VALUES (1)")
+        .execute(pool)
+        .await?;
+
     sqlx::query(
         r#"
         CREATE TABLE IF NOT EXISTS address_books (
@@ -157,6 +216,11 @@ pub(crate) async fn run_migrations(
         ),
         ("target_owner_id", "ADD COLUMN target_owner_id INT"),
         ("source_ip", "ADD COLUMN source_ip VARCHAR(45)"),
+        (
+            "trust_level",
+            "ADD COLUMN trust_level VARCHAR(16) NOT NULL DEFAULT 'unverified'",
+        ),
+        ("reporter_ip", "ADD COLUMN reporter_ip VARCHAR(45)"),
         ("primary_auth", "ADD COLUMN primary_auth SMALLINT"),
         ("two_factor", "ADD COLUMN two_factor SMALLINT"),
         (

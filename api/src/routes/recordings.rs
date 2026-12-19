@@ -1350,9 +1350,10 @@ pub async fn cleanup(state: &AppState) -> (u64, u64) {
         }
     }
     if removed > 0 {
+        // 可信後端保留期限工作產生的紀錄，不是外部用戶端上報。
         let _ = sqlx::query(
-            "INSERT INTO audit_logs (user_id, kind, action, detail)
-             VALUES (NULL, 'console', 'recording_retention_cleanup', ?)",
+            "INSERT INTO audit_logs (user_id, kind, action, detail, trust_level)
+             VALUES (NULL, 'console', 'recording_retention_cleanup', ?, 'authenticated')",
         )
         .bind(format!(
             "保存期限清理：刪除 {removed} 支逾期錄影，釋放 {freed} bytes"
